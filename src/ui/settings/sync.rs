@@ -1,10 +1,7 @@
 use super::*;
 use qrcode::QrCode;
 use std::time::Instant;
-use yi_engine::cli::{
-    Client,
-    cloud::{self, Host, Peer, Relay, Role as Access, Share},
-};
+use yi_engine::cli::cloud::{self, Host, Peer, Relay, Role as Access, Share};
 
 struct Invitation {
     link: String,
@@ -143,20 +140,6 @@ fn access_label(role: Access) -> &'static str {
     }
 }
 
-fn open_chat(id: &str) -> Result<()> {
-    Client::cloud(id.to_owned())?;
-    let child = crate::command::worker_command(&std::env::current_exe()?)
-        .arg("--connect")
-        .arg(format!("--cloud={id}"))
-        .spawn()
-        .context(t("Failed to open chat window", "打开聊天窗口失败"))?;
-    #[cfg(target_os = "macos")]
-    crate::command::reap_worker(child);
-    #[cfg(windows)]
-    drop(child);
-    Ok(())
-}
-
 fn card(cx: &App) -> Div {
     col()
         .px_4()
@@ -170,6 +153,14 @@ fn card(cx: &App) -> Div {
 }
 
 impl Workspace {
+    pub(in crate::ui) fn load_machines(&mut self) {
+        self.settings.sync.hosts = cloud::hosts(&self.ui_state_dir);
+    }
+
+    pub(in crate::ui) fn machine_hosts(&self) -> Result<&[Host], &anyhow::Error> {
+        self.settings.sync.hosts.as_deref()
+    }
+
     pub(super) fn reload_sync_relay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sync = &mut self.settings.sync;
         sync.refresh(&self.ui_state_dir, window);
@@ -287,7 +278,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn pair_host(&mut self, cx: &mut Context<Self>) {
+    fn pair_host(&mut self, window: &Window, cx: &mut Context<Self>) {
         let sync = &mut self.settings.sync;
         if sync.pairing {
             return;
@@ -304,14 +295,22 @@ impl Workspace {
         let name = sync.device.read(cx).value().trim().to_owned();
         sync.pairing = true;
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { cloud::pair(&dir, link.trim(), &name) })
                 .await;
-            let _ = this.update(cx, |s, cx| {
+            let _ = this.update_in(cx, |s, window, cx| {
                 s.settings.sync.pairing = false;
-                s.sync_device_result(result.and_then(|host| open_chat(&host.id)), cx);
+                match result {
+                    Ok(host) => {
+                        s.sync_device_result(Ok(()), cx);
+                        if s.settings.open && s.settings.page == Page::Sync {
+                            s.switch_machine(Some(host.id), window, cx);
+                        }
+                    }
+                    Err(error) => s.sync_device_result(Err(error), cx),
+                }
             });
         })
         .detach();
@@ -355,15 +354,18 @@ impl Workspace {
             &[action, t("Cancel", "取消")],
             cx,
         );
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update(cx, |s, cx| {
+                let _ = this.update_in(cx, |s, window, cx| {
                     let result = if host {
                         cloud::forget(&s.ui_state_dir, &id)
                     } else {
                         cloud::revoke(&s.ui_state_dir, &id)
                     };
                     s.sync_device_result(result, cx);
+                    if host {
+                        s.refresh_machines(window, cx);
+                    }
                 });
             }
         })
@@ -696,8 +698,8 @@ impl Workspace {
                         Button::new(("sync-connect", i))
                             .outline()
                             .label(t("Connect", "连接"))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.sync_device_result(open_chat(&id), cx)
+                            .on_click(cx.listener(move |s, _, window, cx| {
+                                s.switch_machine(Some(id.clone()), window, cx)
                             })),
                     )
                     .child(
@@ -741,7 +743,7 @@ impl Workspace {
                 .label(t("Paste pairing link", "粘贴配对链接"))
                 .loading(sync.pairing)
                 .disabled(sync.pairing)
-                .on_click(cx.listener(|s, _, _, cx| s.pair_host(cx))),
+                .on_click(cx.listener(|s, _, window, cx| s.pair_host(window, cx))),
             cx,
         ));
         match &sync.hosts {

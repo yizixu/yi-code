@@ -446,7 +446,11 @@ impl Workspace {
     }
 
     pub(super) fn mark_visible_session_notices_read(&mut self, window: &Window) -> bool {
-        if self.settings.open || self.form.is_some() || !window.is_window_active() {
+        if self.active_machine.is_some()
+            || self.settings.open
+            || self.form.is_some()
+            || !window.is_window_active()
+        {
             return false;
         }
         let mut changed = false;
@@ -546,6 +550,12 @@ impl Workspace {
                 let updated = this.update_in(cx, |s, w, cx| {
                     s.restore_from_tray(w, cx);
                     if let Some(slug) = activation.session_slug {
+                        if s.active_machine.is_some() {
+                            s.switch_machine(None, w, cx);
+                            if s.active_machine.is_some() {
+                                return;
+                            }
+                        }
                         let _ = s.notices.mark_read_for_session(&slug);
                         s.open_notification_session(slug, w, cx);
                     }

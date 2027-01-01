@@ -189,6 +189,32 @@ impl History {
         self.rounds.push(round);
     }
 
+    pub fn seed_context(
+        &mut self,
+        dir: &Path,
+        id: Uuid,
+        sender: String,
+        text: String,
+    ) -> Result<()> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        self.push(Round {
+            id: Uuid::new_v4(),
+            sender,
+            mentions: None,
+            via_reply: None,
+            text: trimmed.to_owned(),
+            replies: Vec::new(),
+            sequential: false,
+            sequence: 0,
+            delegated_by: None,
+            summary: false,
+        });
+        self.save(dir, id)
+    }
+
     pub fn pending(&self, slug: &str) -> Option<(usize, usize)> {
         self.rounds.iter().enumerate().find_map(|(i, round)| {
             let j = round
@@ -731,10 +757,7 @@ mod tests {
             name: "协作".into(),
             members: [("a", "小甲"), ("b", "小甲 助手")]
                 .into_iter()
-                .map(|(slug, name)| GroupMember {
-                    slug: slug.into(),
-                    name: name.into(),
-                })
+                .map(|(slug, name)| GroupMember::new(slug.into(), name.into()))
                 .collect(),
             host: Some("a".into()),
         }
@@ -1063,6 +1086,35 @@ mod tests {
         let background = [("a".to_owned(), Uuid::new_v4())].into();
         let reloaded = History::load(dir.path(), group.id, &background)?;
         assert!(!reloaded.has_pending(&group));
+        Ok(())
+    }
+
+    #[test]
+    fn seeded_context_persists_and_feeds_first_member_round() -> Result<()> {
+        let group = group();
+        let dir = tempfile::tempdir()?;
+        let mut history = History::default();
+        history.seed_context(
+            dir.path(),
+            group.id,
+            "继承自会话「重构」的上下文".into(),
+            "  历史结论：保持 JSON 向后兼容  ".into(),
+        )?;
+        // Blank context is a no-op.
+        history.seed_context(dir.path(), group.id, "空".into(), "   \n ".into())?;
+        assert_eq!(history.rounds.len(), 1);
+        assert!(history.rounds[0].replies.is_empty());
+
+        let mut reloaded = History::load(dir.path(), group.id, &Default::default())?;
+        assert_eq!(reloaded.rounds.len(), 1);
+        assert_eq!(reloaded.rounds[0].text, "历史结论：保持 JSON 向后兼容");
+
+        reloaded.push(new_round(&group, "我", "@all 继续评估", Target::Auto)?);
+        let (_, prompt, _) = reloaded.start(&group, 1, 0);
+        assert!(
+            prompt.contains("历史结论：保持 JSON 向后兼容"),
+            "first member prompt should include seeded context, got: {prompt}"
+        );
         Ok(())
     }
 }

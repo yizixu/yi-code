@@ -642,6 +642,7 @@ pub(crate) async fn connect(
                                         ContentBlock::Text(TextContent::new(summary_text)),
                                     )),
                                 )));
+                                pending_host = host;
                                 let _ = events.try_send(Event::End(StopReason::EndTurn));
                             }
                             Err(error) => {
@@ -719,7 +720,9 @@ pub(crate) async fn connect(
                         }
                         let (mut message, images) = build_pi_prompt(&text, &attachments);
                         let mut injected_prompt = None;
-                        if let Some(host) = pending_host {
+                        if acp::should_inject_host_prompt(&text)
+                            && let Some(host) = pending_host
+                        {
                             let Some(memory) = host.read_memory(events) else {
                                 let _ = events.try_send(Event::End(StopReason::EndTurn));
                                 continue;

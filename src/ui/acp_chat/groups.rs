@@ -131,7 +131,7 @@ impl Groups {
         Ok((&self.dir, log))
     }
 
-    fn pending(&self, id: Uuid, slug: &str) -> Option<&Reply> {
+    pub(in crate::ui) fn pending(&self, id: Uuid, slug: &str) -> Option<&Reply> {
         let log = self.log(id).ok()?;
         let (i, j) = log.pending(slug)?;
         Some(&log.rounds[i].replies[j])
@@ -237,7 +237,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Command::SaveGlobalBot(bot) = cmd
-            && previous.global_bot(bot.id) != self.view.library.global_bot(bot.id)
+            && previous
+                .global_bot(bot.id)
+                .zip(self.view.library.global_bot(bot.id))
+                .is_some_and(|(prev, next)| !prev.runtime_config_eq(next))
         {
             for task in self
                 .view
@@ -314,10 +317,47 @@ impl Workspace {
             }
         }
         if let Command::SaveGroup(_, group, _) = cmd {
+            if let Some((_, prev_group)) = previous.group(group.id) {
+                for member in &group.members {
+                    if let Some(prev_member) =
+                        prev_group.members.iter().find(|m| m.slug == member.slug)
+                        && prev_member.config_tuple() != member.config_tuple()
+                    {
+                        self.chats.archive(&member.slug);
+                        if self.panels.active_side_chat.as_deref() == Some(member.slug.as_str()) {
+                            self.open_chat(&member.slug.clone(), w, cx);
+                        }
+                    }
+                }
+            }
             self.groups
                 .logs
                 .entry(group.id)
                 .or_insert_with(|| Ok(History::default()));
+            if let Some((orig_slug, orig_title, context_md)) = self.pending_group_upgrade.take() {
+                if !context_md.trim().is_empty()
+                    && let Ok((dir, log)) = self.groups.log_mut(group.id)
+                    && let Err(error) = log.seed_context(
+                        dir,
+                        group.id,
+                        tf!(
+                            "Context from \"{orig_title}\"",
+                            "继承自会话「{orig_title}」的上下文"
+                        ),
+                        context_md,
+                    )
+                {
+                    self.push_notice(
+                        notices::NoticeLevel::Error,
+                        tf!(
+                            "Failed to carry chat context into group: {error:#}",
+                            "同步单聊上下文到群聊失败：{error:#}"
+                        ),
+                        cx,
+                    );
+                }
+                let _ = orig_slug;
+            }
             if self.pending_cli.is_none() && self.view.library.active_group() != Some(group.id) {
                 self.run(Command::SelectGroup(Some(group.id)), cx);
                 return;

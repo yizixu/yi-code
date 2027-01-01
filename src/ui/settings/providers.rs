@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
     time::Instant,
 };
-use terminal_pane::{TerminalScrollbarHandle, TerminalTarget};
+use terminal_pane::{TerminalPointerState, TerminalScrollbarHandle, TerminalTarget};
 use yi_session::{
     i18n::{is_zh, t},
     tf,
@@ -29,6 +29,7 @@ pub(in crate::ui) struct ProviderTerminalPane {
     pub(in crate::ui) marked: Rc<RefCell<String>>,
     pub(in crate::ui) scroll_remainder: Cell<f32>,
     pub(in crate::ui) scrollbar: TerminalScrollbarHandle,
+    pub(in crate::ui) pointer: TerminalPointerState,
     pub(super) active: Option<ProviderTerminalSession>,
 }
 
@@ -45,6 +46,7 @@ impl ProviderTerminalPane {
             marked: Default::default(),
             scroll_remainder: Cell::new(0.),
             scrollbar: TerminalScrollbarHandle::new(),
+            pointer: TerminalPointerState::new(),
             active: None,
         }
     }
@@ -63,10 +65,13 @@ impl ProviderTerminalPane {
     }
 
     pub(in crate::ui) fn scroll_state(&self) -> crate::terminal::ScrollState {
+        self.screen().map_or_default(|g| g.scroll)
+    }
+
+    pub(in crate::ui) fn screen(&self) -> Option<&crate::terminal::Screen> {
         self.active
             .as_ref()
             .and_then(|active| active.updates.screen.as_deref())
-            .map_or_default(|g| g.scroll)
     }
 }
 
@@ -2147,6 +2152,7 @@ impl Workspace {
         self.settings.provider_terminal.marked.borrow_mut().clear();
         self.settings.provider_terminal.scroll_remainder.set(0.);
         self.settings.provider_terminal.scrollbar.reset();
+        self.settings.provider_terminal.pointer.reset();
 
         let theme = terminal_pane::terminal_theme(cx);
         let preferred = self.settings.general.terminal_shell;
@@ -2339,6 +2345,7 @@ impl Workspace {
         self.settings.provider_terminal.marked.borrow_mut().clear();
         self.settings.provider_terminal.scroll_remainder.set(0.);
         self.settings.provider_terminal.scrollbar.reset();
+        self.settings.provider_terminal.pointer.reset();
         if let Some(window) = return_focus {
             self.settings.focus.focus(window, cx);
         }

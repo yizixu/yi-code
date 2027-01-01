@@ -31,6 +31,12 @@ description: 在 yi-code 中查找工作区、模型和会话，操作工作台�
 - 群成员会话仅能访问所在群：用 `yi_group_list` 查所在群，`yi_group_show` 查成员 slug，`yi_group_read` 查公开发言，当前轮次中用 `yi_group_send` 的 `to` 指定其他成员；需要用户决策时用 `@我 正文` 提醒。
 - 用 `yi_memory_search` 搜索目标记忆。用 `yi_memory_write` 新增，更新时附带刚查到的 `index`。跨项目偏好用 `global`，当前项目规范用 `project`，当前 Bot 专属信息用 `self`。其他目标用 `memory targets` 查 `project:KEY` 或 Bot UUID。每份记忆上限 200 行。
 
+## 系统流程图
+
+- 用户要求画系统流程图、业务流程或梳理模块流转时，优先调用 `yi_flow_write`（CLI：`& $env:YI_CODE_CLI flow write --text "..." --json`，大文本用 `--file <路径>` 或 `--file -`），写入后会自动打开右侧「系统流程图」面板展示。
+- 需要了解当前流程图或读取用户在右侧面板中的任何调整（含节点增删改、类型切换、分支条件/去向变更、拖拽偏移、页面增删/重命名及统一 diff）时，调用 `yi_flow_read`（CLI：`flow read --json`，仅看变更可加 `--changes-only`）。
+- 切换、删除页面或将当前状态确认为新基线时，使用 `flow select --page <名或序号>`、`flow delete`、`flow baseline`。
+
 ## 低频命令
 
 PowerShell 中通过 `& $env:YI_CODE_CLI <命令> --json` 调用，先核对 `ok` 再读取 `result`。用 `& $env:YI_CODE_CLI <命令> --help` 查参数。只执行用户授权的操作，审批交给用户。

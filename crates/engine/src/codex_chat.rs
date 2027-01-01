@@ -331,6 +331,7 @@ fn read_codex_model_provider() -> Option<String> {
     parse_codex_model_provider(&raw)
 }
 
+#[cfg(test)]
 async fn probe_account_with<F>(mut request: F) -> Result<(Value, Option<Value>)>
 where
     F: AsyncFnMut(&str, Value, Duration) -> Result<Value>,
@@ -421,10 +422,82 @@ where
     }
 }
 
+async fn probe_account_concurrent<F>(request: F) -> Result<(Value, Option<Value>)>
+where
+    F: AsyncFn(&str, Value, Duration) -> Result<Value>,
+{
+    let (acc_res, lim_res) = tokio::join!(
+        request(
+            "account/read",
+            json!({"refreshToken": false}),
+            Duration::from_secs(8),
+        ),
+        request("account/rateLimits/read", json!({}), Duration::from_secs(12)),
+    );
+    let result = match acc_res {
+        Ok(result) => result,
+        Err(err) if is_auth_invalid_error(&err) => return Ok((Value::Null, None)),
+        Err(err) => return Err(err),
+    };
+    let account = result
+        .get("account")
+        .context(t("Missing Codex account status", "缺少 Codex 账号状态"))?
+        .clone();
+    let requires_openai_auth = result
+        .get("requiresOpenaiAuth")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if account.is_null() {
+        if requires_openai_auth {
+            return Ok((Value::Null, None));
+        }
+        let mut synthetic = json!({ "type": "customProvider" });
+        if let Some(provider) = read_codex_model_provider() {
+            synthetic["provider"] = Value::String(provider);
+        }
+        return Ok((synthetic, lim_res.ok()));
+    }
+    if account["type"] != "chatgpt" {
+        return Ok((account, None));
+    }
+    match lim_res {
+        Ok(limits) => Ok((account, Some(limits))),
+        Err(err) if is_auth_invalid_error(&err) => {
+            let refreshed = match request(
+                "account/read",
+                json!({"refreshToken": true}),
+                Duration::from_secs(8),
+            )
+            .await
+            {
+                Ok(result) => result.get("account").cloned().unwrap_or(Value::Null),
+                Err(refresh_err) if is_auth_invalid_error(&refresh_err) => {
+                    return Ok((Value::Null, None));
+                }
+                Err(_) => return Ok((account, None)),
+            };
+            if refreshed.is_null() {
+                return Ok((Value::Null, None));
+            }
+            if refreshed["type"] != "chatgpt" {
+                return Ok((refreshed, None));
+            }
+            match request("account/rateLimits/read", json!({}), Duration::from_secs(12)).await {
+                Ok(limits) => Ok((refreshed, Some(limits))),
+                Err(retry_err) if is_auth_invalid_error(&retry_err) => Ok((Value::Null, None)),
+                Err(_) => Ok((refreshed, None)),
+            }
+        }
+        Err(_) => Ok((account, None)),
+    }
+}
+
 pub fn probe_account() -> Result<(Value, Option<Value>)> {
     probe(async |rpc| {
-        probe_account_with(async |method, params, limit| rpc.request(method, params, limit).await)
-            .await
+        probe_account_concurrent(async |method, params, limit| {
+            rpc.request(method, params, limit).await
+        })
+        .await
     })
 }
 
@@ -546,43 +619,16 @@ fn format_codex_stderr(tail: &Mutex<VecDeque<String>>) -> Option<String> {
     Some(trimmed.chars().take(280).collect())
 }
 
-async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T> {
-    let mut command = command::codex_command()?;
-    command.args(["app-server", "--stdio"]);
-
-    let job = command::process_job().context(t(
-        "Failed to create Codex process job",
-        "无法创建 Codex 进程作业",
-    ))?;
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = Command::from(command)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context(t(
-            "Failed to start Codex app-server",
-            "无法启动 Codex app-server",
-        ))?;
-    command::assign_child_job(&job, &child).context(t(
-        "Failed to bind Codex process to probe lifecycle",
-        "无法将 Codex 进程绑定到探测生命周期",
-    ))?;
-
-    let stdin = child
-        .stdin
-        .take()
-        .context(t("Codex is missing standard input", "Codex 缺少标准输入"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .context(t("Codex is missing standard output", "Codex 缺少标准输出"))?;
-    let (stderr_tail, stderr_handle) = spawn_stderr_collector(child.stderr.take());
-    let rpc = Arc::new(Rpc::new(stdin));
+async fn run_probe_over_rpc<R, T>(
+    stdout: R,
+    rpc: Arc<Rpc>,
+    stderr_tail: Option<Arc<Mutex<VecDeque<String>>>>,
+    query: impl AsyncFnOnce(&Rpc) -> Result<T>,
+) -> Result<T>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
     let reader_rpc = rpc.clone();
-    let reader_stderr = stderr_tail.clone();
     let reader_handle = tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::new();
@@ -617,7 +663,7 @@ async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T>
                 }
             }
         }
-        let reason = match format_codex_stderr(&reader_stderr) {
+        let reason = match stderr_tail.as_deref().and_then(format_codex_stderr) {
             Some(detail) => crate::tf!(
                 "Codex process closed ({detail})",
                 "Codex 进程已关闭（{detail}）"
@@ -656,6 +702,55 @@ async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T>
     .await;
 
     reader_handle.abort();
+    probed
+}
+
+async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T> {
+    let data_dir = crate::cli::default_data_dir();
+    if let Ok(stream) =
+        acp::mux::connect_kind(&data_dir, None, acp::mux::MuxKind::Codex).await
+    {
+        let (stdout, stdin) = tokio::io::split(stream);
+        let rpc = Arc::new(Rpc::new(stdin));
+        return run_probe_over_rpc(stdout, rpc, None, query).await;
+    }
+
+    let mut command = command::codex_command()?;
+    command.args(["app-server", "--stdio"]);
+
+    let job = command::process_job().context(t(
+        "Failed to create Codex process job",
+        "无法创建 Codex 进程作业",
+    ))?;
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = Command::from(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context(t(
+            "Failed to start Codex app-server",
+            "无法启动 Codex app-server",
+        ))?;
+    command::assign_child_job(&job, &child).context(t(
+        "Failed to bind Codex process to probe lifecycle",
+        "无法将 Codex 进程绑定到探测生命周期",
+    ))?;
+
+    let stdin = child
+        .stdin
+        .take()
+        .context(t("Codex is missing standard input", "Codex 缺少标准输入"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .context(t("Codex is missing standard output", "Codex 缺少标准输出"))?;
+    let (stderr_tail, stderr_handle) = spawn_stderr_collector(child.stderr.take());
+    let rpc = Arc::new(Rpc::new(stdin));
+    let probed = run_probe_over_rpc(stdout, rpc, Some(stderr_tail), query).await;
+
     if let Some(handle) = stderr_handle {
         handle.abort();
     }
@@ -989,7 +1084,7 @@ pub(crate) async fn connect(
                                 continue;
                             }
                             clear_turn_buffers(&state);
-                            if let Err(error) = rpc
+                            match rpc
                                 .request(
                                     "thread/compact/start",
                                     json!({"threadId": thread_id}),
@@ -997,10 +1092,13 @@ pub(crate) async fn connect(
                                 )
                                 .await
                             {
-                                let _ = events.try_send(Event::PromptError(crate::tf!(
-                                    "Failed to start context compaction: {error:#}",
-                                    "触发上下文压缩失败：{error:#}"
-                                )));
+                                Ok(_) => pending_host = host,
+                                Err(error) => {
+                                    let _ = events.try_send(Event::PromptError(crate::tf!(
+                                        "Failed to start context compaction: {error:#}",
+                                        "触发上下文压缩失败：{error:#}"
+                                    )));
+                                }
                             }
                             continue;
                         }
@@ -4293,6 +4391,60 @@ mod tests {
             .as_deref(),
             Some("magpie")
         );
+    }
+
+    #[tokio::test]
+    async fn probe_account_concurrent_dispatches_in_parallel_and_recovers_on_401() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Both account/read and account/rateLimits/read run concurrently via join!
+        let in_flight = AtomicUsize::new(0);
+        let max_in_flight = AtomicUsize::new(0);
+        let (account, limits) = probe_account_concurrent(async |method, _, _| {
+            let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            match method {
+                "account/read" => {
+                    Ok(json!({"account": {"type": "chatgpt", "email": "u@example.com"}}))
+                }
+                "account/rateLimits/read" => {
+                    Ok(json!({"rateLimits": {"primary": {"usedPercent": 20}}}))
+                }
+                other => panic!("unexpected method: {other}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 2);
+        assert_eq!(account["email"], "u@example.com");
+        assert!(limits.is_some());
+
+        // 2. Initial rateLimits 401 triggers refreshToken=true + rateLimits retry
+        let calls = AtomicUsize::new(0);
+        let (account, limits) = probe_account_concurrent(async |method, params, _| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            match method {
+                "account/read" if params["refreshToken"] == false => {
+                    Ok(json!({"account": {"type": "chatgpt", "email": "u@example.com"}}))
+                }
+                "account/rateLimits/read" if n < 2 => {
+                    Err(anyhow!("account/rateLimits/read 失败：401 Unauthorized"))
+                }
+                "account/read" if params["refreshToken"] == true => Ok(
+                    json!({"account": {"type": "chatgpt", "email": "u@example.com", "planType": "plus"}}),
+                ),
+                "account/rateLimits/read" => {
+                    Ok(json!({"rateLimits": {"primary": {"usedPercent": 5}}}))
+                }
+                other => panic!("unexpected call {n}: {other} {params}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(account["planType"], "plus");
+        assert!(limits.is_some());
     }
 
     #[test]

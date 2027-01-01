@@ -153,6 +153,11 @@ impl Pending<'_> {
 }
 
 impl Device {
+    /// Release this device's transport, including an idle socket held by a hidden view.
+    pub fn disconnect(&self) {
+        self.sender.close();
+    }
+
     pub(in crate::cli) fn new(name: String, dir: &Path) -> Result<Self> {
         require_operator()?;
         Self::load(dir, &name, false)

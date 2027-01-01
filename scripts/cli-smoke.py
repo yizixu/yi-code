@@ -446,20 +446,33 @@ def check_watch_queue(root, run, yi, prompts, cli, env, start_app, *, headless):
         for field in ("active_turn_id", "can_steer", "unread"):
             assert detail[field] == row[field] == snapshot[field], (field, detail, row, snapshot)
 
-    def check_buttons(window, snapshot):
+    def queue_button(index):
+        return f"待发消息操作 · 第 {index} 条"
+
+    def queued_action(index, action):
+        menu_click(window.handle, control(queue_button(index)))
+        menu_click(window.handle, control(action, "MenuItem"))
+
+    def check_queue(snapshot):
         check_state(snapshot)
-        count = len(snapshot["queue"])
-        expected = ["移除"] * count
-        expected.extend(f"移到队首 · 第 {index} 条" for index in range(2, count + 1))
-        if snapshot["can_steer"]:
-            expected.extend(f"插入当前轮 · 第 {index} 条" for index in range(1, count + 1))
+        queue = control("待发消息", "Group")
+        expected = [queue_button(index) for index in range(1, len(snapshot["queue"]) + 1)]
 
         def buttons_match():
-            names = [item.window_text() for item in window.descendants(control_type="Button")]
-            queue_buttons = [name for name in names if name.startswith(("移除", "移到队首", "插入当前轮"))]
-            return sorted(queue_buttons) == sorted(expected)
+            names = [item.window_text() for item in queue.descendants(control_type="Button")]
+            return [name for name in names if name.startswith("待发消息操作 · ")] == expected
 
         wait_for(buttons_match, f"主聊天队列按钮应为 {expected}")
+        for index, label in enumerate(expected, 1):
+            menu_click(window.handle, control(label))
+            remove = control("移出队列", "MenuItem")
+            # control 会等待控件启用，禁用的菜单项需直接通过 UIA 检查。
+            for action, enabled in (("移到队首", index > 1), ("插入当前轮", snapshot["can_steer"])):
+                item = window.child_window(title=action, control_type="MenuItem")
+                item.wait("exists", timeout=8)
+                assert item.is_enabled() == enabled, (label, action, enabled, snapshot)
+            menu_click(window.handle, control("聊天消息", "Edit"))
+            remove.wait_not("exists", timeout=8)
 
     with watch_session(cli, env, slug) as read:
         with session_window(start_app, root / "app.log", prefix, "--connect", slug) as (_, window, control):
@@ -470,7 +483,7 @@ def check_watch_queue(root, run, yi, prompts, cli, env, start_app, *, headless):
             first = send(first_text)
             pending = read("审批期间入队", lambda s: queue_ids(s) == [original, first])
             assert pending["active_messages"] == [approval] and pending["can_steer"] is False, pending
-            check_buttons(window, pending)
+            check_queue(pending)
             control("拒绝一次").invoke()
             reply(approval, "completed")
             active = read("原轮开始", lambda s: s["active_messages"] == [original])
@@ -482,8 +495,8 @@ def check_watch_queue(root, run, yi, prompts, cli, env, start_app, *, headless):
             moved = yi("session", "move-to-front", slug, second)
             assert moved["message_id"] == second, moved
             reordered = read("CLI 置顶", lambda s: queue_ids(s) == [second, first, rejected])
-            check_buttons(window, reordered)
-            control("移到队首 · 第 3 条").invoke()
+            check_queue(reordered)
+            queued_action(3, "移到队首")
             read("主聊天置顶", lambda s: queue_ids(s) == [rejected, second, first])
 
             queue = yi("session", "queue", slug)
@@ -511,7 +524,7 @@ def check_watch_queue(root, run, yi, prompts, cli, env, start_app, *, headless):
         queued = read("关窗后继续入队", lambda s: queue_ids(s) == remaining)
         assert queued["active_messages"] == [original] and queued["can_steer"] is True, queued
         with session_window(start_app, root / "app.log", prefix, "--connect", slug) as (_, window, control):
-            check_buttons(window, queued)
+            check_queue(queued)
             raced = send(race_text)
             read("并发插话前入队", lambda s: queue_ids(s) == [*remaining, raced])
             barrier = Barrier(2, timeout=8)
@@ -531,8 +544,8 @@ def check_watch_queue(root, run, yi, prompts, cli, env, start_app, *, headless):
                                and s["active_messages"] == [original, raced])
             assert shared_turn["can_steer"] is True, shared_turn
 
-            check_buttons(window, shared_turn)
-            control("插入当前轮 · 第 3 条").invoke()
+            check_queue(shared_turn)
+            queued_action(3, "插入当前轮")
             shared = reply(finisher, "completed")
             assert shared["steered"] and "模拟收到插话" in "".join(shared["replies"]), shared
             for message in (original, raced):
@@ -577,10 +590,10 @@ def check_watch_archive(root, run, yi, cli, env, start_app, *, headless):
     prefix = "主聊天 · yi-code · 会话 · "
     with session_window(start_app, root / "app.log", prefix + slug, "--connect", slug) as (app, window, control):
         handle = window.handle
-        archive = window.child_window(title="归档会话", control_type="Button")
-        active_row = window.child_window(title=name, control_type="Button")
-        remaining_row = window.child_window(title=remaining_name, control_type="Button")
-        restore_label = f"恢复会话 · {name}"
+        archive = window.child_window(title="归档会话", control_type="MenuItem")
+        active_row = window.child_window(auto_id=f"conversation-{slug}", control_type="Button")
+        archives = window.child_window(title_re=r"^已归档（[0-9]+）$", control_type="Button")
+        restore_label = f"重新打开 · {name}"
         restore_row = window.child_window(title=restore_label, control_type="Button")
         draft_error = "有未发送的草稿或附件"
 
@@ -591,32 +604,36 @@ def check_watch_archive(root, run, yi, cli, env, start_app, *, headless):
         def composer():
             return control("聊天消息", "Edit")
 
-        def archive_button():
-            wait_for(lambda: sum(item.window_text() == "归档会话" for item in
-                                 window.descendants(control_type="Button")) == 1,
-                     "普通会话列表应只有选中行提供归档按钮")
-            return control("归档会话")
+        def archive_active():
+            selected(slug)
+            active_row.wait("exists enabled", timeout=8)
+            menu_click(handle, active_row, right=True)
+            archive.wait("exists enabled", timeout=8)
+            assert sum(item.window_text() == "归档会话" for item in window.descendants(control_type="MenuItem")) == 1
+            menu_click(handle, archive)
+            archive.wait_not("exists", timeout=8)
 
         def rejected(reason):
             notice = window.child_window(title_re=f".*{reason}.*", found_index=0)
             notice.wait_not("exists", timeout=8)
-            archive_button().invoke()
+            archive_active()
             notice.wait("visible", timeout=8)
             selected(slug)
             session = yi("session", "show", slug)
             assert session["status"] != "archived", session
 
-        def open_archived():
-            control("已归档").invoke()
-            control("返回会话")
+        def open_archived(label=restore_label):
+            archives.wait("exists enabled", timeout=8)
+            archives.invoke()
+            control("搜索已归档会话", "Edit")
             archive.wait_not("exists", timeout=8)
-            remaining_row.wait_not("exists", timeout=8)
-            return control(restore_label)
+            assert not window.child_window(title=f"重新打开 · {remaining_name}", control_type="Button").exists(timeout=.2)
+            return control(label)
 
         def restore():
             open_archived().invoke()
             selected(slug)
-            control("已归档")
+            window.child_window(title="关闭弹窗", control_type="Button").wait_not("exists", timeout=8)
             restore_row.wait_not("exists", timeout=8)
             control(name)
             session = yi("session", "show", slug)
@@ -637,20 +654,20 @@ def check_watch_archive(root, run, yi, cli, env, start_app, *, headless):
 
         assert composer().get_value() == ""
         pick_watch_attachments(app.pid, control("添加附件"), [attachment])
-        remove = control(f"移除附件 {attachment.name}")
+        remove = control(f"移除附件 · {attachment.name}")
         rejected(draft_error)
         remove.invoke()
         remove.wait_not("exists", timeout=8)
 
-        archive_button().invoke()
+        archive_active()
         selected(remaining)
         active_row.wait_not("exists", timeout=8)
-        archive_button()
+        control(remaining_name)
         session = yi("session", "show", slug)
         assert session["status"] == "archived", session
         open_archived()
         selected(remaining)
-        control("返回会话").invoke()
+        control("关闭弹窗").invoke()
         restore_row.wait_not("exists", timeout=8)
         control(remaining_name)
         selected(remaining)
@@ -665,7 +682,7 @@ def check_watch_archive(root, run, yi, cli, env, start_app, *, headless):
 
         code, body = run("session", "archive", slug)
         assert code == 0 and body["ok"] and body["result"] == {"archived": [slug], "skipped": []}, body
-        control("刷新").invoke()
+        # 工作台应通过目录订阅收到另一客户端的归档操作。
         selected(remaining)
         active_row.wait_not("exists", timeout=8)
         wait_for(lambda: composer().get_value() == "", "外部归档刷新后草稿进入了其他会话")
@@ -678,11 +695,10 @@ def check_watch_archive(root, run, yi, cli, env, start_app, *, headless):
         helper = yi("session", "new", "scratch", "--agent", "antigravity", "--name", helper_name,
                     "--text", "生成协助结果", sender=slug)["session_id"]
         wait_for(lambda: yi("session", "show", helper)["status"] == "archived", "助手未自动归档")
-        control("已归档").invoke()
         # Windows 打开的文件会阻止删除。恢复成功后应提示清理失败，避免客户端重复恢复。
         result_file = Path(env["YI_CODE_DATA_DIR"]) / "library" / "helper-results" / f"{helper}.json"
         with result_file.open("rb"):
-            control(f"恢复会话 · {helper_name}").invoke()
+            open_archived(f"重新打开 · {helper_name}").invoke()
             selected(helper)
             window.child_window(title_re=".*会话已恢复，清理协助结果失败.*", found_index=0).wait("visible", timeout=8)
         restored = yi("session", "show", helper)
@@ -693,7 +709,7 @@ def check_watch_archive(root, run, yi, cli, env, start_app, *, headless):
     print(f"{host}的主聊天归档、恢复、忙碌和草稿附件阻止及外部刷新验收通过。", flush=True)
 
 
-def menu_click(handle, item):
+def menu_click(handle, item, *, right=False):
     import win32api
     import win32con
     import win32gui
@@ -703,8 +719,12 @@ def menu_click(handle, item):
     center = item.rectangle().mid_point()
     pos = win32api.MAKELONG(*win32gui.ScreenToClient(handle, (center.x, center.y)))
     win32gui.SendMessage(handle, win32con.WM_MOUSEMOVE, 0, pos)
-    win32gui.SendMessage(handle, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, pos)
-    win32gui.SendMessage(handle, win32con.WM_LBUTTONUP, 0, pos)
+    if right:
+        win32gui.SendMessage(handle, win32con.WM_RBUTTONDOWN, win32con.MK_RBUTTON, pos)
+        win32gui.SendMessage(handle, win32con.WM_RBUTTONUP, 0, pos)
+    else:
+        win32gui.SendMessage(handle, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, pos)
+        win32gui.SendMessage(handle, win32con.WM_LBUTTONUP, 0, pos)
 
 
 def check_watch_workspaces(root, yi, start_app):
@@ -713,18 +733,25 @@ def check_watch_workspaces(root, yi, start_app):
     yi("project", "add", str(project))
     with session_window(start_app, root / "app.log", "yi-code · 主聊天", "--connect") as (_, window, control):
         def edit(current, action, name, submit):
-            menu_click(window.handle, control("切换工作区 · " + current))
+            menu_click(window.handle, control(current), right=True)
             menu_click(window.handle, control(action, "MenuItem"))
             field = control("工作区名称", "Edit")
             field.set_edit_text(name)
             wait_for(lambda: field.get_value() == name, "工作区名称未写入")
             control(submit).invoke()
-            control("切换工作区 · 客户端项目 / " + name)
+            field.wait_not("exists", timeout=8)
+            control("工作区 · " + name)
             entry, = [row for row in yi("workspace", "list") if row["name"] == name]
             return entry["id"]
 
-        wid = edit("对话", "在已有项目新建工作区…", "测试工作区", "创建工作区")
-        assert edit("客户端项目 / 测试工作区", "重命名当前工作区…", "测试改名", "保存修改") == wid
+        search = control("搜索", "Edit")
+        search.set_edit_text(project.name)
+        wait_for(lambda: search.get_value() == project.name, "未按项目名称过滤侧栏")
+        wid = edit("项目 · 客户端项目", "新建工作区", "测试工作区", "创建工作区")
+        control("工作区 · 测试工作区").invoke()
+        control("新建会话（Ctrl+N）")
+        assert edit("工作区 · 测试工作区", "编辑工作区", "测试改名", "保存修改") == wid
+        window.child_window(title="工作区 · 测试工作区", control_type="Button").wait_not("exists", timeout=8)
         assert yi("status")["workspace_id"] == wid
     yi("workspace", "delete", wid, "--confirm")
     print("主聊天客户端通过独立引擎新建、切换、重命名工作区通过。", flush=True)
@@ -750,37 +777,47 @@ def check_watch_main_chat_config(fixture, yi, cli, env, start_app, open_app):
         assert actual == initial, actual
 
     changes = (
-        ("模型", "模拟快速", "模拟深度", "test-provider", "deep"),
-        ("思考强度", "low", "high", "thought_level", "high"),
-        ("速度", "default", "priority", "speed", "priority"),
+        ("模拟深度", "MenuItem", "test-provider", "deep"),
+        ("思考程度 · high", "TabItem", "thought_level", "high"),
+        ("速度模式 · priority", "TabItem", "speed", "priority"),
     )
-    labels = [f"{name}：{before}" for name, before, *_ in changes]
     prefix = f"主聊天 · yi-code · 会话 · {slug}"
     with session_window(start_app, fixture.parent / "app.log", prefix, "--connect", slug) as (_, window, control):
         handle = window.handle
 
-        def choose(label, choice):
-            menu_click(handle, control(label))
-            menu_click(handle, control(choice, "MenuItem"))
+        def selector(config, *, enabled=True):
+            model = {"fast": "模拟快速", "deep": "模拟深度"}[config["test-provider"]]
+            label = (f"选择模型 · Antigravity · {model} · 思考：{config['thought_level']}"
+                     f" · 速度：{config['speed']}")
+            if enabled:
+                return control(label)
+            button = window.child_window(title=label, control_type="Button")
+            button.wait("visible", timeout=8)
+            button.wait_not("enabled", timeout=8)
+            assert button.is_visible(), label
+
+        def choose(config, choice, kind):
+            trigger = selector(config)
+            if not window.child_window(title="搜索模型", control_type="Edit").exists(timeout=.3):
+                menu_click(handle, trigger)
+            menu_click(handle, control(choice, kind))
 
         check_initial()
         expected = initial.copy()
-        for name, before, choice, key, value in changes:
-            choose(f"{name}：{before}", choice)
+        for choice, kind, key, value in changes:
+            choose(expected, choice, kind)
             expected[key] = value
             wait_for(lambda: current_config() == expected, f"session show 未更新 {key}={value}")
-            control(f"{name}：{choice}")
+            selector(expected)
 
         updated = yi("session", "config", slug, "--model", "fast", "--effort", "low", "--speed", "default")
         assert updated["accepted"] and updated["session_id"] == slug, updated
-        for label in labels:
-            control(label)
+        selector(initial)
         check_initial()
 
-        choose(labels[0], "模拟受限")
+        choose(initial, "模拟受限", "MenuItem")
         window.child_window(title_re=".*切换模型失败（错误码 -32602）.*", found_index=0).wait("visible", timeout=8)
-        for label in labels:
-            control(label)
+        selector(initial)
         check_initial()
 
         # 模拟 ACP 在流式回复中主动切换模型，客户端应显示新值并保持禁用。
@@ -794,27 +831,20 @@ def check_watch_main_chat_config(fixture, yi, cli, env, start_app, open_app):
                 busy = read("运行时切换模型", lambda s: s["config_revision"] != before["config_revision"])
                 assert busy["active_messages"] == [message] and not busy["configurable"], busy
                 assert "config" not in busy, busy
-                labels[0] = "模型：模拟深度"
-                for label in labels:
-                    button = window.child_window(title=label, control_type="Button")
-                    button.wait("visible", timeout=8)
-                    button.wait_not("enabled", timeout=8)
-                    assert button.is_visible(), label
+                runtime = {**initial, "test-provider": "deep"}
+                selector(runtime, enabled=False)
         finally:
             stream_gate.unlink()
         reply = yi("session", "wait", slug, message, "--timeout", "8")
         assert reply["state"] == "completed", reply
-        for label in labels:
-            control(label)
+        selector(runtime)
 
         # 完整工作台接管时保留客户端，通过新宿主修改配置并等待客户端自动重连。
         open_app()
         updated = yi("session", "config", slug, "--model", "fast", "--speed", "priority")
         assert updated["accepted"], updated
-        control("模型：模拟快速")
-        control("速度：priority")
-        choose("思考强度：low", "high")
-        control("思考强度：high")
+        choose({**initial, "speed": "priority"}, "思考程度 · high", "TabItem")
+        selector({**expected, "test-provider": "fast"})
         assert current_config() == {**expected, "test-provider": "fast"}
 
     print("主聊天配置双向同步、拒绝后保留实际配置、忙碌禁用及桌面接管后重连验收通过。", flush=True)
@@ -897,7 +927,9 @@ def check_watch_main_chat_actions(root, yi, history, cli, env, start_app):
     fillers = [f"主聊天历史填充 {index}" for index in range(1, 11)]
 
     with session_window(start_app, root / "app.log", "yi-code · 主聊天", "--connect") as (app, window, control):
-        control("新建会话").invoke()
+        new_chat = window.child_window(auto_id="new-conversation", control_type="Button")
+        new_chat.wait("exists enabled", timeout=8)
+        new_chat.invoke()
         session, = wait_for(lambda: yi("session", "list", "--archived"), "主聊天未直接创建会话")
         slug = session["id"]
         assert session["workspace_id"] == scratch and session["agent"] == "Antigravity", session
@@ -910,7 +942,7 @@ def check_watch_main_chat_actions(root, yi, history, cli, env, start_app):
             ready = read("新会话就绪", lambda s: s["status"] == "ready")
             assert not ready["messages"] and not ready["queue"], ready
             pick_watch_attachments(app.pid, control("添加附件"), [root / name for name in attachments])
-            remove_buttons = [control(f"移除附件 {name}") for name in attachments]
+            remove_buttons = [control(f"移除附件 · {name}") for name in attachments]
             composer = control("聊天消息", "Edit")
             composer.set_edit_text(sent_text)
             wait_for(lambda: composer.get_value() == sent_text, "主聊天附件消息未填入")
@@ -932,17 +964,16 @@ def check_watch_main_chat_actions(root, yi, history, cli, env, start_app):
             assert all(keyword not in row["text"] for row in recent["messages"]), recent
             check_search(yi, slug, keyword, [("assistant", hit)])
 
-            hit_document = window.child_window(title=hit, control_type="Document")
-            hit_document.wait_not("exists", timeout=8)
+            results = window.child_window(title="历史搜索结果", control_type="Group")
+            results.wait_not("exists", timeout=8)
             control("搜索历史").invoke()
-            search = control("历史关键词", "Edit")
+            search = control("搜索当前会话消息", "Edit")
             search.set_edit_text(keyword)
             wait_for(lambda: search.get_value() == keyword, "历史关键词未填入")
-            control("搜索").invoke()
-            hit_document.wait("exists enabled", timeout=8)
+            results.child_window(title=hit, control_type="Document").wait("exists enabled", timeout=8)
             control("关闭搜索").invoke()
             search.wait_not("exists", timeout=8)
-            hit_document.wait_not("exists", timeout=8)
+            results.wait_not("exists", timeout=8)
             control("搜索历史")
 
         prompts = [event["request"]["params"]["prompt"] for event in history(slug)

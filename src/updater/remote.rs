@@ -82,17 +82,32 @@ fn manifest_url(site: &str, channel: UpdateChannel) -> Result<String> {
     Ok(format!("{site}/{prefix}{name}"))
 }
 
-pub(super) fn check(channel: UpdateChannel, current: &str) -> Result<UpdateInfo> {
-    let site = option_env!("YI_CODE_SITE_URL")
-        .context(t(
+const DEFAULT_SITE_URL: &str = "https://download.yicode.dev";
+const DEFAULT_SITE_KEY: &str = "zRMHb8+Z+iSFvMJEj4cfJuQDY0KZqLF4qwziO09855s=";
+
+fn resolve_release_source<'a>(
+    site: Option<&'a str>,
+    key: Option<&'a str>,
+) -> Result<(&'a str, &'a str)> {
+    match (site, key) {
+        (None, None) => Ok((DEFAULT_SITE_URL, DEFAULT_SITE_KEY)),
+        (Some(site), Some(key)) => Ok((site.trim_end_matches('/'), key)),
+        (Some(_), None) => anyhow::bail!(t(
+            "This build has no release public key configured",
+            "此构建未配置发布公钥",
+        )),
+        (None, Some(_)) => anyhow::bail!(t(
             "This build has no online update URL configured",
             "此构建未配置在线更新地址",
-        ))?
-        .trim_end_matches('/');
-    let key = option_env!("YI_CODE_SITE_KEY").context(t(
-        "This build has no release public key configured",
-        "此构建未配置发布公钥",
-    ))?;
+        )),
+    }
+}
+
+pub(super) fn check(channel: UpdateChannel, current: &str) -> Result<UpdateInfo> {
+    let (site, key) = resolve_release_source(
+        option_env!("YI_CODE_SITE_URL"),
+        option_env!("YI_CODE_SITE_KEY"),
+    )?;
     let mut cmd = curl()?;
     cmd.args(["--max-time", "20", "--max-filesize", "65536", "--"])
         .arg(manifest_url(site, channel)?);
@@ -279,6 +294,25 @@ mod tests {
             "1.2.3",
         )?;
         assert!(!same.has_update && same.artifact.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn defaults_to_official_release_source_and_requires_paired_overrides() -> Result<()> {
+        let (site, key) = resolve_release_source(None, None)?;
+        assert_eq!(site, DEFAULT_SITE_URL);
+        assert_eq!(key, DEFAULT_SITE_KEY);
+        assert_eq!(BASE64.decode(key)?.len(), 32);
+        assert!(manifest_url(site, UpdateChannel::Stable).is_ok());
+        assert!(manifest_url(site, UpdateChannel::Beta).is_ok());
+
+        let (custom_site, custom_key) =
+            resolve_release_source(Some("https://example.org/releases/"), Some("abc"))?;
+        assert_eq!(custom_site, "https://example.org/releases");
+        assert_eq!(custom_key, "abc");
+
+        assert!(resolve_release_source(Some("https://example.org"), None).is_err());
+        assert!(resolve_release_source(None, Some("abc")).is_err());
         Ok(())
     }
 }

@@ -99,12 +99,14 @@ pub fn prepare_bot(
             )?;
             let mut receipt = json!({"bot_id": id, "scope": "global"});
             session_commands::add_extensions_receipt(&mut receipt, &defaults.extensions, &linked);
+            let avatar = current.and_then(|bot| bot.avatar);
             let bot = Bot {
                 id,
                 name,
                 agent,
                 prompt: text.context(t("Task content is empty", "任务内容为空"))?,
                 defaults,
+                avatar,
             };
             BotCommand::Save(bot, receipt)
         }

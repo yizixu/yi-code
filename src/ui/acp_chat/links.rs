@@ -11,7 +11,9 @@ impl Workspace {
         let workspace = cx.weak_entity();
         move |target, event, window, cx| {
             let _ = workspace.update(cx, |workspace, cx| {
-                if let Some(link) = ChatLink::parse(target, workspace.view.work_dir.as_deref()) {
+                if let Some(link) = ChatLink::parse(target, workspace.view.work_dir.as_deref())
+                    && (workspace.connection.is_none() || matches!(link, ChatLink::Web(_)))
+                {
                     workspace.show_chat_link_menu(link, event.position(), window, cx);
                 }
             });
@@ -26,21 +28,24 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let workspace = cx.weak_entity();
+        let sidebar_browser = self.connection.is_none();
         self.show_menu_at(position, window, cx, move |menu| match link {
             ChatLink::Web(url) => {
                 let open_url = url.to_string();
                 let external_url = open_url.clone();
                 let copy_url = open_url.clone();
                 let ws = workspace.clone();
-                menu.item(
-                    PopupMenuItem::new(t("Open in Sidebar Browser", "在侧栏浏览器打开"))
-                        .icon(gpui::assets::IconName::Globe)
-                        .on_click(move |_, window, cx| {
-                            let _ = ws.update(cx, |workspace, cx| {
-                                workspace.open_browser_url(open_url.clone(), true, window, cx);
-                            });
-                        }),
-                )
+                menu.when(sidebar_browser, |menu| {
+                    menu.item(
+                        PopupMenuItem::new(t("Open in Sidebar Browser", "在侧栏浏览器打开"))
+                            .icon(gpui::assets::IconName::Globe)
+                            .on_click(move |_, window, cx| {
+                                let _ = ws.update(cx, |workspace, cx| {
+                                    workspace.open_browser_url(open_url.clone(), true, window, cx);
+                                });
+                            }),
+                    )
+                })
                 .item(
                     PopupMenuItem::new(t("Open in External Browser", "在外部浏览器打开"))
                         .icon(gpui::assets::IconName::ExternalLink)

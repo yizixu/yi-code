@@ -44,7 +44,7 @@ pub fn new_member(
     let slug = GroupMember::new_slug();
     let task =
         Conversation::group_member(slug.clone(), format!("{} · {name}", group.name), agent, bot);
-    Ok((GroupMember { slug, name }, task))
+    Ok((GroupMember::new(slug, name), task))
 }
 
 pub fn validate_change(
@@ -77,10 +77,7 @@ mod tests {
             id: uuid::Uuid::new_v4(),
             name: "讨论".into(),
             host: None,
-            members: vec![GroupMember {
-                slug: "member".into(),
-                name: "甲".into(),
-            }],
+            members: vec![GroupMember::new("member".into(), "甲".into())],
         };
         let retained = group.clone();
         let busy = |slug: &str| slug == "member";

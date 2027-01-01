@@ -25,16 +25,10 @@ impl SessionView {
             .border_t_1()
             .border_color(surfaces.line)
             .child(header)
-            .children(snapshot.queue.iter().enumerate().map(|(index, item)| {
+            .children(snapshot.queue.iter().map(|item| {
                 let message = item.id;
                 let count = item.attachment_count;
                 let show_writes = self.show_writes();
-                let editable = show_writes && self.composer.is_some() && !item.notification;
-                let turn = snapshot
-                    .active_messages
-                    .first()
-                    .copied()
-                    .filter(|_| editable && snapshot.can_steer);
                 row()
                     .gap_2()
                     .flex_shrink_0()
@@ -58,42 +52,6 @@ impl SessionView {
                             })
                             .child(item.text.clone()),
                     )
-                    .when(editable && index > 0, |d| {
-                        d.child(
-                            self.action(
-                                SharedString::from(format!("queue-front-{message}")),
-                                t("Move to front", "移到队首"),
-                                move |id| Session::MoveToFront { id, message },
-                                cx,
-                            )
-                            .ghost()
-                            .accessibility_label(tf!(
-                                "Move to front · #{}",
-                                "移到队首 · 第 {} 条",
-                                index + 1
-                            )),
-                        )
-                    })
-                    .when_some(turn, |d, turn| {
-                        d.child(
-                            self.action(
-                                SharedString::from(format!("queue-steer-{message}")),
-                                t("Steer into current turn", "插入当前轮"),
-                                move |id| Session::Steer {
-                                    id,
-                                    message,
-                                    turn: Some(turn),
-                                },
-                                cx,
-                            )
-                            .ghost()
-                            .accessibility_label(tf!(
-                                "Steer into current turn · #{}",
-                                "插入当前轮 · 第 {} 条",
-                                index + 1
-                            )),
-                        )
-                    })
                     .when(show_writes, |d| {
                         d.child(
                             self.action(

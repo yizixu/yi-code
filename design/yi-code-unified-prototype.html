@@ -1,0 +1,2493 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>yi-code · 项目/群聊/Bot/会话 融合交互原型</title>
+<style>
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; overflow: hidden; }
+body {
+  font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+  background: #10152c;
+  color: #f5f6ff;
+  -webkit-font-smoothing: antialiased;
+}
+button, input, textarea, select { font: inherit; color: inherit; outline: none; background: none; border: 0; margin: 0; padding: 0; }
+button {
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  border-radius: 9px; white-space: nowrap; transition: background .15s, color .15s, border-color .15s, box-shadow .15s, transform .12s;
+}
+button:hover { background: var(--over); color: var(--fg); }
+button:active { background: var(--on); }
+button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
+  outline: 2px solid var(--lilac); outline-offset: 2px;
+}
+button:disabled { opacity: .45; pointer-events: none; }
+[hidden] { display: none !important; }
+svg { display: block; flex: none; }
+.ico { width: 16px; height: 16px; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+.ico.agent { stroke: none; color: var(--lilac); }
+.ico.sm { width: 14px; height: 14px; }
+.ico.xs { width: 12px; height: 12px; }
+.mono, code, pre { font-family: "Cascadia Mono", Consolas, "SF Mono", monospace; }
+.flex { display: flex; align-items: center; min-width: 0; }
+.spacer { flex: 1; min-width: 0; }
+.trunc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.pos { color: var(--green); }
+.neg { color: var(--red); }
+.warn { color: var(--gold); }
+.info { color: var(--blue); }
+.mut { color: var(--mut); }
+.sub { color: var(--sub); }
+
+#app {
+  --fg: #f5f6ff; --soft: #d7daed; --sub: #aeb5d2; --mut: #8e97b8;
+  --line: #d0dbff24; --edge: #e0e5ff38; --over: #e3eaff12; --on: #e3eaff20;
+  --glass: #12162da0; --paper: #131629df; --tint: #a8a0ff26; --tint-strong: #a8a0ff3b;
+  --lilac: #beb7ff; --ink: #1e1c3f; --bubble: #6d66b44d; --accent-edge: #cac9ff42;
+  --inset: #0b0e1f78; --card: #191e38cc; --menu: #20253ef5; --edit: #dce3ff12;
+  --green: #72ddbe; --green-bg: #72ddbe1c; --red: #ff99ae; --red-bg: #ff99ae1c;
+  --blue: #8dcaff; --blue-bg: #8dcaff1c; --gold: #efbc87; --gold-bg: #efbc871e;
+  --add: #48cc9c1a; --remove: #f865841d;
+  --rail: 284px; --review: 368px;
+  position: relative; width: 100vw; height: 100vh; overflow: hidden; isolation: isolate;
+  display: flex; flex-direction: column;
+  color: var(--fg); background: #10152c; font-size: 13.5px;
+}
+#app.light {
+  --fg: #18213b; --soft: #313c5c; --sub: #526080; --mut: #6c7794;
+  --line: #2e366322; --edge: #ffffffd6; --over: #3140680f; --on: #44548a1e;
+  --glass: #f6f8ffa8; --paper: #fdfdffee; --tint: #6c68db1e; --tint-strong: #6c68db2e;
+  --lilac: #574cba; --ink: #ffffff; --bubble: #e0defc; --accent-edge: #6f6ab83d;
+  --inset: #ebedf8c8; --card: #fffffff0; --menu: #fafbfff8; --edit: #ffffffb8;
+  --green: #007556; --green-bg: #009c7218; --red: #b53754; --red-bg: #d93f6318;
+  --blue: #235cab; --blue-bg: #2a71d018; --gold: #9a5b14; --gold-bg: #db89231f;
+  --add: #21b2821c; --remove: #f055741e;
+  background: #e6edff;
+}
+#app.left-closed { --rail: 0px; }
+#app.right-closed { --review: 0px; }
+@media (max-width: 1330px) {
+  #app { --rail: 258px; --review: 334px; }
+  #app.left-closed { --rail: 0px; }
+  #app.right-closed { --review: 0px; }
+}
+
+#wall { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -2; pointer-events: none; }
+#app.light #wall { filter: brightness(1.56) saturate(.72); }
+#app.light::before { content: ""; position: absolute; inset: 0; background: #e6edffc7; z-index: -1; pointer-events: none; }
+
+/* ---------- Top Prototype Tour Bar ---------- */
+.tour-bar {
+  height: 42px; flex: none; padding: 0 12px; gap: 8px;
+  border-bottom: 1px solid var(--line);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--lilac) 12%, transparent), transparent 40%, color-mix(in srgb, var(--blue) 9%, transparent)), var(--glass);
+  backdrop-filter: blur(22px);
+  z-index: 30;
+}
+.tour-badge {
+  display: inline-flex; align-items: center; gap: 7px; flex: none;
+  font-size: 12px; font-weight: 600; color: var(--fg); padding-right: 4px;
+}
+.tour-badge .dot-live {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--green);
+  box-shadow: 0 0 0 3px var(--green-bg);
+}
+.tour-pills { display: flex; align-items: center; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.tour-pills::-webkit-scrollbar { display: none; }
+.tour-pill {
+  height: 27px; padding: 0 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+  color: var(--soft); border: 1px solid var(--line); background: var(--over); flex: none; gap: 5px;
+}
+.tour-pill .num {
+  width: 15px; height: 15px; border-radius: 50%; font-size: 10px; font-weight: 700;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--on); color: var(--fg);
+}
+.tour-pill:hover { border-color: var(--accent-edge); background: var(--on); }
+.tour-pill.active {
+  background: var(--tint-strong); border-color: var(--accent-edge); color: var(--fg);
+  box-shadow: inset 0 1px #ffffff1c;
+}
+.tour-pill.active .num { background: var(--lilac); color: var(--ink); }
+.tour-action {
+  height: 27px; padding: 0 9px; border-radius: 8px; font-size: 11.5px; font-weight: 500;
+  border: 1px solid var(--line); background: var(--over); color: var(--soft); flex: none;
+}
+.tour-action:hover { border-color: var(--accent-edge); background: var(--on); }
+.tour-action.primary { background: var(--tint); border-color: var(--accent-edge); color: var(--lilac); }
+
+/* ---------- Workbench Header ---------- */
+.topbar {
+  height: 48px; flex: none; padding: 0 14px; gap: 8px; z-index: 20;
+}
+.brand { gap: 8px; flex: none; margin-right: 4px; }
+.mark {
+  width: 28px; height: 28px; border-radius: 9px;
+  background: linear-gradient(145deg, #353957, #0e1122);
+  border: 1px solid #ffffff30; box-shadow: 0 3px 8px #0a0e2740, inset 0 1px 1px #ffffff24;
+}
+.brand b { font-size: 16px; font-weight: 700; letter-spacing: -.4px; }
+.ib { width: 30px; height: 30px; color: var(--soft); flex: none; border-radius: 8px; }
+.ib-sm { width: 25px; height: 25px; color: var(--sub); flex: none; border-radius: 7px; }
+.top-pill {
+  height: 29px; padding: 0 10px; border-radius: 9px; font-size: 12px;
+  color: var(--soft); border: 1px solid var(--line); background: var(--over); flex: none;
+}
+.top-pill:hover { background: var(--on); border-color: var(--edge); }
+.top-pill.host .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
+.top-pill.host.remote .dot { background: var(--blue); }
+.crumb { gap: 6px; color: var(--soft); font-size: 13px; min-width: 0; }
+.crumb strong { color: var(--fg); font-weight: 600; }
+.branch-pill {
+  height: 27px; padding: 0 9px; border-radius: 8px; font-size: 12px;
+  color: var(--soft); border: 1px solid var(--line); background: var(--over); flex: none;
+}
+.pending-btn {
+  height: 29px; padding: 0 10px; border-radius: 9px; font-size: 12px; font-weight: 600; flex: none;
+  border: 1px solid color-mix(in srgb, var(--gold) 38%, transparent);
+  background: var(--gold-bg); color: var(--gold);
+}
+.pending-btn.unread-only {
+  border-color: color-mix(in srgb, var(--green) 36%, transparent);
+  background: var(--green-bg); color: var(--green);
+}
+.pending-btn.clear {
+  border-color: var(--line); background: var(--over); color: var(--sub); font-weight: 500;
+}
+.pending-btn kbd {
+  font-size: 10px; padding: 1px 4px; border-radius: 4px; background: #00000022; border: 1px solid currentColor; opacity: .75;
+}
+.vdiv { width: 1px; height: 16px; background: var(--line); margin: 0 2px; flex: none; }
+
+/* ---------- Main Three-Column Glass Shell ---------- */
+.shell {
+  flex: 1; min-height: 0; min-width: 0;
+  display: grid; grid-template-columns: var(--rail) minmax(0, 1fr) var(--review);
+  padding: 0 11px 11px; gap: 10px;
+  transition: grid-template-columns .22s ease;
+}
+#app.left-closed .shell { gap: 10px; grid-template-columns: 0px minmax(0, 1fr) var(--review); }
+#app.right-closed .shell { grid-template-columns: var(--rail) minmax(0, 1fr) 0px; }
+#app.left-closed.right-closed .shell { grid-template-columns: 0px minmax(0, 1fr) 0px; gap: 0; }
+.left-closed .rail, .right-closed .inspector { visibility: hidden; pointer-events: none; border-width: 0; padding: 0; opacity: 0; }
+.pane {
+  min-width: 0; min-height: 0; border-radius: 20px;
+  border: 1px solid var(--edge);
+  background: linear-gradient(145deg, #ffffff08, transparent 44%), var(--glass);
+  backdrop-filter: blur(24px) saturate(118%);
+  box-shadow: inset 0 1px #ffffff16, 0 10px 28px #080f232e;
+  display: flex; flex-direction: column; overflow: hidden; position: relative;
+  transition: opacity .18s;
+}
+.pane.center { background: linear-gradient(160deg, #ffffff05, transparent 34%), var(--paper); }
+
+/* Scenario Highlight Pulse */
+.spotlight {
+  box-shadow: 0 0 0 2px var(--lilac), 0 0 24px color-mix(in srgb, var(--lilac) 34%, transparent), inset 0 1px #ffffff24 !important;
+  animation: pulseRing 1.5s ease-out 2;
+}
+@keyframes pulseRing {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--lilac) 75%, transparent), 0 0 0 2px var(--lilac); }
+  100% { box-shadow: 0 0 0 10px color-mix(in srgb, var(--lilac) 0%, transparent), 0 0 0 2px var(--lilac); }
+}
+
+/* ---------- Scenario Toast Hint ---------- */
+.guide-banner {
+  margin: 0 11px 8px; padding: 6px 12px; border-radius: 11px; flex: none;
+  border: 1px solid var(--accent-edge);
+  background: linear-gradient(90deg, var(--tint), color-mix(in srgb, var(--blue) 9%, transparent));
+  font-size: 12px; color: var(--soft); gap: 8px; z-index: 15;
+}
+.guide-banner strong { color: var(--lilac); font-weight: 600; flex: none; }
+.guide-banner .close-hint { width: 22px; height: 22px; margin-left: auto; color: var(--sub); }
+
+/* ---------- Left Rail ---------- */
+.rail { padding: 12px 10px 10px; }
+.search {
+  flex: none; height: 34px; padding: 0 9px; gap: 7px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--inset); margin-bottom: 10px;
+}
+.search:focus-within { border-color: var(--lilac); }
+.search input { flex: 1; min-width: 0; font-size: 12.5px; color: var(--fg); }
+.search input::placeholder { color: var(--sub); }
+.search kbd {
+  font-size: 10px; padding: 1px 5px; border-radius: 5px;
+  background: var(--over); border: 1px solid var(--line); color: var(--sub); flex: none;
+}
+.rail-scroll { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; padding-right: 1px; }
+.rail-scroll::-webkit-scrollbar { width: 5px; }
+.rail-scroll::-webkit-scrollbar-thumb { background: var(--line); border-radius: 99px; }
+
+.sec-head {
+  height: 28px; padding: 0 4px 0 6px; margin-top: 8px; gap: 5px;
+  font-size: 11px; font-weight: 700; letter-spacing: .5px; color: var(--sub);
+}
+.sec-head:first-child { margin-top: 0; }
+.sec-head .fold-btn {
+  height: 24px; padding: 0 4px 0 2px; gap: 4px; color: var(--sub); font-size: 11px; font-weight: 700;
+  border-radius: 6px; justify-content: flex-start; flex: 1; min-width: 0;
+}
+.sec-head .fold-btn:hover { color: var(--fg); }
+.sec-head .chev { transition: transform .16s; }
+.sec-head .fold-btn[aria-expanded="false"] .chev { transform: rotate(-90deg); }
+.sec-head .count-tag {
+  font-size: 10px; font-weight: 600; padding: 0 5px; height: 16px; border-radius: 99px;
+  background: var(--over); color: var(--mut); display: inline-flex; align-items: center;
+}
+.sec-rule { border-top: 1px solid var(--line); margin: 9px 6px 2px; }
+
+/* Bot Roster Grid */
+.roster-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; margin: 3px 0 4px; }
+  .bot-tile {
+  position: relative; height: 44px; padding: 5px 6px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--card);
+  display: flex; align-items: center; gap: 6px; justify-content: flex-start; text-align: left; min-width: 0;
+}
+.bot-tile:hover { border-color: var(--accent-edge); background: var(--over); }
+.bot-tile.selected { border-color: var(--lilac); background: var(--tint); }
+.bot-avatar {
+  position: relative; width: 28px; height: 28px; border-radius: 9px; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 12px; font-weight: 700; color: #fff;
+}
+.bot-avatar.lg { width: 32px; height: 32px; border-radius: 10px; font-size: 13px; }
+.bot-avatar.sm { width: 20px; height: 20px; border-radius: 6px; font-size: 10px; }
+.bot-avatar .status-dot {
+  position: absolute; right: -2px; bottom: -2px; width: 9px; height: 9px; border-radius: 50%;
+  border: 1.5px solid var(--card); background: var(--green);
+}
+.bot-avatar .status-dot.busy { background: var(--lilac); animation: blink 1.4s infinite; }
+.bot-avatar .status-dot.pending { background: var(--gold); }
+.bot-avatar .status-dot.idle { background: var(--green); }
+@keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: .4; } }
+.bot-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1px; }
+.bot-meta .nm { font-size: 12px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-meta .st { font-size: 10px; color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-meta .st.pending { color: var(--gold); font-weight: 600; }
+.bot-meta .st.busy { color: var(--lilac); }
+
+/* Unified Thread List Rows */
+.thread-row {
+  width: 100%; min-height: 33px; padding: 5px 8px; border-radius: 9px; gap: 7px;
+  justify-content: flex-start; text-align: left; color: var(--soft); font-size: 12.5px;
+  border: 1px solid transparent; position: relative;
+}
+.thread-row:hover { background: var(--over); color: var(--fg); }
+.thread-row.active {
+  background: linear-gradient(100deg, var(--tint), var(--over));
+  border-color: var(--accent-edge); color: var(--fg); font-weight: 600;
+}
+.thread-row .badge-right {
+  margin-left: auto; flex: none; font-size: 10px; font-weight: 600; padding: 1px 5px;
+  border-radius: 6px; display: inline-flex; align-items: center; gap: 3px;
+}
+.badge-approval { background: var(--gold-bg); color: var(--gold); }
+.badge-unread { width: 7px; height: 7px; border-radius: 50%; background: var(--green); flex: none; margin-left: auto; }
+.badge-busy { color: var(--lilac); margin-left: auto; flex: none; }
+.badge-time { margin-left: auto; flex: none; font-size: 10.5px; color: var(--mut); }
+.badge-members {
+  flex: none; font-size: 10px; font-weight: 600; padding: 0 5px; height: 17px; border-radius: 5px;
+  background: var(--tint); color: var(--lilac); display: inline-flex; align-items: center; gap: 2px;
+}
+.thread-icon-stack { position: relative; width: 18px; height: 18px; flex: none; display: inline-flex; align-items: center; justify-content: center; }
+
+/* Project -> Workspace -> Threads Tree */
+.proj-block { margin-bottom: 4px; }
+.proj-head {
+  width: 100%; height: 31px; padding: 0 5px; gap: 6px; border-radius: 8px;
+  justify-content: flex-start; font-size: 13px; font-weight: 650; color: var(--fg);
+}
+.proj-head .chev { color: var(--sub); transition: transform .16s; margin-left: auto; }
+.proj-head[aria-expanded="false"] .chev { transform: rotate(-90deg); }
+.proj-children { margin: 2px 0 4px 11px; padding-left: 8px; border-left: 1px solid var(--line); display: flex; flex-direction: column; gap: 3px; }
+.ws-head {
+  height: 27px; padding: 0 3px 0 6px; border-radius: 7px; gap: 5px;
+  color: var(--soft); font-size: 12px; font-weight: 600;
+}
+.ws-head:hover { background: var(--over); }
+.ws-head .ws-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-head .ws-add { opacity: .65; width: 21px; height: 21px; border-radius: 6px; }
+.ws-head:hover .ws-add { opacity: 1; color: var(--lilac); }
+.ws-threads { margin: 1px 0 3px 9px; padding-left: 7px; border-left: 1px solid var(--line); display: flex; flex-direction: column; gap: 2px; }
+.ws-threads .thread-row { min-height: 31px; padding: 4px 6px; font-size: 12px; }
+
+.rail-foot {
+  margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); flex: none;
+  display: flex; align-items: center; gap: 4px;
+}
+.rail-foot button { flex: 1; height: 29px; font-size: 11.5px; color: var(--sub); justify-content: flex-start; padding: 0 8px; }
+
+/* ---------- Center Pane ---------- */
+.tab-strip {
+  height: 44px; flex: none; padding: 0 9px; gap: 5px;
+  border-bottom: 1px solid var(--line);
+  background: linear-gradient(105deg, #ffffff05, transparent);
+}
+.tabs-scroll { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.tabs-scroll::-webkit-scrollbar { display: none; }
+.ws-tab {
+  height: 30px; padding: 0 7px 0 9px; border-radius: 9px; gap: 6px; flex: none; max-width: 210px;
+  font-size: 12px; color: var(--sub); border: 1px solid transparent;
+}
+.ws-tab:hover { background: var(--over); color: var(--soft); }
+.ws-tab.active {
+  background: var(--tint); border-color: var(--accent-edge); color: var(--fg); font-weight: 600;
+}
+.ws-tab .tx { width: 17px; height: 17px; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; color: var(--mut); margin-left: 1px; }
+.ws-tab .tx:hover { background: var(--on); color: var(--fg); }
+.ws-tab .t-cnt {
+  font-size: 10px; font-weight: 700; padding: 0 4px; height: 15px; border-radius: 4px;
+  background: var(--on); color: var(--lilac); display: inline-flex; align-items: center;
+}
+.ws-tab .t-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
+
+/* Thread Roster & Memory Header */
+.roster-bar {
+  height: 41px; flex: none; padding: 0 10px; gap: 5px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--inset) 42%, transparent);
+  flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+}
+.roster-bar::-webkit-scrollbar { display: none; }
+.roster-bar .label { font-size: 10.5px; color: var(--mut); font-weight: 600; flex: none; }
+.member-chip {
+  height: 25px; padding: 0 7px 0 3px; border-radius: 999px; gap: 4px;
+  font-size: 11px; font-weight: 500; color: var(--soft);
+  border: 1px solid var(--line); background: var(--card); flex: none;
+}
+.member-chip:hover { border-color: var(--accent-edge); background: var(--over); color: var(--fg); }
+.member-chip.host { border-color: color-mix(in srgb, var(--lilac) 48%, transparent); background: var(--tint); color: var(--fg); }
+.member-chip.pending { border-color: color-mix(in srgb, var(--gold) 50%, transparent); background: var(--gold-bg); color: var(--gold); }
+.member-chip .crown { font-size: 10px; }
+.invite-btn {
+  height: 25px; padding: 0 8px; border-radius: 999px; font-size: 11px; font-weight: 600; gap: 4px;
+  color: var(--lilac); border: 1px dashed color-mix(in srgb, var(--lilac) 52%, transparent);
+  background: color-mix(in srgb, var(--tint) 55%, transparent); flex: none;
+}
+.invite-btn:hover { background: var(--tint-strong); border-style: solid; color: var(--fg); }
+.mem-pill {
+  height: 25px; padding: 0 8px; border-radius: 999px; font-size: 11px; font-weight: 500; gap: 4px;
+  color: var(--blue); border: 1px solid color-mix(in srgb, var(--blue) 35%, transparent);
+  background: var(--blue-bg); flex: none; margin-left: auto;
+}
+.mem-pill:hover { background: color-mix(in srgb, var(--blue) 26%, transparent); }
+
+/* Transcript Feed */
+.feed {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 18px 22px 10px;
+  scrollbar-width: thin; scrollbar-color: var(--line) transparent;
+}
+.feed::-webkit-scrollbar { width: 6px; }
+.feed::-webkit-scrollbar-thumb { background: var(--line); border-radius: 99px; }
+.reading { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+
+.msg-user {
+  align-self: flex-end; max-width: 84%;
+  background: var(--bubble); border: 1px solid var(--accent-edge);
+  padding: 10px 14px; border-radius: 16px 16px 4px 16px;
+  font-size: 13.5px; line-height: 1.62; color: var(--fg);
+  box-shadow: inset 0 1px #ffffff0d;
+}
+.msg-user .mention-tag {
+  display: inline-flex; align-items: center; padding: 0 5px; margin-right: 3px;
+  border-radius: 5px; font-size: 12px; font-weight: 600;
+  background: var(--tint-strong); color: var(--lilac);
+}
+.msg-user .file-tag {
+  display: inline-flex; align-items: center; padding: 0 5px; margin: 0 2px;
+  border-radius: 5px; font-size: 11.5px; font-family: "Cascadia Mono", Consolas, monospace;
+  background: var(--blue-bg); color: var(--blue);
+}
+
+.sys-divider {
+  display: flex; align-items: center; gap: 10px; margin: 4px 0;
+  font-size: 11.5px; color: var(--lilac); font-weight: 500;
+}
+.sys-divider::before, .sys-divider::after { content: ""; flex: 1; height: 1px; background: var(--accent-edge); opacity: .6; }
+.sys-divider span {
+  padding: 3px 10px; border-radius: 999px; border: 1px solid var(--accent-edge);
+  background: var(--tint); display: inline-flex; align-items: center; gap: 6px;
+}
+
+.msg-ai { display: flex; flex-direction: column; gap: 7px; max-width: 96%; }
+.msg-ai-card {
+  padding: 11px 14px; border-radius: 4px 16px 16px 16px;
+  border: 1px solid var(--line); background: var(--card);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.msg-ai-card.consult {
+  border-color: color-mix(in srgb, var(--blue) 42%, transparent);
+  background: linear-gradient(140deg, var(--blue-bg), var(--card) 55%);
+}
+.msg-ai-card.synthesis {
+  border-color: color-mix(in srgb, var(--lilac) 52%, transparent);
+  background: linear-gradient(135deg, var(--tint), var(--card) 60%);
+}
+.msg-head { display: flex; align-items: center; gap: 7px; font-size: 12px; flex-wrap: wrap; }
+.msg-author { font-weight: 650; color: var(--fg); }
+.msg-role-tag {
+  font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+  background: var(--over); color: var(--sub); border: 1px solid var(--line);
+}
+.msg-role-tag.host { background: var(--tint); color: var(--lilac); border-color: var(--accent-edge); }
+.msg-role-tag.consult { background: var(--blue-bg); color: var(--blue); border-color: color-mix(in srgb, var(--blue) 35%, transparent); }
+.msg-head .trace-btn {
+  margin-left: auto; height: 22px; padding: 0 7px; font-size: 11px; color: var(--sub);
+  border-radius: 6px; border: 1px solid var(--line); background: var(--over);
+}
+.msg-head .trace-btn:hover { color: var(--fg); border-color: var(--accent-edge); }
+.msg-body { font-size: 13.5px; line-height: 1.66; color: var(--soft); }
+.msg-body p { margin: 0 0 6px; }
+.msg-body p:last-child { margin-bottom: 0; }
+.msg-body strong { color: var(--fg); font-weight: 600; }
+.msg-body code { padding: 1px 5px; border-radius: 5px; background: var(--over); color: var(--lilac); font-size: 12px; }
+.msg-body ul { margin: 4px 0 6px 18px; padding: 0; }
+.msg-body li { margin-bottom: 3px; }
+.msg-meta { font-size: 11px; color: var(--mut); gap: 8px; }
+
+/* Tool Workflow Block */
+.workflow { font-size: 12px; }
+.wf-toggle {
+  height: 26px; padding: 0 8px 0 5px; border-radius: 7px; gap: 6px;
+  color: var(--soft); font-size: 12px; background: var(--over); border: 1px solid var(--line);
+}
+.wf-toggle .chev { transition: transform .16s; }
+.wf-toggle[aria-expanded="false"] .chev { transform: rotate(-90deg); }
+.wf-steps { margin: 5px 0 0 9px; padding-left: 14px; border-left: 1px solid var(--line); display: flex; flex-direction: column; gap: 3px; }
+.wf-step { display: flex; align-items: center; gap: 7px; height: 24px; color: var(--sub); font-size: 12px; }
+.wf-step code { color: var(--soft); font-size: 11.5px; }
+.wf-step .tail { margin-left: auto; font-size: 11px; color: var(--mut); }
+
+/* Code Box */
+.codebox { border-radius: 11px; background: var(--inset); border: 1px solid var(--line); overflow: hidden; margin-top: 2px; }
+.codebox .chead {
+  height: 30px; padding: 0 8px 0 12px; font-size: 11px; color: var(--sub);
+  border-bottom: 1px solid var(--line); background: var(--over);
+}
+.codebox pre { margin: 0; padding: 10px 13px; font-size: 12px; line-height: 1.62; color: var(--soft); overflow-x: auto; }
+.kw { color: var(--lilac); } .param { color: var(--blue); } .val { color: var(--gold); }
+
+/* Inline Approval Card */
+.approval-card {
+  margin-top: 2px; padding: 10px 12px; border-radius: 11px;
+  border: 1px solid color-mix(in srgb, var(--gold) 45%, transparent);
+  background: var(--gold-bg);
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.approval-card.approved { border-color: color-mix(in srgb, var(--green) 42%, transparent); background: var(--green-bg); }
+.approval-card.rejected { border-color: color-mix(in srgb, var(--red) 40%, transparent); background: var(--red-bg); }
+.approval-info { flex: 1; min-width: 180px; }
+.approval-info .atitle { font-size: 12.5px; font-weight: 650; color: var(--fg); display: flex; align-items: center; gap: 6px; }
+.approval-info .adesc { font-size: 11.5px; color: var(--soft); margin-top: 2px; }
+.approval-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.btn-approve {
+  height: 28px; padding: 0 11px; border-radius: 8px; font-size: 12px; font-weight: 600;
+  background: var(--green); color: #0b261e;
+}
+.btn-approve:hover { filter: brightness(1.08); background: var(--green); color: #0b261e; }
+.btn-reject {
+  height: 28px; padding: 0 10px; border-radius: 8px; font-size: 12px; font-weight: 500;
+  border: 1px solid color-mix(in srgb, var(--red) 42%, transparent); color: var(--red); background: var(--card);
+}
+.btn-reject:hover { background: var(--red-bg); color: var(--red); }
+
+/* Host Synthesis Actions */
+.synth-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; padding-top: 2px; }
+.synth-btn {
+  height: 29px; padding: 0 11px; border-radius: 8px; font-size: 12px; font-weight: 600;
+  background: var(--lilac); color: var(--ink);
+}
+.synth-btn:hover { background: var(--lilac); color: var(--ink); filter: brightness(1.08); }
+.synth-btn.ghost {
+  background: var(--over); color: var(--soft); border: 1px solid var(--line); font-weight: 500;
+}
+.synth-btn.ghost:hover { background: var(--on); border-color: var(--accent-edge); color: var(--fg); }
+
+.typing-dots { display: inline-flex; gap: 4px; align-items: center; padding: 2px 0; }
+.typing-dots span { width: 5px; height: 5px; border-radius: 50%; background: var(--lilac); animation: bounce 1.1s infinite; }
+.typing-dots span:nth-child(2) { animation-delay: .15s; }
+.typing-dots span:nth-child(3) { animation-delay: .3s; }
+@keyframes bounce { 0%, 80%, 100% { opacity: .3; transform: translateY(0); } 40% { opacity: 1; transform: translateY(-3px); } }
+
+/* Composer */
+.compose-wrap { padding: 8px 18px 14px; flex: none; position: relative; }
+.compose-shell { max-width: 820px; margin: 0 auto; position: relative; }
+.route-bar {
+  display: flex; align-items: center; gap: 5px; margin-bottom: 6px; overflow-x: auto; scrollbar-width: none;
+}
+.route-bar::-webkit-scrollbar { display: none; }
+.route-chip {
+  height: 23px; padding: 0 8px; border-radius: 999px; font-size: 11px; font-weight: 500; flex: none;
+  border: 1px solid var(--line); background: var(--over); color: var(--sub);
+}
+.route-chip:hover { color: var(--fg); border-color: var(--accent-edge); }
+.route-chip.active { background: var(--tint-strong); border-color: var(--accent-edge); color: var(--fg); font-weight: 600; }
+.compose {
+  padding: 11px 12px 9px; border-radius: 16px;
+  border: 1px solid var(--accent-edge);
+  background: linear-gradient(125deg, color-mix(in srgb, var(--lilac) 10%, transparent), transparent 55%), var(--edit);
+  box-shadow: inset 0 1px #ffffff0e, 0 8px 20px #08091c22;
+}
+.compose:focus-within { border-color: var(--lilac); }
+.compose textarea {
+  display: block; width: 100%; resize: none; min-height: 44px; max-height: 110px;
+  font-size: 13.5px; line-height: 1.55; padding: 0 3px; color: var(--fg);
+}
+.compose textarea::placeholder { color: var(--sub); }
+.compose-tools { gap: 4px; margin-top: 6px; }
+.compose-tools .pick { height: 27px; padding: 0 7px; font-size: 11.5px; color: var(--soft); border-radius: 7px; }
+.send-btn {
+  width: 38px; height: 29px; border-radius: 9px;
+  background: var(--lilac); color: var(--ink);
+  box-shadow: 0 2px 8px #0e143336, inset 0 1px #ffffff44;
+}
+.send-btn:hover { background: var(--lilac); color: var(--ink); filter: brightness(1.08); }
+
+/* @ Mention Popup */
+.mention-pop {
+  position: absolute; left: 0; bottom: calc(100% + 7px); width: min(390px, 100%);
+  max-height: 290px; overflow-y: auto; padding: 6px; z-index: 60;
+  border-radius: 14px; border: 1px solid var(--edge);
+  background: var(--menu); box-shadow: 0 14px 36px #06091b70; backdrop-filter: blur(22px);
+}
+.mention-group-label { font-size: 10.5px; font-weight: 700; color: var(--mut); padding: 5px 8px 3px; letter-spacing: .4px; }
+.mention-item {
+  width: 100%; padding: 6px 8px; border-radius: 8px; gap: 8px; justify-content: flex-start; text-align: left;
+  font-size: 12px; color: var(--soft);
+}
+.mention-item:hover, .mention-item.focused { background: var(--tint); color: var(--fg); }
+.mention-item .m-desc { font-size: 11px; color: var(--mut); margin-left: auto; flex: none; }
+.mention-item .m-pill {
+  font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 5px;
+  background: var(--blue-bg); color: var(--blue); margin-left: auto; flex: none;
+}
+
+/* ---------- Right Inspector Pane ---------- */
+.insp-strip {
+  height: 44px; flex: none; padding: 0 7px; gap: 3px;
+  border-bottom: 1px solid var(--line);
+}
+.insp-tab {
+  flex: 1; min-width: 0; height: 30px; padding: 0 4px; border-radius: 9px;
+  font-size: 11px; font-weight: 500; color: var(--sub); gap: 3px;
+}
+.insp-tab.active {
+  color: var(--fg); background: var(--tint); border: 1px solid var(--accent-edge); font-weight: 600;
+}
+.insp-tab .it-badge {
+  font-size: 10px; font-weight: 700; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 99px;
+  background: var(--gold-bg); color: var(--gold); display: inline-flex; align-items: center; justify-content: center;
+}
+.insp-body { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 11px; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.insp-body::-webkit-scrollbar { width: 5px; }
+.insp-body::-webkit-scrollbar-thumb { background: var(--line); border-radius: 99px; }
+
+.insp-card {
+  padding: 10px 11px; border-radius: 13px; border: 1px solid var(--line); background: var(--card);
+  display: flex; flex-direction: column; gap: 7px;
+}
+.insp-card-title { font-size: 12px; font-weight: 650; color: var(--fg); display: flex; align-items: center; gap: 6px; }
+.insp-sub-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.sub-chip {
+  height: 26px; padding: 0 8px 0 4px; border-radius: 999px; gap: 5px; font-size: 11.5px;
+  color: var(--soft); border: 1px solid var(--line); background: var(--over);
+}
+.sub-chip.active { background: var(--tint-strong); border-color: var(--accent-edge); color: var(--fg); font-weight: 600; }
+
+.trace-timeline { display: flex; flex-direction: column; gap: 8px; padding-left: 8px; border-left: 1px solid var(--line); margin-left: 5px; }
+.trace-item { position: relative; padding-left: 12px; display: flex; flex-direction: column; gap: 2px; }
+.trace-item::before {
+  content: ""; position: absolute; left: -12.5px; top: 5px; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--green); border: 1.5px solid var(--card);
+}
+.trace-item.pending::before { background: var(--gold); }
+.trace-item.running::before { background: var(--lilac); }
+.trace-item .t-title { font-size: 12px; font-weight: 500; color: var(--fg); }
+.trace-item .t-detail { font-size: 11px; color: var(--sub); font-family: "Cascadia Mono", Consolas, monospace; word-break: break-all; }
+
+.whisper-foot {
+  padding: 10px 12px 12px; border-top: 1px solid var(--line); flex: none;
+  background: color-mix(in srgb, var(--inset) 46%, transparent);
+}
+.whisper-label { font-size: 11px; color: var(--sub); margin-bottom: 5px; display: flex; align-items: center; gap: 5px; }
+.whisper-box {
+  display: flex; align-items: flex-end; gap: 6px; padding: 6px 6px 6px 10px;
+  border-radius: 11px; border: 1px solid var(--line); background: var(--inset);
+}
+.whisper-box:focus-within { border-color: var(--lilac); }
+.whisper-box textarea { flex: 1; resize: none; height: 36px; font-size: 12px; line-height: 1.45; color: var(--fg); }
+.whisper-log { display: flex; flex-direction: column; gap: 5px; }
+.whisper-msg {
+  padding: 6px 9px; border-radius: 8px; font-size: 11.5px; line-height: 1.45;
+  background: var(--tint); border: 1px solid var(--accent-edge); color: var(--fg);
+}
+.whisper-msg small { display: block; color: var(--sub); font-size: 10px; margin-top: 2px; }
+
+/* Review Diff Attribution */
+.diff-file {
+  width: 100%; padding: 7px 9px; border-radius: 10px; border: 1px solid transparent;
+  justify-content: flex-start; text-align: left; gap: 7px; font-size: 12px; color: var(--soft);
+}
+.diff-file:hover { background: var(--over); }
+.diff-file.selected { background: var(--tint); border-color: var(--accent-edge); color: var(--fg); }
+.owner-tag {
+  font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+  background: var(--on); color: var(--soft); flex: none;
+}
+.diff-box { border-radius: 11px; border: 1px solid var(--line); background: var(--inset); overflow: hidden; }
+.diff-head { height: 34px; padding: 0 9px; font-size: 12px; border-bottom: 1px solid var(--line); background: var(--over); gap: 6px; }
+.diff-lines { padding: 6px 0; overflow-x: auto; font-family: "Cascadia Mono", Consolas, monospace; font-size: 11.5px; line-height: 1.65; }
+.diff-line { display: flex; white-space: pre; padding: 0 8px 0 0; }
+.diff-line .ln { width: 32px; text-align: right; color: var(--mut); flex: none; padding-right: 6px; }
+.diff-line .sg { width: 16px; text-align: center; flex: none; }
+.diff-line.add { background: var(--add); } .diff-line.add .sg { color: var(--green); }
+.diff-line.del { background: var(--remove); } .diff-line.del .sg { color: var(--red); }
+
+/* Memory 3-Layer Stack */
+.mem-layer {
+  padding: 10px 11px; border-radius: 12px; border: 1px solid var(--line); background: var(--card);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.mem-layer.global { border-left: 3px solid var(--blue); }
+.mem-layer.project { border-left: 3px solid var(--green); }
+.mem-layer.bot { border-left: 3px solid var(--lilac); }
+.mem-item {
+  font-size: 12px; line-height: 1.48; color: var(--soft);
+  padding: 5px 8px; border-radius: 7px; background: var(--over);
+  display: flex; align-items: flex-start; gap: 6px;
+}
+.mem-add-row { display: flex; gap: 5px; margin-top: 2px; }
+.mem-add-row input {
+  flex: 1; height: 27px; padding: 0 8px; border-radius: 7px; font-size: 11.5px;
+  border: 1px solid var(--line); background: var(--inset); color: var(--fg);
+}
+.mem-add-row button {
+  height: 27px; padding: 0 9px; border-radius: 7px; font-size: 11px; font-weight: 600;
+  background: var(--tint); border: 1px solid var(--accent-edge); color: var(--lilac);
+}
+
+/* File Tree & Terminal */
+.file-row { width: 100%; height: 27px; padding: 0 7px; border-radius: 7px; justify-content: flex-start; font-size: 12px; color: var(--soft); gap: 6px; }
+.file-row:hover { background: var(--over); color: var(--fg); }
+.term-box {
+  padding: 10px 11px; border-radius: 11px; border: 1px solid var(--line);
+  background: #090d1ae6; color: #d5dcf7; font-size: 11.5px; line-height: 1.62;
+  white-space: pre-wrap; word-break: break-word;
+}
+#app.light .term-box { background: #1a2138; color: #e5ebff; }
+
+/* ---------- Floating Popover ---------- */
+.popover {
+  position: fixed; z-index: 90; min-width: 224px; max-width: 310px; padding: 7px;
+  border-radius: 14px; border: 1px solid var(--edge);
+  background: var(--menu); box-shadow: 0 16px 40px #06091b7a; backdrop-filter: blur(24px);
+}
+.pop-title { padding: 4px 8px 6px; font-size: 11.5px; font-weight: 650; color: var(--fg); border-bottom: 1px solid var(--line); margin-bottom: 4px; display: flex; align-items: center; gap: 6px; }
+.pop-item {
+  width: 100%; min-height: 31px; padding: 4px 9px; border-radius: 8px;
+  justify-content: flex-start; text-align: left; font-size: 12px; color: var(--soft); gap: 7px;
+}
+.pop-item:hover { background: var(--on); color: var(--fg); }
+.pop-item.accent { color: var(--lilac); font-weight: 600; }
+.pop-item.checked { background: var(--tint); color: var(--fg); }
+.pop-sep { border-top: 1px solid var(--line); margin: 5px 4px; }
+.pop-check {
+  width: 15px; height: 15px; border-radius: 4px; border: 1px solid var(--edge); flex: none;
+  display: inline-flex; align-items: center; justify-content: center; background: var(--inset);
+}
+.pop-check.on { background: var(--lilac); border-color: var(--lilac); color: var(--ink); }
+.pop-field { padding: 4px 6px; }
+.pop-field label { display: block; font-size: 10.5px; color: var(--mut); margin-bottom: 4px; font-weight: 600; }
+.pop-field input, .pop-field select {
+  width: 100%; height: 29px; padding: 0 8px; border-radius: 8px; font-size: 12px;
+  border: 1px solid var(--line); background: var(--inset); color: var(--fg);
+}
+.pop-field select option { background: #1e233b; color: #f5f6ff; }
+#app.light .pop-field select option { background: #ffffff; color: #18213b; }
+.pop-footer { display: flex; gap: 6px; padding: 6px 6px 2px; border-top: 1px solid var(--line); margin-top: 5px; }
+.pop-btn {
+  flex: 1; height: 29px; border-radius: 8px; font-size: 12px; font-weight: 600;
+  background: var(--lilac); color: var(--ink);
+}
+.pop-btn.sec { background: var(--over); color: var(--soft); border: 1px solid var(--line); }
+
+/* ---------- Modal Overlay ---------- */
+.modal-backdrop {
+  position: fixed; inset: 0; z-index: 120; background: #070a189e; backdrop-filter: blur(8px);
+  display: flex; align-items: center; justify-content: center; padding: 20px;
+}
+.modal {
+  width: min(860px, 100%); max-height: calc(100vh - 48px); overflow-y: auto;
+  border-radius: 20px; border: 1px solid var(--edge);
+  background: var(--menu); box-shadow: 0 24px 60px #0407169e; padding: 20px 22px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.modal.sm { width: min(520px, 100%); }
+.modal-head { display: flex; align-items: center; gap: 10px; }
+.modal-head h2 { margin: 0; font-size: 17px; font-weight: 700; }
+.modal-close { margin-left: auto; width: 30px; height: 30px; }
+
+.compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 720px) { .compare-grid { grid-template-columns: 1fr; } }
+.compare-col {
+  padding: 13px; border-radius: 14px; border: 1px solid var(--line); background: var(--card);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.compare-col.new { border-color: color-mix(in srgb, var(--lilac) 50%, transparent); background: linear-gradient(155deg, var(--tint), var(--card) 58%); }
+.compare-col h3 { margin: 0; font-size: 13.5px; display: flex; align-items: center; gap: 6px; }
+.compare-box {
+  padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--inset);
+  font-size: 12px; line-height: 1.5; color: var(--soft);
+}
+.compare-box strong { color: var(--fg); }
+.map-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.map-table th, .map-table td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+.map-table th { color: var(--sub); font-weight: 600; font-size: 11px; }
+.map-table code { color: var(--lilac); font-size: 11.5px; }
+
+.form-grid { display: flex; flex-direction: column; gap: 11px; }
+.form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.form-field { display: flex; flex-direction: column; gap: 4px; }
+.form-field label { font-size: 11.5px; font-weight: 600; color: var(--sub); }
+.form-field input, .form-field textarea, .form-field select {
+  padding: 7px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--inset);
+  font-size: 12.5px; color: var(--fg);
+}
+.form-field textarea { min-height: 76px; resize: vertical; line-height: 1.5; }
+.skill-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.skill-tag {
+  height: 25px; padding: 0 9px; border-radius: 999px; font-size: 11.5px;
+  border: 1px solid var(--line); background: var(--over); color: var(--sub);
+}
+.skill-tag.on { background: var(--tint-strong); border-color: var(--accent-edge); color: var(--fg); font-weight: 600; }
+
+/* Inline Feedback Toast */
+.mini-toast {
+  position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 150;
+  padding: 7px 14px; border-radius: 999px; font-size: 12px; font-weight: 500;
+  background: var(--menu); border: 1px solid var(--accent-edge); color: var(--fg);
+  box-shadow: 0 10px 28px #05081980;
+}
+</style>
+</head>
+<body>
+<!-- Inline Vector Symbol Library -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="i-panel-left" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></symbol>
+  <symbol id="i-panel-right" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.9-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+  <symbol id="i-git-branch" viewBox="0 0 24 24"><path d="M15 6a9 9 0 0 0-9 9V3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12.8 2.2-10.2 3.9 8.6 3.9 10.2-3.9Z"/><path d="m2 12 8.6 3.9L22 12"/><path d="m2 17 8.6 3.9L22 17"/></symbol>
+  <symbol id="i-bot" viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/></symbol>
+  <symbol id="i-msg" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol>
+  <symbol id="i-brain" viewBox="0 0 24 24"><path d="M12 18V5M15 13a4.2 4.2 0 0 1-3-4 4.2 4.2 0 0 1-3 4"/><path d="M17.6 6.5a3 3 0 1 0-11.2 0"/><path d="M18 18a4 4 0 0 0 2-7.5M6 18a4 4 0 0 1-2-7.5"/><path d="M20 17.5A4 4 0 1 1 12 18a4 4 0 1 1-8-.5"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="m18 16 4-4-4-4M6 8l-4 4 4 4M14.5 4l-5 16"/></symbol>
+  <symbol id="i-file-code" viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8l6 6v12a2 2 0 0 1-2 2z"/><path d="M14 2v6h6M10 13l-2 2 2 2M14 13l2 2-2 2"/></symbol>
+  <symbol id="i-file-diff" viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8l6 6v12a2 2 0 0 1-2 2z"/><path d="M9 11h6M12 8v6M9 17h6"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8"/></symbol>
+  <symbol id="i-at" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M20 4v7a4 4 0 0 1-4 4H4"/><path d="m9 10-5 5 5 5"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M6.3 17.7l-1.4 1.4M19.1 4.9l-1.4 1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.5A9 9 0 1 1 11.5 3a7 7 0 0 0 9.5 9.5z"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/></symbol>
+  <symbol id="i-circle-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="m12 3-1.9 5.8L4 10.7l6.1 1.9L12 18.5l1.9-5.9 6.1-1.9-6.1-1.9Z"/><path d="M5 3v4M3 5h4M19 17v4M17 19h4"/></symbol>
+  <symbol id="i-git-pull" viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7M6 9v12"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3H9a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8V9a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z"/></symbol>
+  <symbol id="i-compare" viewBox="0 0 24 24"><rect width="8" height="16" x="3" y="4" rx="2"/><rect width="8" height="16" x="13" y="4" rx="2"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></symbol>
+  <symbol id="i-user-plus" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
+  <symbol id="i-codex" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd" d="M8.09.46a6.1 6.1 0 0 1 3.04-.42c1.33.16 2.52.72 3.57 1.7a.12.12 0 0 0 .1.03 6 6 0 0 1 4.06.37l.22.1a6.06 6.06 0 0 1 2.92 3.2c.28.68.42 1.39.42 2.13 0 .56-.06 1.1-.18 1.63a.17.17 0 0 0 .04.15 5.98 5.98 0 0 1 1.58 2.9c.38 1.9-.01 3.61-1.18 5.13l-.19.22a6.06 6.06 0 0 1-2.93 1.85.16.16 0 0 0-.1.1 6.05 6.05 0 0 1-.99 2c-1.2 1.58-2.96 2.46-4.95 2.45-1.58-.01-2.99-.59-4.21-1.74a.15.15 0 0 0-.14-.03c-.52.17-1.04.19-1.6.18a5.9 5.9 0 0 1-2.6-.62 6.06 6.06 0 0 1-2.15-1.78c-.2-.27-.4-.52-.55-.82a7.7 7.7 0 0 1-.5-1.28 6.1 6.1 0 0 1-.01-3.07.12.12 0 0 0-.03-.14 5.96 5.96 0 0 1-1.38-2.2 5.2 5.2 0 0 1-.33-1.59c0-.72.06-1.43.19-2.13a6.06 6.06 0 0 1 2.57-3.5l.8-.43.87-.3a.13.13 0 0 0 .08-.09A6.02 6.02 0 0 1 5.64 2.3C6.31 1.46 7.13.85 8.09.46zm-.8 7.85a.85.85 0 0 0-1.48.84l1.7 2.96-1.7 2.85a.85.85 0 0 0 1.47.87l1.94-3.28a.85.85 0 0 0 0-.85L7.28 8.31zm5.44 6.24a.85.85 0 0 0 0 1.7h4.85a.85.85 0 0 0 0-1.7h-4.85z"/></symbol>
+  <symbol id="i-antigravity" viewBox="0 0 24 24"><path fill="currentColor" d="M19.94 20.59c1.09.82 2.73.27 1.23-1.23C16.67 15 17.62 3 12.03 3S7.39 15 2.89 19.36c-1.64 1.64.14 2.05 1.23 1.23 4.23-2.86 3.95-7.91 7.91-7.91s3.68 5.05 7.91 7.91"/></symbol>
+  <symbol id="i-ear" viewBox="0 0 24 24"><path d="M6 8.5a6.5 6.5 0 1 1 13 0c0 6-6 6-6 10a3.5 3.5 0 1 1-7 0"/><path d="M15 8.5a2.5 2.5 0 0 0-5 0v1a2 2 0 1 1 0 4"/></symbol>
+  <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></symbol>
+</defs></svg>
+
+<div id="app">
+  <!-- Frosted Silk Wallpaper -->
+  <svg id="wall" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1480 934" preserveAspectRatio="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="space" x2=".98" y2=".65">
+        <stop stop-color="#273350"/><stop offset=".4" stop-color="#13182b"/><stop offset=".8" stop-color="#222640"/><stop offset="1" stop-color="#14182b"/>
+      </linearGradient>
+      <radialGradient id="sky"><stop stop-color="#6774cc"/><stop offset="1" stop-color="#434b9a" stop-opacity="0"/></radialGradient>
+      <radialGradient id="dawn"><stop stop-color="#ae7db6"/><stop offset="1" stop-color="#a05c9e" stop-opacity="0"/></radialGradient>
+      <linearGradient id="fold" x1=".48" y1=".04" x2=".64" y2=".96">
+        <stop stop-color="#858bd9"/><stop offset=".16" stop-color="#5060ab"/><stop offset=".47" stop-color="#2b3567"/><stop offset="1" stop-color="#181e45"/>
+      </linearGradient>
+      <linearGradient id="satin" x1=".37" y1="0" x2=".62" y2="1">
+        <stop stop-color="#dda2ba"/><stop offset=".15" stop-color="#9875c0"/><stop offset=".49" stop-color="#534b91"/><stop offset="1" stop-color="#222541"/>
+      </linearGradient>
+      <linearGradient id="silk" x1=".12" y1=".25" x2=".8" y2=".58">
+        <stop stop-color="#757cc4"/><stop offset=".45" stop-color="#262c55"/><stop offset=".68" stop-color="#222855"/><stop offset="1" stop-color="#3c5497"/>
+      </linearGradient>
+    </defs>
+    <path fill="url(#space)" d="M0 0h1480v934H0z"/>
+    <ellipse cx="1250" cy="220" rx="570" ry="480" fill="url(#sky)" opacity=".6"/>
+    <ellipse cx="70" cy="697" rx="510" ry="457" fill="url(#dawn)" opacity=".85"/>
+    <path fill="url(#fold)" opacity=".8" d="M-100 368C202 432 190 808 568 721S1110 117 1630 170V990H-100Z"/>
+    <path fill="url(#satin)" d="M-80 716C211 293 483 1195 913 610Q1301 85 1580 285V980H-80Z"/>
+    <path fill="url(#silk)" d="M-100 843C145 687 367 878 581 845C924 792 1139 336 1547 405V1060H-100Z"/>
+    <ellipse cx="990" cy="940" rx="340" ry="260" fill="url(#sky)" opacity=".45"/>
+    <path fill="#0c1028" opacity=".25" d="M0 0h1480v934H0z"/>
+  </svg>
+
+  <!-- Prototype Tour Bar -->
+  <div class="tour-bar flex">
+    <div class="tour-badge"><span class="dot-live"></span><span>yi-code 融合原型 · v0.5</span></div>
+    <div class="tour-pills" id="tourPills"></div>
+    <span class="spacer"></span>
+    <button class="tour-action primary" id="btnCompare"><svg class="ico sm"><use href="#i-compare"/></svg>新旧架构对比</button>
+    <button class="tour-action" id="btnTheme" title="切换深浅主题"><svg class="ico sm" id="themeIco"><use href="#i-sun"/></svg><span id="themeTxt">浅色</span></button>
+  </div>
+
+  <!-- Workbench Header -->
+  <header class="topbar flex">
+    <div class="brand flex">
+      <svg class="mark" viewBox="0 0 100 100" aria-hidden="true"><path d="M69 24 36 77" stroke="#f3f4ff" stroke-width="13.5" stroke-linecap="round"/><circle cx="33" cy="35" r="9.2" fill="#a197ff"/></svg>
+      <b>yi-code</b>
+      <button class="ib" id="btnLeftToggle" title="折叠/展开左侧栏"><svg class="ico"><use href="#i-panel-left"/></svg></button>
+      <button class="top-pill host" id="btnHost"><span class="dot"></span><span id="hostLabel">本机 · Desktop</span><svg class="ico xs sub"><use href="#i-chevron-down"/></svg></button>
+    </div>
+    <div class="crumb flex" id="topCrumb"></div>
+    <button class="branch-pill mono" id="btnBranch"><svg class="ico xs"><use href="#i-git-branch"/></svg><span id="branchName">feat/unified-thread</span></button>
+    <span class="spacer"></span>
+    <button class="pending-btn" id="btnPending"><svg class="ico sm"><use href="#i-alert"/></svg><span id="pendingTxt">待处理 (0)</span><kbd>Ctrl+J</kbd></button>
+    <button class="top-pill" id="btnIDE"><svg class="ico sm"><use href="#i-code"/></svg><span>在 VS Code 中打开</span></button>
+    <span class="vdiv"></span>
+    <button class="ib" id="btnRightToggle" title="折叠/展开右侧栏"><svg class="ico"><use href="#i-panel-right"/></svg></button>
+  </header>
+
+  <!-- Scenario Guide Banner -->
+  <div class="guide-banner flex" id="guideBanner" hidden>
+    <strong id="guideTitle">场景导览</strong>
+    <span class="trunc" id="guideText"></span>
+    <button class="ib close-hint" id="btnCloseGuide" title="收起提示"><svg class="ico xs"><use href="#i-x"/></svg></button>
+  </div>
+
+  <!-- Main Three-Column Glass Shell -->
+  <div class="shell">
+    <!-- Left Rail: Unified Space & Bot Roster -->
+    <aside class="pane rail" id="leftRail">
+      <label class="search flex">
+        <svg class="ico sm sub"><use href="#i-search"/></svg>
+        <input id="railSearch" type="search" placeholder="搜索 Bot、空间、线程…" aria-label="搜索">
+        <kbd>Ctrl+K</kbd>
+      </label>
+      <div class="rail-scroll" id="railContent"></div>
+      <div class="rail-foot">
+        <button id="btnScheduleHint"><svg class="ico sm"><use href="#i-clock"/></svg>定时任务 (2)</button>
+        <button id="btnNewBotFoot"><svg class="ico sm"><use href="#i-plus"/></svg>新建 Bot</button>
+      </div>
+    </aside>
+
+    <!-- Center Pane: Unified Thread (1..N Participants) -->
+    <section class="pane center" id="centerPane">
+      <nav class="tab-strip flex" id="tabStrip"></nav>
+      <div class="roster-bar flex" id="rosterBar"></div>
+      <div class="feed" id="feed"></div>
+      <div class="compose-wrap">
+        <div class="compose-shell">
+          <div class="mention-pop" id="mentionPop" hidden></div>
+          <div class="route-bar" id="routeBar" hidden></div>
+          <div class="compose">
+            <textarea id="composer" placeholder="输入消息… 用 @ 点名成员、即席召唤 Bot 或引用文件，Enter 发送" aria-label="消息内容"></textarea>
+            <div class="compose-tools flex">
+              <button class="ib-sm" id="btnMentionTrigger" title="打开 @ 菜单"><svg class="ico sm"><use href="#i-at"/></svg></button>
+              <button class="pick" id="btnQuickInvite"><svg class="ico sm"><use href="#i-user-plus"/></svg><span>拉入成员</span></button>
+              <span class="vdiv"></span>
+              <span class="sub" style="font-size:11px" id="composerModeHint">1v1 · 直接对话</span>
+              <span class="spacer"></span>
+              <button class="send-btn" id="btnSend" title="发送 (Enter)"><svg class="ico sm"><use href="#i-send"/></svg></button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Pane: Context-Linked Inspector -->
+    <aside class="pane inspector" id="rightPane">
+      <nav class="insp-strip flex" id="inspTabs"></nav>
+      <div class="insp-body" id="inspBody"></div>
+      <div class="whisper-foot" id="whisperFoot" hidden></div>
+    </aside>
+  </div>
+</div>
+
+<!-- Shared Floating Popover -->
+<div class="popover" id="popover" hidden></div>
+
+<!-- Shared Modal Backdrop -->
+<div class="modal-backdrop" id="modalBackdrop" hidden></div>
+
+<!-- Transient Toast -->
+<div class="mini-toast" id="miniToast" hidden></div>
+
+<script>
+(() => {
+  const $ = s => document.querySelector(s);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const ico = (name, cls = 'sm') => `<svg class="ico ${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+
+  /* ---------------- Data Model ---------------- */
+  const NATIVE_AGENTS = [
+    { id: 'native:codex', name: 'Codex', engine: 'codex', model: 'GPT-5.4', color: 'linear-gradient(135deg,#6f64e8,#3b5ccc)', abbr: 'Cx', isNative: true },
+    { id: 'native:antigravity', name: 'Antigravity', engine: 'antigravity', model: 'Gemini 4 Neon', color: 'linear-gradient(135deg,#b075db,#5e63d6)', abbr: 'Ag', isNative: true }
+  ];
+
+  const ALL_SKILLS = ['code-review', 'second-opinion', 'rust-audit', 'ui-design', 'weekly-report', 'git-worktree', 'mcp:sqlite', 'mcp:browser'];
+
+  const state = {
+    theme: window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark',
+    host: 'local', // 'local' | 'office'
+    leftOpen: true,
+    rightOpen: true,
+    search: '',
+    activeScenario: 1,
+    guideVisible: true,
+    fold: { bots: true, scratch: true, proj: { 'yi-code': true, 'led-slint': true } },
+    activeSpaceId: 'ws:feat-unified',
+    activeThreadId: 'th:review',
+    inspTab: 'trace', // 'trace' | 'review' | 'memory' | 'files'
+    inspMemberId: 'bot:frontend',
+    selectedDiffIdx: 0,
+    routeMode: 'auto', // 'auto' | 'all' | 'discuss' | participantId
+    openTabs: {
+      'scratch': ['th:weekly', 'th:rust-trait'],
+      'ws:feat-unified': ['th:state-refactor', 'th:review', 'th:store-plan'],
+      'ws:main': ['th:readme'],
+      'ws:led-master': ['th:frame-drop']
+    },
+    drafts: {},
+    whisperLogs: {
+      'th:review|bot:frontend': [
+        { text: '导航栏优先保证 1280px 宽度不溢出，颜色沿用 yi-code-glass.html 的 lilac 变量。', time: '14:21' }
+      ],
+      'th:review|bot:reviewer': [
+        { text: '重点盯一下旧版 sessions.json 反序列化兼容和 group-member-* 的迁移。', time: '14:20' }
+      ]
+    },
+    bots: [
+      {
+        id: 'bot:arch', name: '架构顾问', abbr: '架', color: 'linear-gradient(135deg,#8d7cf5,#5369d6)',
+        engine: 'antigravity', model: 'Gemini 4 Neon',
+        prompt: '你是一名克制务实的系统架构师。优先做最小侵入演进，保持 yi-engine 与 GPUI 前端契约清晰。',
+        skills: ['second-opinion', 'git-worktree'],
+        memories: ['Store 持久化必须保持 JSON 向后兼容，新增字段一律带 #[serde(default)]。', '单聊与群聊底层统一收敛为 Thread 模型，避免维护两套消息路由。', '每个数据目录由单写引擎独占，UI 与 CLI 通过 Command/Event 通信。']
+      },
+      {
+        id: 'bot:reviewer', name: '代码审查', abbr: '审', color: 'linear-gradient(135deg,#4f9ee8,#3a66c9)',
+        engine: 'codex', model: 'GPT-5.4',
+        prompt: '专注边界条件、锁粒度、错误处理与回归风险，先给可落地的阻断级结论。',
+        skills: ['code-review', 'rust-audit'],
+        memories: ['生产代码禁止新增裸 unwrap()，错误需透传上下文或使用 anyhow::Context。', '重点核查并发插话（steer）与取消回执时的幂等性。']
+      },
+      {
+        id: 'bot:frontend', name: '前端交互', abbr: '交', color: 'linear-gradient(135deg,#d67fb8,#7b6ad9)',
+        engine: 'antigravity', model: 'Gemini 4 Neon',
+        prompt: '负责 GPUI 原生界面与毛玻璃交互设计，追求低认知负荷、清晰层级与零溢出。',
+        skills: ['ui-design', 'mcp:browser'],
+        memories: ['圆角规范：主面板 20px、卡片 12~13px、输入框 16px，沿用 yi-code-glass.html。', '左侧导航减少模式切换割裂，让用户一眼看到当前工作区的所有单聊与群聊。']
+      },
+      {
+        id: 'bot:secretary', name: '周报秘书', abbr: '秘', color: 'linear-gradient(135deg,#3fb89a,#2f7f8f)',
+        engine: 'codex', model: 'GPT-5.4',
+        prompt: '擅长汇总本周提交、提炼进度与风险，输出精炼中文周报。',
+        skills: ['weekly-report', 'mcp:sqlite'],
+        memories: ['周报按「已完成 / 进行中 / 风险阻塞 / 下周计划」四段输出，先给结论。']
+      }
+    ],
+    globalMemories: [
+      '用户姓名：易子旭',
+      '偏好简洁直接的中文技术表达，先结论后细节，不堆废话。',
+      '交互原型修改前需保留现有未提交业务代码不动。'
+    ],
+    projectMemories: {
+      'yi-code': [
+        'GPUI 桌面端与 yi-engine 共用单写 Store，CLI 与 MCP 通过 IPC/WSS 复用业务规则。',
+        '保留毛玻璃主题（深/浅双色），支持 1280px 及以上桌面窗口无横向溢出。'
+      ],
+      'led-slint': [
+        '渲染线程与解码线程解耦，帧同步抖动阈值目标 < 2ms。'
+      ]
+    },
+    projects: [
+      {
+        id: 'yi-code', name: 'yi-code', branch: 'feat/unified-thread',
+        workspaces: [
+          { id: 'ws:feat-unified', name: 'feat-unified', branch: 'feat/unified-thread', isWorktree: true },
+          { id: 'ws:main', name: 'main', branch: 'main', isWorktree: false }
+        ]
+      },
+      {
+        id: 'led-slint', name: 'led-slint-playback', branch: 'master',
+        workspaces: [
+          { id: 'ws:led-master', name: 'master', branch: 'master', isWorktree: false }
+        ]
+      }
+    ],
+    diffFiles: [
+      {
+        path: 'src/ui/navigation.rs', short: 'navigation.rs', dir: 'src/ui', ownerId: 'bot:frontend',
+        add: 64, del: 28, range: '@@ -512,8 +512,14 @@', start: 512,
+        lines: [
+          ' fn render_unified_rail(&self, cx: &mut Context<Self>) -> Div {',
+          '-    match self.ui_state.active_nav {',
+          '-        NavSection::Projects => self.projects_panel(cx),',
+          '-        NavSection::Conversations => self.scratch_panel(cx),',
+          '-        NavSection::BotsAndGroups => self.bots_groups_panel(cx),',
+          '-    }',
+          '+    col()',
+          '+        .child(self.bot_roster_grid(cx))',
+          '+        .child(self.scratch_threads_section(cx))',
+          '+        .child(self.project_space_tree(cx)) // 单聊与群聊同级混排',
+          ' }'
+        ]
+      },
+      {
+        path: 'crates/engine/src/store.rs', short: 'store.rs', dir: 'crates/engine/src', ownerId: 'bot:arch',
+        add: 22, del: 5, range: '@@ -178,6 +178,13 @@', start: 178,
+        lines: [
+          ' pub struct Thread {',
+          '     pub id: String,',
+          '     pub title: String,',
+          '+    /// 1 名即单聊，2+ 名即协作群聊，原地演进不丢历史',
+          '+    pub participants: Vec<Participant>,',
+          '+    #[serde(default)]',
+          '+    pub host_id: Option<String>,',
+          '     pub archived: bool,',
+          ' }'
+        ]
+      },
+      {
+        path: 'crates/session/src/lib.rs', short: 'lib.rs', dir: 'crates/session/src', ownerId: 'native:codex',
+        add: 19, del: 4, range: '@@ -84,5 +84,11 @@', start: 84,
+        lines: [
+          ' pub fn route_message(thread: &Thread, text: &str) -> Route {',
+          '-    Route::Single(thread.primary_agent())',
+          '+    if let Some(target) = parse_leading_mention(text) {',
+          '+        return Route::DirectOrConsult(target);',
+          '+    }',
+          '+    match thread.participants.len() {',
+          '+        1 => Route::Single(thread.participants[0].clone()),',
+          '+        _ => Route::HostOrBroadcast(thread.host_id.clone()),',
+          '+    }',
+          ' }'
+        ]
+      }
+    ],
+    threads: [
+      {
+        id: 'th:review', spaceId: 'ws:feat-unified', projectId: 'yi-code',
+        title: '架构与交互融合评审', time: '14:24', unread: false,
+        participants: ['bot:arch', 'bot:reviewer', 'bot:frontend'],
+        hostId: 'bot:arch',
+        traces: {
+          'bot:arch': { status: 'idle', summary: '已完成存储兼容方案分析', steps: [
+            { state: 'done', title: '读取 store.rs 结构定义', detail: 'crates/engine/src/store.rs:170-260' },
+            { state: 'done', title: '核验 groups.rs 与会话关联键', detail: 'crates/engine/src/store/groups.rs' }
+          ]},
+          'bot:reviewer': { status: 'busy', summary: '正在核对序列化兼容与并发锁', steps: [
+            { state: 'done', title: '扫描 legacy group-member-* 引用', detail: '14 处引用，可保留只读别名' },
+            { state: 'done', title: '检查队列回执幂等键', detail: 'message_id 跨单/群线程全局唯一' },
+            { state: 'running', title: '等待下一步改造指令', detail: '就绪，可执行 diff 重构' }
+          ]},
+          'bot:frontend': { status: 'pending', summary: '等待批准写入 navigation.rs', steps: [
+            { state: 'done', title: '梳理原活动栏 4 个割裂视图', detail: 'src/ui/navigation.rs:509-590' },
+            { state: 'done', title: '生成统一侧栏 + 混排 Tab 草案', detail: '已保留毛玻璃视觉规范' },
+            { state: 'pending', title: '请求写入 src/ui/navigation.rs', detail: '+64 / -28 · 等待用户审批' }
+          ]}
+        },
+        messages: [
+          {
+            kind: 'user', author: '易子旭', time: '14:19',
+            mentions: ['@讨论'],
+            text: '评估把「项目、群聊、Bot、会话」融合成一套统一 Thread 模型的落地风险，重点看旧数据兼容和左侧栏交互。'
+          },
+          {
+            kind: 'ai', participantId: 'bot:arch', time: '14:20', duration: '18s',
+            body: `<p><strong>结论：可零停机原地演进，无需推翻现有存储。</strong></p>
+            <ul>
+              <li>将现有 <code>WorkArea.sessions</code> 与 <code>WorkArea.groups</code> 在视图层合并为统一的 <strong>Threads（1..N 参与者）</strong>；</li>
+              <li><code>Group</code> 本质是 <code>participants.length &gt;= 2</code> 的线程，旧版 <code>group-member-*</code> 底层会话降级为右侧<strong>轨迹·耳语</strong>数据来源，公屏与执行链天然打通。</li>
+            </ul>`
+          },
+          {
+            kind: 'ai', participantId: 'bot:reviewer', time: '14:21', duration: '24s',
+            body: `<p>我核查了并发与兼容性边界，有两个关键护栏要加上：</p>
+            <ul>
+              <li>新增 <code>host_id</code> 与 <code>participants</code> 必须加 <code>#[serde(default)]</code>，避免老用户升级报错；</li>
+              <li>单聊即席 <code>@召唤</code> 会诊时，不要改写 <code>participants</code> 列表，以免污染默认记忆叠加范围。</li>
+            </ul>`
+          },
+          {
+            kind: 'ai', participantId: 'bot:frontend', time: '14:22', duration: '31s',
+            body: `<p>前端已完成 <strong>统一空间侧栏 + 工作区混排 Tab 栏</strong> 的改造方案：Bot 回归顶部 2×2 团队花名册，点击可直接私聊或一键拉入当前线程；工作区下直接同级展示单聊与多人线程。</p>`,
+            approval: {
+              id: 'ap:nav-write',
+              title: '申请写入 src/ui/navigation.rs',
+              desc: '合并左侧 4 个割裂导航视图为统一空间树，+64 / -28 行',
+              state: 'pending' // 'pending' | 'approved' | 'rejected'
+            }
+          },
+          {
+            kind: 'synthesis', participantId: 'bot:arch', time: '14:23',
+            body: `<p><strong>主持人汇总共识 · 3 条行动项</strong></p>
+            <ul>
+              <li><strong>P0 数据层</strong>：先用 <code>#[serde(default)]</code> 兼容读取旧 JSON，单/群线程共用统一 ID 与队列回执；</li>
+              <li><strong>P0 交互层</strong>：单聊支持「即席 <code>@召唤</code> 会诊」与「<code>+ 拉入成员</code> 原地升级群聊」两条路径；</li>
+              <li><strong>P1 联动层</strong>：右侧统一收口 <code>轨迹·耳语</code>、<code>带归属审查</code> 和 <code>三级记忆叠加</code>。</li>
+            </ul>`,
+            actions: [
+              { label: '一键派发给 @代码审查 执行改造', primary: true, action: 'dispatch', target: 'bot:reviewer' },
+              { label: '在右侧查看关联变更 (3)', primary: false, action: 'openReview' }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'th:state-refactor', spaceId: 'ws:feat-unified', projectId: 'yi-code',
+        title: '状态机与回执重构', time: '14:12', unread: true,
+        participants: ['native:codex'],
+        hostId: null,
+        traces: {
+          'native:codex': { status: 'idle', summary: '37 项测试已通过，待审阅', steps: [
+            { state: 'done', title: '读取 crates/session/src/lib.rs', detail: '定位 route_message 分发逻辑' },
+            { state: 'done', title: '修改 crates/session/src/lib.rs', detail: '+19 / -4 行' },
+            { state: 'done', title: '运行 cargo test -p yi-session', detail: '37 passed · 0 failed' }
+          ]}
+        },
+        messages: [
+          { kind: 'user', author: '易子旭', time: '14:06', text: '帮我把单聊和群聊的消息分发收敛到统一路由函数，保留 message_id 幂等回执。' },
+          {
+            kind: 'ai', participantId: 'native:codex', time: '14:09', duration: '42s',
+            steps: [
+              { icon: 'file-code', label: '读取 crates/session/src/lib.rs', tail: 'L1-L180' },
+              { icon: 'file-diff', label: '修改 crates/session/src/lib.rs', tail: '+19 −4' },
+              { icon: 'terminal', label: '运行 cargo test -p yi-session', tail: '37 项通过' }
+            ],
+            body: `<p>已将路由逻辑收敛为 <code>route_message(thread, text)</code>。单参与者默认直发；当消息开头包含 <code>@成员</code> 时，无论当前是单聊还是群聊，都会优先触发点名或即席会诊。</p>`,
+            code: { lang: 'Rust · crates/session/src/lib.rs', text: `<span class="kw">pub fn</span> route_message(thread: &<span class="param">Thread</span>, text: &<span class="param">str</span>) -> <span class="param">Route</span> {\n    <span class="kw">if let</span> Some(target) = parse_leading_mention(text) {\n        <span class="kw">return</span> <span class="param">Route</span>::DirectOrConsult(target);\n    }\n    <span class="kw">match</span> thread.participants.len() {\n        <span class="val">1</span> => <span class="param">Route</span>::Single(thread.participants[<span class="val">0</span>].clone()),\n        _ => <span class="param">Route</span>::HostOrBroadcast(thread.host_id.clone()),\n    }\n}` }
+          },
+          { kind: 'user', author: '易子旭', time: '14:11', mentions: ['@代码审查'], text: '顺便复核上面这段路由函数的锁粒度和边界情况。' },
+          {
+            kind: 'ai', participantId: 'bot:reviewer', consult: true, time: '14:12', duration: '9s',
+            body: `<p>已基于当前线程上下文与 Diff 给出第二意见（<strong>未修改当前线程参与者</strong>）：</p>
+            <ul>
+              <li>建议在 <code>parse_leading_mention</code> 里忽略代码块（反引号）内部的 <code>@</code>；</li>
+              <li><code>participants.is_empty()</code> 需返回明确错误码，避免索引 <code>[0]</code> panic。</li>
+            </ul>`
+          }
+        ]
+      },
+      {
+        id: 'th:store-plan', spaceId: 'ws:feat-unified', projectId: 'yi-code',
+        title: 'Store 迁移兼容性推演', time: '昨天', unread: false,
+        participants: ['bot:arch'], hostId: null,
+        traces: {
+          'bot:arch': { status: 'idle', summary: '已输出迁移检查清单', steps: [
+            { state: 'done', title: '比对 Store v3 / v4 schema', detail: '全部新增字段支持 default' }
+          ]}
+        },
+        messages: [
+          { kind: 'user', author: '易子旭', time: '昨天', text: '旧用户的 groups 数组怎么无痛迁进统一 threads？' },
+          { kind: 'ai', participantId: 'bot:arch', time: '昨天', duration: '14s',
+            body: `<p>加载 <code>store.json</code> 时执行一次纯函数投影：保留原文件备份，把 <code>sessions</code> 映射为 1-participant 线程，把 <code>groups</code> 映射为 N-participant 线程。回写前仅在内存生效，确认无误后再原子落盘。</p>` }
+        ]
+      },
+      {
+        id: 'th:readme', spaceId: 'ws:main', projectId: 'yi-code',
+        title: 'README 图文打磨', time: '昨天', unread: false,
+        participants: ['native:antigravity'], hostId: null,
+        traces: {
+          'native:antigravity': { status: 'idle', summary: '待命', steps: [
+            { state: 'done', title: '读取 README.md', detail: '204 行' }
+          ]}
+        },
+        messages: [
+          { kind: 'user', author: '易子旭', time: '昨天', text: '融合上线后 README 核心特性要怎么重写？' },
+          { kind: 'ai', participantId: 'native:antigravity', time: '昨天', duration: '11s',
+            body: `<p>建议把「并行协作」和「群聊讨论」合并为一句话：<strong>统一线程协作</strong>——从一个单聊开始，随时 <code>@召唤</code> 会诊或一键拉入多名 Bot 原地升级多人讨论。</p>` }
+        ]
+      },
+      {
+        id: 'th:weekly', spaceId: 'scratch', projectId: null,
+        title: 'v0.4 发布复盘', time: '10:20', unread: false,
+        participants: ['bot:secretary'], hostId: null,
+        traces: {
+          'bot:secretary': { status: 'idle', summary: '已完成本周要点草稿', steps: [
+            { state: 'done', title: '整理 git log 最近 10 条提交', detail: '覆盖 ACP 复用器、多机同步' }
+          ]}
+        },
+        messages: [
+          { kind: 'user', author: '易子旭', time: '10:18', text: '帮我起草 v0.4-beta.3 的复盘要点，顺便标出 v0.5 的融合目标。' },
+          { kind: 'ai', participantId: 'bot:secretary', time: '10:20', duration: '15s',
+            body: `<p><strong>结论：v0.4 已完成引擎解耦与多机同步，v0.5 重点解决工作台心智融合。</strong></p><ul><li>已完成：共享 ACP/Codex 进程多路复用器、云中继加密同步；</li><li>下周计划：评审并落地「空间 × 统一线程 × Bot 花名册」原型。</li></ul>` }
+        ]
+      },
+      {
+        id: 'th:rust-trait', spaceId: 'scratch', projectId: null,
+        title: 'Rust 异步 trait 边界推演', time: '昨天', unread: false,
+        participants: ['native:codex'], hostId: null,
+        traces: {
+          'native:codex': { status: 'idle', summary: '待命', steps: [] }
+        },
+        messages: [
+          { kind: 'user', author: '易子旭', time: '昨天', text: 'Rust 1.100 里 trait 方法返回 impl Future 怎么避免 Send 泄漏？' },
+          { kind: 'ai', participantId: 'native:codex', time: '昨天', duration: '8s',
+            body: `<p>在多线程 Tokio 运行时中，可使用 RPITIT 配合 <code>trait_variant::make(Send)</code>，或在显式边界处写成 <code>fn run(&amp;self) -&gt; impl Future&lt;Output = ()&gt; + Send</code>。</p>` }
+        ]
+      },
+      {
+        id: 'th:frame-drop', spaceId: 'ws:led-master', projectId: 'led-slint',
+        title: '帧同步掉帧会诊', time: '11:45', unread: false,
+        participants: ['bot:arch', 'bot:reviewer'], hostId: 'bot:arch',
+        traces: {
+          'bot:arch': { status: 'idle', summary: '已定位渲染锁竞争', steps: [{ state: 'done', title: '分析 vsync 回调耗时', detail: '峰值 4.8ms' }] },
+          'bot:reviewer': { status: 'idle', summary: '待命', steps: [{ state: 'done', title: '检查 ring buffer 容量', detail: '建议双缓冲解耦' }] }
+        },
+        messages: [
+          { kind: 'user', author: '易子旭', time: '11:40', mentions: ['@全体'], text: '60fps 播放球幕视频时偶发 1 帧抖动，帮我并行排查。' },
+          { kind: 'ai', participantId: 'bot:arch', time: '11:42', duration: '12s',
+            body: `<p>主线程与解码回调共享了同一把 <code>Mutex</code>，建议改为无锁三缓冲交换。</p>` },
+          { kind: 'ai', participantId: 'bot:reviewer', time: '11:43', duration: '14s',
+            body: `<p>同时检查日志打印是否落在热路径上，I/O 阻塞最容易拉长单帧尾延迟。</p>` }
+        ]
+      }
+    ]
+  };
+
+  /* ---------------- Helpers ---------------- */
+  const getEntity = id => state.bots.find(b => b.id === id) || NATIVE_AGENTS.find(a => a.id === id) || { id, name: id, abbr: '?', color: '#5b6384', engine: 'codex', model: 'Default', isNative: true };
+  const getThread = id => state.threads.find(t => t.id === id) || state.threads[0];
+  const activeThread = () => getThread(state.activeThreadId);
+  const findWorkspace = spaceId => {
+    if (spaceId === 'scratch') return { id: 'scratch', name: '随手聊', project: null };
+    for (const p of state.projects) {
+      const ws = p.workspaces.find(w => w.id === spaceId);
+      if (ws) return { ...ws, project: p };
+    }
+    return { id: 'ws:feat-unified', name: 'feat-unified', project: state.projects[0] };
+  };
+  const threadHasApproval = th => th.messages.some(m => m.approval && m.approval.state === 'pending');
+  const countPendingItems = () => {
+    let approvals = 0, unreads = 0;
+    for (const th of state.threads) {
+      for (const m of th.messages) if (m.approval && m.approval.state === 'pending') approvals++;
+      if (th.unread) unreads++;
+    }
+    return { approvals, unreads, total: approvals + unreads };
+  };
+  const botLiveStatus = botId => {
+    for (const th of state.threads) {
+      const tr = th.traces?.[botId];
+      if (th.participants.includes(botId) && th.messages.some(m => m.approval?.state === 'pending' && m.participantId === botId)) return 'pending';
+      if (tr?.status === 'pending') return 'pending';
+    }
+    for (const th of state.threads) {
+      if (th.participants.includes(botId) && th.traces?.[botId]?.status === 'busy') return 'busy';
+    }
+    return 'idle';
+  };
+  const statusLabel = st => st === 'pending' ? '待审批' : st === 'busy' ? '忙碌中' : '空闲';
+
+  let toastTimer = null;
+  const toast = msg => {
+    const el = $('#miniToast');
+    el.textContent = msg; el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 2200);
+  };
+
+  const avatarHtml = (id, sizeCls = '', dotSt = null) => {
+    const e = getEntity(id);
+    if (e.isNative) {
+      const g = e.engine === 'codex' ? 'codex' : 'antigravity';
+      return `<span class="bot-avatar ${sizeCls}" style="background:${e.color}">${ico(g, sizeCls === 'sm' ? 'xs' : 'sm')}${dotSt ? `<span class="status-dot ${dotSt}"></span>` : ''}</span>`;
+    }
+    return `<span class="bot-avatar ${sizeCls}" style="background:${e.color}">${esc(e.abbr)}${dotSt ? `<span class="status-dot ${dotSt}"></span>` : ''}</span>`;
+  };
+
+  /* ---------------- Scenarios ---------------- */
+  const SCENARIOS = [
+    { id: 1, title: '统一空间树', hint: '左侧把「Bot 花名册 · 全局随手聊 · 项目工作区」融为一棵树；同一工作区与顶部 Tab 栏同级混排单聊与群聊。', run: () => {
+      state.leftOpen = true; state.rightOpen = true;
+      selectThread('th:review', { keepGuide: true });
+      state.inspTab = 'trace';
+      flashEl('#leftRail');
+    }},
+    { id: 2, title: '单聊一键拉群', hint: '已打开 1v1 单聊「状态机与回执重构」：既可在输入框 @代码审查 即席会诊，也可点「+ 拉入成员」保留上下文原地升级群聊。', run: () => {
+      state.leftOpen = true; state.rightOpen = true;
+      selectThread('th:state-refactor', { keepGuide: true });
+      state.inspTab = 'memory';
+      renderAll();
+      setTimeout(() => openInvitePopover($('#btnInviteTop') || $('#btnQuickInvite')), 60);
+      flashEl('#rosterBar');
+    }},
+    { id: 3, title: '群聊主持与派单', hint: '多人线程支持 @全体 并行 / @讨论 轮流发言；主持人汇总后可「一键派发给 @代码审查 执行改造」。', run: () => {
+      selectThread('th:review', { keepGuide: true });
+      state.inspTab = 'trace'; state.inspMemberId = 'bot:arch';
+      renderAll();
+      const feed = $('#feed'); feed.scrollTop = feed.scrollHeight;
+      flashEl('#centerPane');
+    }},
+    { id: 4, title: '成员轨迹与审批', hint: '点击任意成员气泡「查看轨迹」即可在右侧穿透查看工具调用、批准操作，并用「耳语微调」单独补充上下文不刷屏公屏。', run: () => {
+      state.rightOpen = true;
+      selectThread('th:review', { keepGuide: true });
+      state.inspTab = 'trace'; state.inspMemberId = 'bot:frontend';
+      renderAll();
+      flashEl('#rightPane');
+    }},
+    { id: 5, title: '记忆与 Diff 归属', hint: '顶部「生效记忆」实时汇总 全局 + 项目 + 在场 Bot 三层记忆；切换到「审查」可见每个改动文件的参与者归属并一键发起复核。', run: () => {
+      state.rightOpen = true;
+      selectThread('th:review', { keepGuide: true });
+      state.inspTab = 'review';
+      renderAll();
+      flashEl('#rightPane');
+    }}
+  ];
+
+  const flashEl = sel => {
+    document.querySelectorAll('.spotlight').forEach(el => el.classList.remove('spotlight'));
+    const el = $(sel); if (!el) return;
+    void el.offsetWidth;
+    el.classList.add('spotlight');
+    setTimeout(() => el.classList.remove('spotlight'), 3100);
+  };
+
+  /* ---------------- Core Renderers ---------------- */
+  function renderTour() {
+    $('#tourPills').innerHTML = SCENARIOS.map(s =>
+      `<button class="tour-pill ${state.activeScenario === s.id ? 'active' : ''}" data-sc="${s.id}"><span class="num">${s.id}</span>${esc(s.title)}</button>`
+    ).join('');
+    const cur = SCENARIOS.find(s => s.id === state.activeScenario);
+    $('#guideBanner').hidden = !state.guideVisible || !cur;
+    if (cur) {
+      $('#guideTitle').textContent = `场景 ${cur.id} · ${cur.title}`;
+      $('#guideText').textContent = cur.hint;
+    }
+    const light = state.theme === 'light';
+    $('#app').classList.toggle('light', light);
+    $('#themeIco use').setAttribute('href', light ? '#i-moon' : '#i-sun');
+    $('#themeTxt').textContent = light ? '深色' : '浅色';
+  }
+
+  function renderTopbar() {
+    $('#app').classList.toggle('left-closed', !state.leftOpen);
+    $('#app').classList.toggle('right-closed', !state.rightOpen);
+    const th = activeThread();
+    const ws = findWorkspace(th.spaceId);
+    const hostBtn = $('#btnHost');
+    hostBtn.classList.toggle('remote', state.host === 'office');
+    $('#hostLabel').textContent = state.host === 'office' ? 'office · 远程主机' : '本机 · Desktop';
+
+    if (ws.project) {
+      $('#topCrumb').innerHTML = `${ico('folder','sm sub')}<span>${esc(ws.project.name)}</span>${ico('chevron-right','xs mut')}${ico(ws.isWorktree ? 'git-branch' : 'layers','sm')}<strong>${esc(ws.name)}</strong>`;
+      $('#btnBranch').hidden = false;
+      $('#branchName').textContent = ws.branch;
+    } else {
+      $('#topCrumb').innerHTML = `${ico('sparkles','sm')}<strong>全局空间 · 随手聊</strong><span class="mut" style="font-size:11.5px">无仓库绑定</span>`;
+      $('#btnBranch').hidden = true;
+    }
+
+    const p = countPendingItems();
+    const pBtn = $('#btnPending');
+    pBtn.className = 'pending-btn' + (p.approvals > 0 ? '' : p.unreads > 0 ? ' unread-only' : ' clear');
+    $('#pendingTxt').textContent = p.approvals > 0
+      ? `待审批 (${p.approvals})` + (p.unreads > 0 ? ` · 未读 ${p.unreads}` : '')
+      : p.unreads > 0 ? `未读 (${p.unreads})` : '全部已处理';
+  }
+
+  function renderRail() {
+    const q = state.search.trim().toLowerCase();
+    const match = txt => !q || String(txt).toLowerCase().includes(q);
+    const th = activeThread();
+
+    // Bot Roster
+    const bots = state.bots.filter(b => match(b.name) || match(b.engine) || match(b.prompt));
+    const botsHtml = bots.map(b => {
+      const st = botLiveStatus(b.id);
+      return `<button class="bot-tile ${th.participants.includes(b.id) ? 'selected' : ''}" data-bot="${esc(b.id)}" title="点击查看操作或拉入当前线程">
+        ${avatarHtml(b.id, '', st)}
+        <span class="bot-meta"><span class="nm">${esc(b.name)}</span><span class="st ${st}">${statusLabel(st)}</span></span>
+      </button>`;
+    }).join('');
+
+    // Scratch Threads
+    const scratchThreads = state.threads.filter(t => t.spaceId === 'scratch' && (match(t.title) || t.participants.some(pid => match(getEntity(pid).name))));
+    const threadRowHtml = t => {
+      const isGroup = t.participants.length >= 2;
+      const isActive = t.id === state.activeThreadId;
+      const hasAp = threadHasApproval(t);
+      const isBusy = !hasAp && t.participants.some(pid => t.traces?.[pid]?.status === 'busy');
+      const lead = isGroup
+        ? `<span class="thread-icon-stack">${ico('users','sm')}</span>`
+        : avatarHtml(t.participants[0], 'sm');
+      const right = hasAp
+        ? `<span class="badge-right badge-approval">待审批</span>`
+        : isBusy ? `<span class="badge-busy" title="处理中">●</span>`
+        : t.unread ? `<span class="badge-unread" title="有未读回复"></span>`
+        : `<span class="badge-time">${esc(t.time)}</span>`;
+      return `<button class="thread-row ${isActive ? 'active' : ''}" data-thread="${esc(t.id)}">
+        ${lead}
+        <span class="trunc" style="flex:1">${esc(t.title)}</span>
+        ${isGroup ? `<span class="badge-members">${t.participants.length}</span>` : ''}
+        ${right}
+      </button>`;
+    };
+
+    // Project Tree
+    const projHtml = state.projects.map(p => {
+      const wsBlocks = p.workspaces.map(ws => {
+        const wsThreads = state.threads.filter(t => t.spaceId === ws.id && (match(t.title) || match(ws.name) || match(p.name) || t.participants.some(pid => match(getEntity(pid).name))));
+        if (q && wsThreads.length === 0 && !match(ws.name) && !match(p.name)) return '';
+        return `<div>
+          <div class="ws-head flex">
+            ${ico(ws.isWorktree ? 'git-branch' : 'layers','xs sub')}
+            <span class="ws-name">${esc(ws.name)}</span>
+            <button class="ib ws-add" data-new-thread="${esc(ws.id)}" title="在 ${esc(ws.name)} 新建线程（单聊或多人）">${ico('plus','xs')}</button>
+          </div>
+          <div class="ws-threads">${wsThreads.map(threadRowHtml).join('') || `<div class="mut" style="font-size:11px;padding:3px 6px">暂无线程</div>`}</div>
+        </div>`;
+      }).join('');
+      if (q && !wsBlocks) return '';
+      const open = q ? true : !!state.fold.proj[p.id];
+      return `<div class="proj-block">
+        <button class="proj-head" data-fold-proj="${esc(p.id)}" aria-expanded="${open}">
+          ${ico('folder','sm')}<span class="trunc">${esc(p.name)}</span>${ico('chevron-down','xs chev')}
+        </button>
+        <div class="proj-children" ${open ? '' : 'hidden'}>${wsBlocks}</div>
+      </div>`;
+    }).join('');
+
+    $('#railContent').innerHTML = `
+      <div class="sec-head flex">
+        <button class="fold-btn" data-fold="bots" aria-expanded="${state.fold.bots}">${ico('chevron-down','xs chev')}<span>AI 团队 · Bots</span><span class="count-tag">${state.bots.length}</span></button>
+        <button class="ib-sm" data-action="new-bot" title="新建 Bot">${ico('plus','xs')}</button>
+      </div>
+      <div class="roster-grid" ${state.fold.bots ? '' : 'hidden'}>${botsHtml || '<div class="mut" style="font-size:11px;padding:4px">无匹配 Bot</div>'}</div>
+      <div class="sec-rule"></div>
+      <div class="sec-head flex">
+        <button class="fold-btn" data-fold="scratch" aria-expanded="${state.fold.scratch}">${ico('chevron-down','xs chev')}<span>随手聊 · 全局空间</span><span class="count-tag">${scratchThreads.length}</span></button>
+        <button class="ib-sm" data-new-thread="scratch" title="新建随手聊（单聊或拉多个 Bot）">${ico('plus','xs')}</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:2px" ${state.fold.scratch ? '' : 'hidden'}>${scratchThreads.map(threadRowHtml).join('')}</div>
+      <div class="sec-rule"></div>
+      <div class="sec-head flex">
+        <span style="padding-left:4px">项目 · 单聊与群聊混排</span>
+        <span class="spacer"></span>
+        <button class="ib-sm" data-action="add-project" title="添加本地项目">${ico('plus','xs')}</button>
+      </div>
+      ${projHtml}
+    `;
+  }
+
+  function renderTabs() {
+    const th = activeThread();
+    const ids = (state.openTabs[th.spaceId] || [th.id]).filter(id => state.threads.some(t => t.id === id));
+    if (!ids.includes(th.id)) ids.push(th.id);
+    state.openTabs[th.spaceId] = ids;
+
+    const tabsHtml = ids.map(id => {
+      const t = getThread(id);
+      const isGroup = t.participants.length >= 2;
+      const dotColor = threadHasApproval(t) ? 'var(--gold)' : t.unread ? 'var(--green)' : '';
+      return `<button class="ws-tab ${id === th.id ? 'active' : ''}" data-tab="${esc(id)}" title="${esc(t.title)}">
+        ${isGroup ? ico('users','xs') : avatarHtml(t.participants[0], 'sm')}
+        <span class="trunc">${esc(t.title)}</span>
+        ${isGroup ? `<span class="t-cnt">${t.participants.length}</span>` : ''}
+        ${dotColor ? `<span class="t-dot" style="background:${dotColor}"></span>` : ''}
+        ${ids.length > 1 ? `<span class="tx" data-close-tab="${esc(id)}" title="关闭标签">${ico('x','xs')}</span>` : ''}
+      </button>`;
+    }).join('');
+
+    $('#tabStrip').innerHTML = `<div class="tabs-scroll">${tabsHtml}</div>
+      <button class="ib-sm" data-new-thread="${esc(th.spaceId)}" title="新建统一线程（可选 1 人单聊或多人协同）">${ico('plus','sm')}</button>`;
+  }
+
+  function renderRosterBar() {
+    const th = activeThread();
+    const isGroup = th.participants.length >= 2;
+    const chips = th.participants.map(pid => {
+      const e = getEntity(pid);
+      const isHost = isGroup && th.hostId === pid;
+      const st = th.messages.some(m => m.approval?.state === 'pending' && m.participantId === pid)
+        ? 'pending' : (th.traces?.[pid]?.status || 'idle');
+      return `<button class="member-chip ${isHost ? 'host' : ''} ${st === 'pending' ? 'pending' : ''}" data-open-member="${esc(pid)}" title="点击在右侧查看 ${esc(e.name)} 的执行轨迹与耳语">
+        ${avatarHtml(pid, 'sm')}
+        ${isHost ? '<span class="crown">👑</span>' : ''}
+        <span>${esc(e.name)}</span>
+        ${st === 'pending' ? '<span>!</span>' : ''}
+      </button>`;
+    }).join('');
+
+    const botCount = th.participants.filter(id => state.bots.some(b => b.id === id)).length;
+    const layers = (th.projectId ? 2 : 1) + (botCount > 0 ? 1 : 0);
+
+    $('#rosterBar').innerHTML = `
+      <span class="label">${isGroup ? '在场' : '1v1'}</span>
+      ${chips}
+      <button class="invite-btn" id="btnInviteTop">${ico('user-plus','xs')}拉入</button>
+      <button class="mem-pill" id="btnMemoryPill" title="生效记忆：${layers} 层${botCount ? `（含 ${botCount} 个在场 Bot 专属记忆）` : ''}，点击查看详情">${ico('brain','xs')}记忆·${layers}层</button>
+    `;
+  }
+
+  function renderFeed() {
+    const th = activeThread();
+    const html = th.messages.map((m, idx) => {
+      if (m.kind === 'system') {
+        return `<div class="sys-divider"><span>${ico('sparkles','xs')}${esc(m.text)}</span></div>`;
+      }
+      if (m.kind === 'user') {
+        const mTags = (m.mentions || []).map(tag => `<span class="mention-tag">${esc(tag)}</span>`).join('');
+        const bodyHtml = esc(m.text).replace(/(@[\w./:-]+\.(?:rs|md|ts|html))/g, '<span class="file-tag">$1</span>');
+        return `<div class="msg-user">${mTags}${bodyHtml}</div>`;
+      }
+      const e = getEntity(m.participantId);
+      const isHost = th.participants.length >= 2 && th.hostId === m.participantId;
+      const roleTag = m.kind === 'synthesis'
+        ? `<span class="msg-role-tag host">主持人汇总</span>`
+        : m.consult ? `<span class="msg-role-tag consult">即席会诊 · 未拉群</span>`
+        : isHost ? `<span class="msg-role-tag host">主持人</span>`
+        : `<span class="msg-role-tag">${esc(e.model)}</span>`;
+      const stepsHtml = m.steps ? `<div class="workflow">
+        <button class="wf-toggle" data-wf="${idx}" aria-expanded="true">${ico('circle-check','xs pos')}已完成 ${m.steps.length} 项操作${ico('chevron-down','xs chev')}</button>
+        <div class="wf-steps" id="wf-${idx}">${m.steps.map(s => `<div class="wf-step">${ico(s.icon || 'file-code','xs')}<code>${esc(s.label)}</code><span class="tail">${esc(s.tail || '')}</span></div>`).join('')}</div>
+      </div>` : '';
+      const codeHtml = m.code ? `<div class="codebox"><div class="chead flex">${ico('code','xs')}<span>${esc(m.code.lang)}</span></div><pre>${m.code.text}</pre></div>` : '';
+      const apHtml = m.approval ? (() => {
+        const st = m.approval.state;
+        return `<div class="approval-card ${st}">
+          <div class="approval-info">
+            <div class="atitle">${ico(st === 'approved' ? 'circle-check' : st === 'rejected' ? 'x' : 'alert', 'sm ' + (st === 'approved' ? 'pos' : st === 'rejected' ? 'neg' : 'warn'))}${esc(m.approval.title)}</div>
+            <div class="adesc">${esc(m.approval.desc)} · ${st === 'pending' ? '等待确认' : st === 'approved' ? '已批准并完成写入' : '已拒绝本次修改'}</div>
+          </div>
+          ${st === 'pending' ? `<div class="approval-actions">
+            <button class="btn-approve" data-ap="${esc(m.approval.id)}" data-ap-act="approved">批准写入</button>
+            <button class="btn-reject" data-ap="${esc(m.approval.id)}" data-ap-act="rejected">拒绝</button>
+          </div>` : ''}
+        </div>`;
+      })() : '';
+      const actHtml = m.actions ? `<div class="synth-actions">${m.actions.map(a =>
+        `<button class="synth-btn ${a.primary ? '' : 'ghost'}" data-synth="${esc(a.action)}" data-target="${esc(a.target || '')}">${a.primary ? ico('zap','xs') : ico('git-pull','xs')}${esc(a.label)}</button>`
+      ).join('')}</div>` : '';
+      const pendingHtml = m.typing ? `<div class="typing-dots"><span></span><span></span><span></span></div>` : '';
+      return `<div class="msg-ai">
+        <div class="msg-ai-card ${m.consult ? 'consult' : m.kind === 'synthesis' ? 'synthesis' : ''}">
+          <div class="msg-head">
+            ${avatarHtml(m.participantId, 'sm')}
+            <span class="msg-author">${esc(e.name)}</span>
+            ${roleTag}
+            <button class="trace-btn" data-open-member="${esc(m.participantId)}">${ico('activity','xs')}查看轨迹</button>
+          </div>
+          ${stepsHtml}
+          <div class="msg-body">${pendingHtml}${m.body || ''}</div>
+          ${codeHtml}
+          ${apHtml}
+          ${actHtml}
+          <div class="msg-meta flex">${ico('clock','xs')}<span>${esc(m.time || '刚刚')}</span>${m.duration ? `<span>· ${esc(m.duration)}</span>` : ''}</div>
+        </div>
+      </div>`;
+    }).join('');
+    $('#feed').innerHTML = `<div class="reading">${html}</div>`;
+  }
+
+  function renderComposer() {
+    const th = activeThread();
+    const isGroup = th.participants.length >= 2;
+    const rb = $('#routeBar');
+    if (isGroup) {
+      rb.hidden = false;
+      const host = th.hostId ? getEntity(th.hostId).name : '自动';
+      const opts = [
+        { k: 'auto', label: th.hostId ? `默认: ${host}统筹` : '默认: 自由点名' },
+        { k: 'all', label: '@全体 并行回复' },
+        { k: 'discuss', label: '@讨论 轮流交锋' },
+        ...th.participants.map(pid => ({ k: pid, label: `@${getEntity(pid).name}` }))
+      ];
+      rb.innerHTML = opts.map(o => `<button class="route-chip ${state.routeMode === o.k ? 'active' : ''}" data-route="${esc(o.k)}">${esc(o.label)}</button>`).join('');
+      $('#composerModeHint').textContent = `多人协同 (${th.participants.length}) · 输入 @ 可点名或引用`;
+    } else {
+      rb.hidden = true;
+      state.routeMode = 'auto';
+      $('#composerModeHint').textContent = `1v1 · 输入 @Bot 可即席会诊，无需拉群`;
+    }
+    const ta = $('#composer');
+    if (ta.value !== (state.drafts[th.id] || '')) ta.value = state.drafts[th.id] || '';
+  }
+
+  function renderInspector() {
+    const th = activeThread();
+    const hasAp = threadHasApproval(th);
+    const tabs = [
+      { k: 'trace', label: '轨迹·耳语', icon: 'activity', badge: hasAp ? '!' : '' },
+      { k: 'review', label: '审查', icon: 'git-pull', badge: state.diffFiles.length },
+      { k: 'memory', label: '记忆', icon: 'brain', badge: '' },
+      { k: 'files', label: '文件·终端', icon: 'terminal', badge: '' }
+    ];
+    $('#inspTabs').innerHTML = tabs.map(t =>
+      `<button class="insp-tab ${state.inspTab === t.k ? 'active' : ''}" data-insp="${t.k}">${ico(t.icon,'xs')}<span>${t.label}</span>${t.badge ? `<span class="it-badge">${t.badge}</span>` : ''}</button>`
+    ).join('');
+
+    const body = $('#inspBody');
+    const wf = $('#whisperFoot');
+
+    if (state.inspTab === 'trace') {
+      if (!th.participants.includes(state.inspMemberId)) state.inspMemberId = th.participants[0];
+      const member = getEntity(state.inspMemberId);
+      const tr = th.traces?.[member.id] || { status: 'idle', summary: '待命中', steps: [] };
+      const wKey = `${th.id}|${member.id}`;
+      const wLogs = state.whisperLogs[wKey] || [];
+      const chips = th.participants.map(pid =>
+        `<button class="sub-chip ${pid === member.id ? 'active' : ''}" data-insp-mem="${esc(pid)}">${avatarHtml(pid,'sm')}<span>${esc(getEntity(pid).name)}</span></button>`
+      ).join('');
+      const pendingAp = th.messages.find(m => m.approval?.state === 'pending' && m.participantId === member.id)?.approval;
+
+      body.innerHTML = `
+        <div class="insp-sub-chips">${chips}</div>
+        <div class="insp-card">
+          <div class="insp-card-title">${avatarHtml(member.id, 'sm')}<span>${esc(member.name)}</span><span class="owner-tag" style="margin-left:auto">${esc(member.model)}</span></div>
+          <div class="sub" style="font-size:11.5px">${esc(tr.summary)}</div>
+          ${member.skills?.length ? `<div class="insp-sub-chips">${member.skills.map(sk => `<span class="owner-tag">${esc(sk)}</span>`).join('')}</div>` : ''}
+        </div>
+        ${pendingAp ? `<div class="approval-card pending">
+          <div class="approval-info"><div class="atitle">${ico('alert','sm warn')}${esc(pendingAp.title)}</div><div class="adesc">${esc(pendingAp.desc)}</div></div>
+          <div class="approval-actions">
+            <button class="btn-approve" data-ap="${esc(pendingAp.id)}" data-ap-act="approved">批准</button>
+            <button class="btn-reject" data-ap="${esc(pendingAp.id)}" data-ap-act="rejected">拒绝</button>
+          </div>
+        </div>` : ''}
+        <div class="insp-card">
+          <div class="insp-card-title">${ico('activity','xs')}工具调用与执行轨迹</div>
+          ${tr.steps.length ? `<div class="trace-timeline">${tr.steps.map(s => `<div class="trace-item ${s.state}"><span class="t-title">${esc(s.title)}</span><span class="t-detail">${esc(s.detail)}</span></div>`).join('')}</div>` : `<div class="mut" style="font-size:12px">当前暂无后台工具调用记录。</div>`}
+        </div>
+        <div class="insp-card">
+          <div class="insp-card-title">${ico('ear','xs')}耳语微调记录（仅 ${esc(member.name)} 可见）</div>
+          ${wLogs.length ? `<div class="whisper-log">${wLogs.map(w => `<div class="whisper-msg">${esc(w.text)}<small>已私下注入上下文 · ${esc(w.time)}</small></div>`).join('')}</div>` : `<div class="mut" style="font-size:11.5px">向该成员补充私密要求或纠偏，不刷屏主群聊公屏。</div>`}
+        </div>
+      `;
+      wf.hidden = false;
+      wf.innerHTML = `<div class="whisper-label">${ico('ear','xs')}向 <strong>@${esc(member.name)}</strong> 单独补充（不发到主线程）</div>
+        <div class="whisper-box">
+          <textarea id="whisperInput" placeholder="输入补充要求，Enter 发送…"></textarea>
+          <button class="send-btn" style="width:32px;height:28px" id="btnWhisperSend" title="发送耳语">${ico('send','xs')}</button>
+        </div>`;
+    } else if (state.inspTab === 'review') {
+      wf.hidden = true;
+      const df = state.diffFiles[state.selectedDiffIdx] || state.diffFiles[0];
+      let ln = df.start;
+      const linesHtml = df.lines.map(l => {
+        const ch = l[0];
+        const cls = ch === '+' ? 'add' : ch === '-' ? 'del' : '';
+        return `<div class="diff-line ${cls}"><span class="ln">${ch === '-' ? '' : ln++}</span><span class="sg">${ch === ' ' ? '' : ch}</span><span>${esc(l.slice(1))}</span></div>`;
+      }).join('');
+      body.innerHTML = `
+        <div class="insp-card" style="gap:5px">
+          <div class="insp-card-title">${ico('git-pull','xs')}工作区变更 · 含参与者归属<span class="owner-tag" style="margin-left:auto">${state.diffFiles.length} 个文件</span></div>
+          ${state.diffFiles.map((f, i) => {
+            const ow = getEntity(f.ownerId);
+            return `<button class="diff-file ${i === state.selectedDiffIdx ? 'selected' : ''}" data-diff="${i}">
+              ${ico('file-code','xs')}
+              <span class="trunc" style="flex:1">${esc(f.short)}</span>
+              <span class="owner-tag">@${esc(ow.name)}</span>
+              <span class="mono pos" style="font-size:11px">+${f.add}</span>
+              <span class="mono neg" style="font-size:11px">-${f.del}</span>
+            </button>`;
+          }).join('')}
+        </div>
+        <div class="diff-box">
+          <div class="diff-head flex">
+            ${ico('file-diff','xs')}<span class="mono trunc">${esc(df.path)}</span>
+            <span class="spacer"></span>
+            <span class="owner-tag">由 @${esc(getEntity(df.ownerId).name)} 修改</span>
+          </div>
+          <div class="diff-lines">${linesHtml}</div>
+        </div>
+        <button class="synth-btn" id="btnAskReview" style="width:100%">${ico('sparkles','xs')}请 @代码审查 复核此文件</button>
+        <div class="insp-card" style="gap:6px">
+          <textarea id="commitMsg" placeholder="填写提交说明…" style="width:100%;height:50px;resize:none;font-size:12px;color:var(--fg);background:var(--inset);border:1px solid var(--line);border-radius:8px;padding:7px"></textarea>
+          <button class="synth-btn ghost" id="btnCommit" style="width:100%">${ico('check','xs')}模拟提交更改</button>
+        </div>
+      `;
+    } else if (state.inspTab === 'memory') {
+      wf.hidden = true;
+      const proj = th.projectId ? state.projects.find(p => p.id === th.projectId) : null;
+      const presentBots = th.participants.map(pid => state.bots.find(b => b.id === pid)).filter(Boolean);
+      const projMems = proj ? (state.projectMemories[proj.id] || []) : [];
+
+      body.innerHTML = `
+        <div class="sub" style="font-size:11.5px;line-height:1.5">以下记忆会自动合成并注入当前线程所有参与者；拉入新 Bot 时，第 3 层会实时叠加。</div>
+        <div class="mem-layer global">
+          <div class="insp-card-title">${ico('brain','xs info')}第 1 层 · 全局记忆 (Global)</div>
+          ${state.globalMemories.map(x => `<div class="mem-item">${esc(x)}</div>`).join('')}
+          <div class="mem-add-row"><input id="memAddGlobal" placeholder="新增全局记忆…"><button data-mem-add="global">添加</button></div>
+        </div>
+        <div class="mem-layer project">
+          <div class="insp-card-title">${ico('folder','xs pos')}第 2 层 · 项目记忆 (${proj ? esc(proj.name) : '随手聊无项目记忆'})</div>
+          ${proj ? projMems.map(x => `<div class="mem-item">${esc(x)}</div>`).join('') + `<div class="mem-add-row"><input id="memAddProj" placeholder="新增项目记忆…"><button data-mem-add="project" data-pid="${esc(proj.id)}">添加</button></div>` : `<div class="mut" style="font-size:11.5px">当前处于全局空间，不会混入任何仓库记忆。</div>`}
+        </div>
+        ${presentBots.length ? presentBots.map(b => `
+          <div class="mem-layer bot">
+            <div class="insp-card-title">${avatarHtml(b.id,'sm')}第 3 层 · ${esc(b.name)} 专属记忆</div>
+            ${b.memories.map(x => `<div class="mem-item">${esc(x)}</div>`).join('')}
+            <div class="mem-add-row"><input id="memAddBot-${esc(b.id)}" placeholder="为 ${esc(b.name)} 追加记忆…"><button data-mem-add="bot" data-bid="${esc(b.id)}">添加</button></div>
+          </div>`).join('') : `<div class="mem-layer bot"><div class="insp-card-title">${ico('bot','xs')}第 3 层 · Bot 专属记忆</div><div class="mut" style="font-size:11.5px">当前为原生模型单聊，未挂载 Bot 专属记忆。拉入任意 Bot 后将自动叠加。</div></div>`}
+      `;
+    } else {
+      wf.hidden = true;
+      const files = ['src/ui/navigation.rs', 'src/ui/bots.rs', 'src/ui/group_editor.rs', 'crates/engine/src/store.rs', 'crates/session/src/lib.rs', 'README.md'];
+      body.innerHTML = `
+        <div class="insp-card" style="gap:3px">
+          <div class="insp-card-title" style="margin-bottom:4px">${ico('folder','xs')}工作区文件（点击插入 @引用）</div>
+          ${files.map(f => `<button class="file-row mono" data-insert-file="${esc(f)}">${ico('file-code','xs')}<span>${esc(f)}</span></button>`).join('')}
+        </div>
+        <div class="insp-card" style="gap:6px">
+          <div class="insp-card-title">${ico('terminal','xs')}Ghostty VT 内置终端</div>
+          <div class="term-box mono">PS D:\\code\\yi-code&gt; cargo check --workspace
+<span class="pos">Finished</span> dev profile [unoptimized] in 2.41s
+PS D:\\code\\yi-code&gt; cargo test -p yi-session
+<span class="pos">test result: ok.</span> 37 passed; 0 failed
+PS D:\\code\\yi-code&gt; ▋</div>
+        </div>
+      `;
+    }
+  }
+
+  function renderAll() {
+    renderTour();
+    renderTopbar();
+    renderRail();
+    renderTabs();
+    renderRosterBar();
+    renderFeed();
+    renderComposer();
+    renderInspector();
+  }
+
+  /* ---------------- Actions & Navigation ---------------- */
+  function selectThread(id, opts = {}) {
+    const prev = activeThread();
+    state.drafts[prev.id] = $('#composer').value;
+    const th = getThread(id);
+    state.activeThreadId = th.id;
+    state.activeSpaceId = th.spaceId;
+    th.unread = false;
+    const tabs = state.openTabs[th.spaceId] || [];
+    if (!tabs.includes(th.id)) tabs.push(th.id);
+    state.openTabs[th.spaceId] = tabs;
+    if (!th.participants.includes(state.inspMemberId)) state.inspMemberId = th.participants[0];
+    state.routeMode = 'auto';
+    closePopover();
+    closeMention();
+    renderAll();
+    if (!opts.noScroll) $('#feed').scrollTop = $('#feed').scrollHeight;
+  }
+
+  function jumpNextPending() {
+    const withAp = state.threads.find(t => threadHasApproval(t));
+    if (withAp) {
+      selectThread(withAp.id);
+      const apMember = withAp.messages.find(m => m.approval?.state === 'pending')?.participantId;
+      if (apMember) { state.inspMemberId = apMember; state.inspTab = 'trace'; state.rightOpen = true; renderAll(); }
+      flashEl('.approval-card.pending');
+      toast(`已定位到待审批：${withAp.title}`);
+      return;
+    }
+    const unread = state.threads.find(t => t.unread);
+    if (unread) {
+      selectThread(unread.id);
+      toast(`已打开未读线程：${unread.title}`);
+      return;
+    }
+    toast('所有待审批与未读会话已处理完毕');
+  }
+
+  function resolveApproval(apId, nextState) {
+    for (const th of state.threads) {
+      for (const m of th.messages) {
+        if (m.approval && m.approval.id === apId) {
+          m.approval.state = nextState;
+          const tr = th.traces?.[m.participantId];
+          if (tr) {
+            tr.status = 'idle';
+            tr.summary = nextState === 'approved' ? '已批准写入 navigation.rs' : '写入已被用户拒绝';
+            tr.steps.forEach(s => { if (s.state === 'pending') { s.state = 'done'; s.title = nextState === 'approved' ? '已完成写入 src/ui/navigation.rs' : '已取消写入'; } });
+          }
+          renderAll();
+          toast(nextState === 'approved' ? '已批准写入，侧栏与待处理状态已同步' : '已拒绝该操作');
+          return;
+        }
+      }
+    }
+  }
+
+  function simulateReply(th, participantId, opts = {}) {
+    const e = getEntity(participantId);
+    const msg = {
+      kind: opts.kind || 'ai', participantId, consult: !!opts.consult,
+      time: '刚刚', typing: true, body: `<span class="sub">${esc(e.name)} 正在思考…</span>`
+    };
+    th.messages.push(msg);
+    if (th.traces) {
+      th.traces[participantId] = th.traces[participantId] || { status: 'idle', summary: '', steps: [] };
+      th.traces[participantId].status = 'busy';
+      th.traces[participantId].summary = '正在生成回复…';
+    }
+    renderAll();
+    $('#feed').scrollTop = $('#feed').scrollHeight;
+
+    setTimeout(() => {
+      msg.typing = false;
+      msg.duration = `${(0.8 + Math.random() * 1.4).toFixed(1)}s`;
+      if (opts.customBody) {
+        msg.body = opts.customBody;
+      } else if (opts.consult) {
+        msg.body = `<p>基于当前线程上下文给出<strong>即席会诊意见</strong>（未改动参与者列表）：建议保持 <code>Thread.participants</code> 为单一真相来源，修改后顺手跑一次 <code>cargo test -p yi-session</code>。</p>`;
+      } else if (opts.dispatch) {
+        msg.steps = [
+          { icon: 'file-code', label: '检查 src/ui/navigation.rs 与 store.rs', tail: '2 个文件' },
+          { icon: 'file-diff', label: '补齐 #[serde(default)] 兼容护栏', tail: '+14 −2' },
+          { icon: 'terminal', label: '运行 cargo check --workspace', tail: '通过' }
+        ];
+        msg.body = `<p><strong>已接收主持人派单并完成改造</strong>：新增字段全部支持向后兼容反序列化，零编译警告。</p>`;
+      } else {
+        msg.body = `<p>收到「${esc(opts.promptPreview || '当前指令')}」。我已结合当前工作区记忆给出建议：优先落地最小可验证切片，改动细节可在右侧 <strong>轨迹·耳语</strong> 或 <strong>审查</strong> 中查看。</p>`;
+      }
+      if (th.traces?.[participantId]) {
+        th.traces[participantId].status = 'idle';
+        th.traces[participantId].summary = opts.dispatch ? '派单任务已完成' : '已完成本轮回复';
+        if (opts.dispatch) {
+          th.traces[participantId].steps.push({ state: 'done', title: '执行主持人派单完成', detail: 'cargo check --workspace 通过' });
+        }
+      }
+      renderAll();
+      $('#feed').scrollTop = $('#feed').scrollHeight;
+    }, opts.delay || 780);
+  }
+
+  function sendMessage() {
+    const ta = $('#composer');
+    const raw = ta.value.trim();
+    if (!raw) return;
+    const th = activeThread();
+    ta.value = ''; state.drafts[th.id] = '';
+    closeMention();
+
+    // Detect leading @mention for ad-hoc consult or routing
+    const allEnts = [...state.bots, ...NATIVE_AGENTS];
+    const consultEnt = allEnts.find(e => raw.startsWith(`@${e.name}`));
+    const isAll = raw.startsWith('@全体') || state.routeMode === 'all';
+    const isDiscuss = raw.startsWith('@讨论') || state.routeMode === 'discuss';
+
+    const mentions = [];
+    if (isAll && !raw.startsWith('@全体')) mentions.push('@全体');
+    else if (isDiscuss && !raw.startsWith('@讨论')) mentions.push('@讨论');
+    else if (!consultEnt && th.participants.length >= 2 && state.routeMode !== 'auto') {
+      mentions.push(`@${getEntity(state.routeMode).name}`);
+    }
+
+    th.messages.push({ kind: 'user', author: '易子旭', time: '刚刚', mentions, text: raw });
+    renderFeed();
+    $('#feed').scrollTop = $('#feed').scrollHeight;
+
+    if (consultEnt && !th.participants.includes(consultEnt.id)) {
+      simulateReply(th, consultEnt.id, { consult: true, promptPreview: raw, delay: 720 });
+      toast(`已即席召唤 @${consultEnt.name} 会诊（不改变当前线程成员）`);
+    } else if (consultEnt) {
+      simulateReply(th, consultEnt.id, { promptPreview: raw, delay: 680 });
+    } else if (th.participants.length === 1) {
+      simulateReply(th, th.participants[0], { promptPreview: raw, delay: 680 });
+    } else if (isAll) {
+      th.participants.forEach((pid, i) => simulateReply(th, pid, { promptPreview: raw, delay: 620 + i * 320 }));
+    } else if (isDiscuss) {
+      th.participants.forEach((pid, i) => simulateReply(th, pid, { promptPreview: raw, delay: 560 + i * 520 }));
+    } else if (state.routeMode !== 'auto' && th.participants.includes(state.routeMode)) {
+      simulateReply(th, state.routeMode, { promptPreview: raw, delay: 660 });
+    } else {
+      const host = th.hostId || th.participants[0];
+      simulateReply(th, host, { promptPreview: raw, delay: 700 });
+    }
+  }
+
+  /* ---------------- Popovers ---------------- */
+  const pop = $('#popover');
+  let popAnchor = null;
+  function showPopover(anchor, html, opts = {}) {
+    pop.innerHTML = html; pop.hidden = false; popAnchor = anchor;
+    const r = anchor ? anchor.getBoundingClientRect() : { left: window.innerWidth / 2 - 140, top: 120, bottom: 120, width: 0 };
+    const pw = pop.offsetWidth, ph = pop.offsetHeight;
+    let left = opts.alignRight ? r.right - pw : r.left;
+    let top = r.bottom + 7;
+    if (left + pw > window.innerWidth - 10) left = window.innerWidth - pw - 10;
+    if (left < 10) left = 10;
+    if (top + ph > window.innerHeight - 10) top = Math.max(10, r.top - ph - 7);
+    pop.style.left = `${left}px`; pop.style.top = `${top}px`;
+  }
+  const closePopover = () => { pop.hidden = true; popAnchor = null; };
+
+  function openBotPopover(botId, anchor) {
+    const b = state.bots.find(x => x.id === botId); if (!b) return;
+    const th = activeThread();
+    const alreadyIn = th.participants.includes(b.id);
+    const ws = findWorkspace(th.spaceId);
+    showPopover(anchor, `
+      <div class="pop-title">${avatarHtml(b.id,'sm')}<span>${esc(b.name)}</span><span class="owner-tag" style="margin-left:auto">${esc(b.model)}</span></div>
+      <button class="pop-item" data-bp-act="dm" data-bid="${esc(b.id)}">${ico('msg','sm')}发私聊（全局随手聊）</button>
+      <button class="pop-item accent" data-bp-act="invite" data-bid="${esc(b.id)}" ${alreadyIn ? 'disabled' : ''}>${ico('user-plus','sm')}${alreadyIn ? '已在当前线程中' : '拉入当前线程（保留上下文）'}</button>
+      <button class="pop-item" data-bp-act="wsnew" data-bid="${esc(b.id)}">${ico('plus','sm')}在「${esc(ws.name)}」新建会话</button>
+      <div class="pop-sep"></div>
+      <button class="pop-item" data-bp-act="edit" data-bid="${esc(b.id)}">${ico('settings','sm')}人设 · 技能 · 专属记忆…</button>
+    `);
+  }
+
+  function openInvitePopover(anchor) {
+    const th = activeThread();
+    const selected = new Set(th.participants);
+    let hostId = th.hostId || '';
+    const candidates = [...state.bots, ...NATIVE_AGENTS];
+    const renderPop = () => {
+      const multi = selected.size >= 2;
+      const listHtml = candidates.map(c => {
+        const on = selected.has(c.id);
+        return `<button class="pop-item ${on ? 'checked' : ''}" data-inv-toggle="${esc(c.id)}">
+          <span class="pop-check ${on ? 'on' : ''}">${on ? ico('check','xs') : ''}</span>
+          ${avatarHtml(c.id,'sm')}
+          <span class="trunc" style="flex:1">${esc(c.name)}</span>
+          <span class="mut" style="font-size:10.5px">${c.isNative ? '原生' : 'Bot'}</span>
+        </button>`;
+      }).join('');
+      const hostOpts = `<option value="">无主持人（自由点名 / 全体）</option>` + [...selected].map(id =>
+        `<option value="${esc(id)}" ${hostId === id ? 'selected' : ''}>👑 ${esc(getEntity(id).name)}</option>`
+      ).join('');
+      showPopover(anchor, `
+        <div class="pop-title">${ico('users','sm')}<span>编排线程成员 (${selected.size})</span></div>
+        <div style="font-size:11px;color:var(--sub);padding:0 6px 5px">1 人即单聊，2+ 人原地升级为协作群聊，历史上下文自动共享。</div>
+        <div style="display:flex;flex-direction:column;gap:2px;max-height:220px;overflow-y:auto">${listHtml}</div>
+        ${multi ? `<div class="pop-field" style="margin-top:4px"><label>主持人（Host）</label><select id="invHostSel">${hostOpts}</select></div>` : ''}
+        <div class="pop-footer">
+          <button class="pop-btn sec" id="invCancel">取消</button>
+          <button class="pop-btn" id="invApply" ${selected.size === 0 ? 'disabled' : ''}>应用变更</button>
+        </div>
+      `, { alignRight: anchor && anchor.id === 'btnInviteTop' });
+
+      pop.querySelectorAll('[data-inv-toggle]').forEach(btn => {
+        btn.onclick = () => {
+          const id = btn.dataset.invToggle;
+          if (selected.has(id)) { if (selected.size > 1) selected.delete(id); }
+          else selected.add(id);
+          if (hostId && !selected.has(hostId)) hostId = '';
+          renderPop();
+        };
+      });
+      const selEl = $('#invHostSel');
+      if (selEl) selEl.onchange = () => { hostId = selEl.value; };
+      $('#invCancel').onclick = closePopover;
+      $('#invApply').onclick = () => {
+        const next = [...selected];
+        const added = next.filter(id => !th.participants.includes(id));
+        const wasSingle = th.participants.length === 1;
+        th.participants = next;
+        th.hostId = next.length >= 2 ? (hostId || null) : null;
+        next.forEach(id => {
+          th.traces = th.traces || {};
+          if (!th.traces[id]) th.traces[id] = { status: 'idle', summary: '已加入线程，共享历史上下文', steps: [{ state: 'done', title: '同步当前线程上下文与记忆', detail: `${th.messages.length} 条历史消息` }] };
+        });
+        if (added.length) {
+          const names = added.map(id => `@${getEntity(id).name}`).join('、');
+          th.messages.push({
+            kind: 'system',
+            text: wasSingle && next.length >= 2
+              ? `已将 ${names} 拉入当前线程 · 完整历史上下文已共享，现已原地升级为协作线程`
+              : `已将 ${names} 拉入当前线程`
+          });
+          toast(`已拉入 ${names}，右侧记忆层已实时更新`);
+        }
+        closePopover();
+        renderAll();
+        $('#feed').scrollTop = $('#feed').scrollHeight;
+      };
+    };
+    renderPop();
+  }
+
+  function openNewThreadPopover(spaceId, anchor) {
+    const ws = findWorkspace(spaceId);
+    const selected = new Set([state.bots[0].id]);
+    let hostId = '';
+    const candidates = [...state.bots, ...NATIVE_AGENTS];
+    let title = '';
+    const renderPop = () => {
+      const multi = selected.size >= 2;
+      const listHtml = candidates.map(c => {
+        const on = selected.has(c.id);
+        return `<button class="pop-item ${on ? 'checked' : ''}" data-nt-toggle="${esc(c.id)}">
+          <span class="pop-check ${on ? 'on' : ''}">${on ? ico('check','xs') : ''}</span>
+          ${avatarHtml(c.id,'sm')}
+          <span class="trunc" style="flex:1">${esc(c.name)}</span>
+          <span class="mut" style="font-size:10.5px">${c.isNative ? '原生' : 'Bot'}</span>
+        </button>`;
+      }).join('');
+      const hostOpts = `<option value="">无主持人</option>` + [...selected].map(id =>
+        `<option value="${esc(id)}" ${hostId === id ? 'selected' : ''}>👑 ${esc(getEntity(id).name)}</option>`
+      ).join('');
+      showPopover(anchor, `
+        <div class="pop-title">${ico('plus','sm')}<span>在「${esc(ws.name)}」新建统一线程</span></div>
+        <div class="pop-field"><label>线程标题</label><input id="ntTitle" value="${esc(title)}" placeholder="${multi ? '例如：性能优化协作评审' : '例如：排查并发边界'}"></div>
+        <div style="font-size:10.5px;font-weight:600;color:var(--mut);padding:3px 6px">选择 1 人建单聊 · 选 2+ 人建多人线程</div>
+        <div style="display:flex;flex-direction:column;gap:2px;max-height:190px;overflow-y:auto">${listHtml}</div>
+        ${multi ? `<div class="pop-field"><label>主持人</label><select id="ntHost">${hostOpts}</select></div>` : ''}
+        <div class="pop-footer">
+          <button class="pop-btn sec" id="ntCancel">取消</button>
+          <button class="pop-btn" id="ntCreate">${multi ? `创建多人线程 (${selected.size})` : '创建 1v1 单聊'}</button>
+        </div>
+      `);
+      $('#ntTitle').oninput = e => { title = e.target.value; };
+      pop.querySelectorAll('[data-nt-toggle]').forEach(btn => {
+        btn.onclick = () => {
+          const id = btn.dataset.ntToggle;
+          if (selected.has(id)) { if (selected.size > 1) selected.delete(id); }
+          else selected.add(id);
+          if (hostId && !selected.has(hostId)) hostId = '';
+          renderPop();
+        };
+      });
+      const selEl = $('#ntHost');
+      if (selEl) selEl.onchange = () => { hostId = selEl.value; };
+      $('#ntCancel').onclick = closePopover;
+      $('#ntCreate').onclick = () => {
+        const parts = [...selected];
+        const newId = `th:${Date.now()}`;
+        const finalTitle = title.trim() || (parts.length >= 2 ? '多人协作讨论' : `与 ${getEntity(parts[0]).name} 的对话`);
+        const traces = {};
+        parts.forEach(pid => { traces[pid] = { status: 'idle', summary: '已就绪', steps: [] }; });
+        state.threads.unshift({
+          id: newId, spaceId, projectId: ws.project ? ws.project.id : null,
+          title: finalTitle, time: '刚刚', unread: false,
+          participants: parts, hostId: parts.length >= 2 ? (hostId || null) : null,
+          traces,
+          messages: [{ kind: 'system', text: `已创建${parts.length >= 2 ? ` ${parts.length} 人协作线程` : ' 1v1 单聊'}，共挂载 ${(ws.project ? 2 : 1) + (parts.some(p => p.startsWith('bot:')) ? 1 : 0)} 层记忆` }]
+        });
+        selectThread(newId);
+        toast(`已创建线程：${finalTitle}`);
+      };
+    };
+    renderPop();
+  }
+
+  /* ---------------- @ Mention Popup ---------------- */
+  const mentionPop = $('#mentionPop');
+  const closeMention = () => { mentionPop.hidden = true; };
+  function openMentionPop(filter = '') {
+    const th = activeThread();
+    const q = filter.toLowerCase();
+    const inRoom = th.participants.map(id => getEntity(id));
+    const outRoom = [...state.bots, ...NATIVE_AGENTS].filter(e => !th.participants.includes(e.id));
+    const contexts = [
+      { insert: '@src/ui/navigation.rs ', label: '@src/ui/navigation.rs', desc: '工作区文件' },
+      { insert: '@crates/engine/src/store.rs ', label: '@crates/engine/src/store.rs', desc: '工作区文件' },
+      { insert: '@git:当前工作区差异 ', label: '@git:当前工作区差异', desc: 'Git Diff' },
+      { insert: '@记忆:yi-code项目规范 ', label: '@记忆:yi-code项目规范', desc: '项目记忆' }
+    ];
+    const itemsA = [
+      ...(th.participants.length >= 2 ? [
+        { insert: '@全体 ', label: '@全体', desc: '并行回复' },
+        { insert: '@讨论 ', label: '@讨论', desc: '轮流发言' }
+      ] : []),
+      ...inRoom.map(e => ({ insert: `@${e.name} `, label: `@${e.name}`, desc: '在场成员', id: e.id })),
+      ...outRoom.map(e => ({ insert: `@${e.name} `, label: `@${e.name}`, pill: '即席会诊', id: e.id }))
+    ].filter(x => !q || x.label.toLowerCase().includes(q));
+    const itemsB = contexts.filter(x => !q || x.label.toLowerCase().includes(q));
+
+    if (!itemsA.length && !itemsB.length) { closeMention(); return; }
+    const renderItem = x => `<button class="mention-item" data-m-insert="${esc(x.insert)}">
+      ${x.id ? avatarHtml(x.id,'sm') : ico(x.label.startsWith('@git') ? 'git-pull' : x.label.startsWith('@记忆') ? 'brain' : 'file-code','xs')}
+      <span>${esc(x.label)}</span>
+      ${x.pill ? `<span class="m-pill">${esc(x.pill)}</span>` : `<span class="m-desc">${esc(x.desc || '')}</span>`}
+    </button>`;
+    mentionPop.innerHTML =
+      (itemsA.length ? `<div class="mention-group-label">点名 / 即席召唤智能体</div>${itemsA.map(renderItem).join('')}` : '') +
+      (itemsB.length ? `<div class="mention-group-label">工作区上下文</div>${itemsB.map(renderItem).join('')}` : '');
+    mentionPop.hidden = false;
+  }
+
+  /* ---------------- Modals ---------------- */
+  const modalBackdrop = $('#modalBackdrop');
+  const closeModal = () => { modalBackdrop.hidden = true; modalBackdrop.innerHTML = ''; };
+
+  function openCompareModal() {
+    modalBackdrop.innerHTML = `<div class="modal" role="dialog" aria-label="新旧架构对比">
+      <div class="modal-head">
+        ${ico('compare','')}<h2>新旧架构对比：从「4 入口割裂」到「3 层正交融合」</h2>
+        <button class="ib modal-close" id="mClose">${ico('x')}</button>
+      </div>
+      <div class="compare-grid">
+        <div class="compare-col">
+          <h3>${ico('alert','sm warn')}旧版：4 个孤立入口</h3>
+          <div class="compare-box"><strong>左侧活动栏拆成 4 个互斥分页</strong><br>「项目」/「对话」/「Bot 与群聊」/「定时任务」，来回切换容易迷失上下文。</div>
+          <div class="compare-box"><strong>单聊与群聊是两套割裂模型</strong><br>新建群聊强制依赖先建 Bot；单聊想拉人会诊只能另开群聊，历史上下文断裂。</div>
+          <div class="compare-box"><strong>Bot 既当人设又当“跨项目文件夹”</strong><br>同一项目里的普通会话在「项目」，用 Bot 开的项目会话却跑到「Bot」抽屉。</div>
+          <div class="compare-box"><strong>群公屏与底层执行/Diff 脱节</strong><br>群成员其实是隐藏的 <code>group-member-*</code> 会话，与右侧 <code>Ctrl+4</code> 协作面板割裂。</div>
+        </div>
+        <div class="compare-col new">
+          <h3>${ico('sparkles','sm')}新版：空间 × 统一线程 × Bot 花名册</h3>
+          <div class="compare-box"><strong>统一空间侧栏 + 混排 Tab 栏</strong><br>Bot 团队坞 + 随手聊 + 项目工作区一棵树；工作区下单聊与群聊同级混排。</div>
+          <div class="compare-box"><strong>统一 Thread（1..N 动态参与者）</strong><br>支持 <strong>即席 @召唤</strong> 会诊（不改群）与 <strong>+ 拉入成员</strong> 原地升级多人线程（保留完整上下文）。</div>
+          <div class="compare-box"><strong>Bot 回归「可复用角色定义」</strong><br>只管人设、引擎、技能与专属记忆；会话归属于它所在的真实空间（全局或工作区）。</div>
+          <div class="compare-box"><strong>右侧轨迹 · 审查 · 记忆穿透联动</strong><br>点击成员看底层工具调用与审批，支持「耳语微调」；Diff 标明修改来源并可一键复核。</div>
+        </div>
+      </div>
+      <div class="insp-card">
+        <div class="insp-card-title">底层数据结构最小侵入映射（兼容现有 Store）</div>
+        <table class="map-table">
+          <thead><tr><th>现有结构</th><th>融合后概念</th><th>兼容性处理</th></tr></thead>
+          <tbody>
+            <tr><td><code>Library.global_bots</code></td><td>AI 团队花名册（Roster）</td><td>直接复用，仅更新 UI 呈现位置与快捷菜单</td></tr>
+            <tr><td><code>WorkArea.sessions</code> + <code>WorkArea.groups</code></td><td>统一线程 <code>Thread (1..N)</code></td><td>投影层合并展示，新字段加 <code>#[serde(default)]</code></td></tr>
+            <tr><td><code>group-member-*</code> 隐藏会话</td><td>参与者轨迹与耳语上下文</td><td>保留作为底层执行实体，映射至右侧「轨迹·耳语」</td></tr>
+            <tr><td><code>global / project / bot</code> 三级记忆</td><td>顶部 <code>生效记忆 (N 层)</code></td><td>随线程 <code>projectId</code> + <code>participants</code> 动态实时合成</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+    modalBackdrop.hidden = false;
+    $('#mClose').onclick = closeModal;
+  }
+
+  function openBotModal(botId = null) {
+    const existing = botId ? state.bots.find(b => b.id === botId) : null;
+    let draftSkills = new Set(existing ? existing.skills : ['code-review']);
+    let draftMems = existing ? [...existing.memories] : ['回答简洁直接，重要结论放前面。'];
+    const renderForm = () => {
+      modalBackdrop.innerHTML = `<div class="modal sm" role="dialog" aria-label="Bot 配置">
+        <div class="modal-head">
+          ${ico('bot','')}<h2>${existing ? `配置 Bot · ${esc(existing.name)}` : '新建专属 Bot'}</h2>
+          <button class="ib modal-close" id="mClose">${ico('x')}</button>
+        </div>
+        <div class="form-grid">
+          <div class="form-row">
+            <div class="form-field"><label>名称</label><input id="bfName" value="${esc(existing?.name || '')}" placeholder="例如：性能调优专家"></div>
+            <div class="form-field"><label>底层引擎</label>
+              <select id="bfEngine">
+                <option value="antigravity" ${existing?.engine !== 'codex' ? 'selected' : ''}>Antigravity · Gemini 4 Neon</option>
+                <option value="codex" ${existing?.engine === 'codex' ? 'selected' : ''}>Codex · GPT-5.4</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-field"><label>人设 Prompt</label><textarea id="bfPrompt" placeholder="描述职责、输出风格与边界…">${esc(existing?.prompt || '')}</textarea></div>
+          <div class="form-field"><label>挂载 Skills / MCP（点击切换）</label>
+            <div class="skill-tags">${ALL_SKILLS.map(s => `<button type="button" class="skill-tag ${draftSkills.has(s) ? 'on' : ''}" data-bskill="${esc(s)}">${esc(s)}</button>`).join('')}</div>
+          </div>
+          <div class="form-field"><label>专属记忆（保存后在场线程第 3 层实时生效）</label>
+            ${draftMems.map((m, i) => `<div class="mem-item"><span>${esc(m)}</span><button type="button" class="ib-sm" data-bmem-del="${i}" style="margin-left:auto">${ico('x','xs')}</button></div>`).join('')}
+            <div class="mem-add-row"><input id="bfNewMem" placeholder="添加一条专属记忆…"><button type="button" id="bfAddMem">添加</button></div>
+          </div>
+        </div>
+        <div class="pop-footer" style="border-top:1px solid var(--line);padding-top:10px;margin-top:4px">
+          <button class="pop-btn sec" id="bfCancel">取消</button>
+          <button class="pop-btn" id="bfSave">${existing ? '保存配置' : '创建并加入团队'}</button>
+        </div>
+      </div>`;
+      modalBackdrop.hidden = false;
+      $('#mClose').onclick = closeModal;
+      $('#bfCancel').onclick = closeModal;
+      modalBackdrop.querySelectorAll('[data-bskill]').forEach(btn => {
+        btn.onclick = () => {
+          const sk = btn.dataset.bskill;
+          if (draftSkills.has(sk)) draftSkills.delete(sk); else draftSkills.add(sk);
+          btn.classList.toggle('on');
+        };
+      });
+      modalBackdrop.querySelectorAll('[data-bmem-del]').forEach(btn => {
+        btn.onclick = () => {
+          const nm = $('#bfName').value, pr = $('#bfPrompt').value;
+          draftMems.splice(Number(btn.dataset.bmemDel), 1);
+          renderForm();
+          $('#bfName').value = nm; $('#bfPrompt').value = pr;
+        };
+      });
+      $('#bfAddMem').onclick = () => {
+        const v = $('#bfNewMem').value.trim(); if (!v) return;
+        const nm = $('#bfName').value, pr = $('#bfPrompt').value;
+        draftMems.push(v); renderForm();
+        $('#bfName').value = nm; $('#bfPrompt').value = pr;
+      };
+      $('#bfSave').onclick = () => {
+        const name = $('#bfName').value.trim() || '新助手';
+        const engine = $('#bfEngine').value;
+        const model = engine === 'codex' ? 'GPT-5.4' : 'Gemini 4 Neon';
+        const prompt = $('#bfPrompt').value.trim() || '简洁可靠的多智能体协作成员。';
+        if (existing) {
+          existing.name = name; existing.engine = engine; existing.model = model;
+          existing.prompt = prompt; existing.skills = [...draftSkills]; existing.memories = draftMems;
+          toast(`已保存 Bot「${name}」`);
+        } else {
+          state.bots.push({
+            id: `bot:${Date.now()}`, name, abbr: name.slice(0, 1),
+            color: 'linear-gradient(135deg,#66b3e8,#7d6ae6)',
+            engine, model, prompt, skills: [...draftSkills], memories: draftMems
+          });
+          toast(`已新增 Bot「${name}」并加入花名册`);
+        }
+        closeModal();
+        renderAll();
+      };
+    };
+    renderForm();
+  }
+
+  /* ---------------- Event Delegation ---------------- */
+  document.addEventListener('click', e => {
+    const t = e.target;
+    if (!pop.hidden && !pop.contains(t) && !t.closest('[data-bot],[data-new-thread],#btnInviteTop,#btnQuickInvite,#btnHost')) {
+      closePopover();
+    }
+    if (!mentionPop.hidden && !mentionPop.contains(t) && t.id !== 'composer' && !t.closest('#btnMentionTrigger')) {
+      closeMention();
+    }
+    if (t === modalBackdrop) closeModal();
+
+    const sc = t.closest('[data-sc]');
+    if (sc) {
+      state.activeScenario = Number(sc.dataset.sc);
+      state.guideVisible = true;
+      SCENARIOS.find(s => s.id === state.activeScenario)?.run();
+      return;
+    }
+    if (t.closest('#btnCompare')) { openCompareModal(); return; }
+    if (t.closest('#btnTheme')) { state.theme = state.theme === 'dark' ? 'light' : 'dark'; renderTour(); return; }
+    if (t.closest('#btnLeftToggle')) { state.leftOpen = !state.leftOpen; renderTopbar(); return; }
+    if (t.closest('#btnRightToggle')) { state.rightOpen = !state.rightOpen; renderTopbar(); return; }
+    if (t.closest('#btnCloseGuide')) { state.guideVisible = false; renderTour(); return; }
+    if (t.closest('#btnPending')) { jumpNextPending(); return; }
+    if (t.closest('#btnIDE')) { toast('原型演示：已在 VS Code 中打开当前工作区'); return; }
+    if (t.closest('#btnScheduleHint')) { toast('定时任务继续由引擎托管，可在任务中直接指定统一线程目标'); return; }
+    if (t.closest('#btnNewBotFoot') || t.closest('[data-action="new-bot"]')) { openBotModal(null); return; }
+    if (t.closest('[data-action="add-project"]')) { toast('原型演示：添加本地 Git 仓库后将出现在此树中'); return; }
+    if (t.closest('#btnHost')) {
+      showPopover(t.closest('#btnHost'), `
+        <div class="pop-title">${ico('monitor','sm')}切换主机（多机同步）</div>
+        <button class="pop-item ${state.host === 'local' ? 'checked' : ''}" data-sw-host="local">${ico('check','xs')}本机 · Desktop</button>
+        <button class="pop-item ${state.host === 'office' ? 'checked' : ''}" data-sw-host="office">${ico('monitor','xs')}office · 远程主机</button>
+      `);
+      return;
+    }
+    const swH = t.closest('[data-sw-host]');
+    if (swH) { state.host = swH.dataset.swHost; closePopover(); renderTopbar(); toast(`已切换到：${state.host === 'office' ? 'office · 远程主机' : '本机 · Desktop'}`); return; }
+
+    const foldBtn = t.closest('[data-fold]');
+    if (foldBtn) { state.fold[foldBtn.dataset.fold] = !state.fold[foldBtn.dataset.fold]; renderRail(); return; }
+    const foldProj = t.closest('[data-fold-proj]');
+    if (foldProj) { state.fold.proj[foldProj.dataset.foldProj] = !state.fold.proj[foldProj.dataset.foldProj]; renderRail(); return; }
+
+    const botBtn = t.closest('[data-bot]');
+    if (botBtn) { openBotPopover(botBtn.dataset.bot, botBtn); return; }
+
+    const bpAct = t.closest('[data-bp-act]');
+    if (bpAct) {
+      const bid = bpAct.dataset.bid, act = bpAct.dataset.bpAct;
+      const b = state.bots.find(x => x.id === bid);
+      closePopover();
+      if (act === 'edit') openBotModal(bid);
+      else if (act === 'invite') {
+        const th = activeThread();
+        if (!th.participants.includes(bid)) {
+          const wasSingle = th.participants.length === 1;
+          th.participants.push(bid);
+          th.traces = th.traces || {};
+          th.traces[bid] = { status: 'idle', summary: '已加入线程，共享历史上下文', steps: [{ state: 'done', title: '同步历史上下文与专属记忆', detail: `${th.messages.length} 条消息` }] };
+          th.messages.push({ kind: 'system', text: wasSingle ? `已将 @${b.name} 拉入当前线程 · 完整历史上下文已共享，现已原地升级为协作线程` : `已将 @${b.name} 拉入当前线程` });
+          toast(`已将 @${b.name} 拉入当前线程`);
+          renderAll();
+          $('#feed').scrollTop = $('#feed').scrollHeight;
+        }
+      } else if (act === 'dm') {
+        let dm = state.threads.find(x => x.spaceId === 'scratch' && x.participants.length === 1 && x.participants[0] === bid);
+        if (!dm) {
+          dm = { id: `th:dm-${Date.now()}`, spaceId: 'scratch', projectId: null, title: `${b.name} · 私聊`, time: '刚刚', unread: false, participants: [bid], hostId: null, traces: { [bid]: { status: 'idle', summary: '已就绪', steps: [] } }, messages: [{ kind: 'system', text: `已开启与 @${b.name} 的全局私聊（不混入项目记忆）` }] };
+          state.threads.unshift(dm);
+        }
+        selectThread(dm.id);
+      } else if (act === 'wsnew') {
+        const th = activeThread();
+        const ws = findWorkspace(th.spaceId);
+        const nid = `th:wsbot-${Date.now()}`;
+        state.threads.unshift({ id: nid, spaceId: ws.id, projectId: ws.project ? ws.project.id : null, title: `${b.name} · 新话题`, time: '刚刚', unread: false, participants: [bid], hostId: null, traces: { [bid]: { status: 'idle', summary: '已就绪', steps: [] } }, messages: [{ kind: 'system', text: `已在「${ws.name}」新建与 @${b.name} 的 1v1 线程` }] });
+        selectThread(nid);
+      }
+      return;
+    }
+
+    const closeTab = t.closest('[data-close-tab]');
+    if (closeTab) {
+      e.stopPropagation();
+      const cid = closeTab.dataset.closeTab;
+      const th = activeThread();
+      const list = state.openTabs[th.spaceId].filter(x => x !== cid);
+      state.openTabs[th.spaceId] = list;
+      if (state.activeThreadId === cid && list.length) selectThread(list[0]);
+      else renderTabs();
+      return;
+    }
+    const tabBtn = t.closest('[data-tab]');
+    if (tabBtn) { selectThread(tabBtn.dataset.tab); return; }
+    const thRow = t.closest('[data-thread]');
+    if (thRow) { selectThread(thRow.dataset.thread); return; }
+
+    const ntBtn = t.closest('[data-new-thread]');
+    if (ntBtn) { openNewThreadPopover(ntBtn.dataset.newThread, ntBtn); return; }
+
+    if (t.closest('#btnInviteTop')) { openInvitePopover(t.closest('#btnInviteTop')); return; }
+    if (t.closest('#btnQuickInvite')) { openInvitePopover(t.closest('#btnQuickInvite')); return; }
+    if (t.closest('#btnMemoryPill')) { state.rightOpen = true; state.inspTab = 'memory'; renderTopbar(); renderInspector(); flashEl('#rightPane'); return; }
+
+    const om = t.closest('[data-open-member]');
+    if (om) { state.rightOpen = true; state.inspTab = 'trace'; state.inspMemberId = om.dataset.openMember; renderTopbar(); renderInspector(); flashEl('#rightPane'); return; }
+
+    const wfBtn = t.closest('[data-wf]');
+    if (wfBtn) {
+      const box = $(`#wf-${wfBtn.dataset.wf}`);
+      const open = wfBtn.getAttribute('aria-expanded') === 'true';
+      wfBtn.setAttribute('aria-expanded', String(!open));
+      if (box) box.hidden = open;
+      return;
+    }
+
+    const apBtn = t.closest('[data-ap]');
+    if (apBtn) { resolveApproval(apBtn.dataset.ap, apBtn.dataset.apAct); return; }
+
+    const synthBtn = t.closest('[data-synth]');
+    if (synthBtn) {
+      const act = synthBtn.dataset.synth;
+      if (act === 'openReview') { state.rightOpen = true; state.inspTab = 'review'; renderTopbar(); renderInspector(); flashEl('#rightPane'); }
+      else if (act === 'dispatch') {
+        const th = activeThread();
+        const tid = synthBtn.dataset.target || th.participants[0];
+        const eName = getEntity(tid).name;
+        th.messages.push({ kind: 'user', author: '易子旭', time: '刚刚', mentions: [`@${eName}`], text: '按主持人汇总方案执行改造并跑检查。' });
+        simulateReply(th, tid, { dispatch: true, delay: 860 });
+        toast(`已派发给 @${eName}`);
+      }
+      return;
+    }
+
+    const routeBtn = t.closest('[data-route]');
+    if (routeBtn) { state.routeMode = routeBtn.dataset.route; renderComposer(); return; }
+
+    if (t.closest('#btnMentionTrigger')) {
+      if (mentionPop.hidden) openMentionPop(''); else closeMention();
+      return;
+    }
+    const mi = t.closest('[data-m-insert]');
+    if (mi) {
+      const ta = $('#composer');
+      const v = ta.value;
+      const idx = v.lastIndexOf('@');
+      ta.value = (idx >= 0 && !v.slice(idx).includes(' ') ? v.slice(0, idx) : v) + mi.dataset.mInsert;
+      state.drafts[activeThread().id] = ta.value;
+      closeMention(); ta.focus();
+      return;
+    }
+    if (t.closest('#btnSend')) { sendMessage(); return; }
+
+    const inspTab = t.closest('[data-insp]');
+    if (inspTab) { state.inspTab = inspTab.dataset.insp; renderInspector(); return; }
+    const inspMem = t.closest('[data-insp-mem]');
+    if (inspMem) { state.inspMemberId = inspMem.dataset.inspMem; renderInspector(); return; }
+    const diffBtn = t.closest('[data-diff]');
+    if (diffBtn) { state.selectedDiffIdx = Number(diffBtn.dataset.diff); renderInspector(); return; }
+
+    if (t.closest('#btnAskReview')) {
+      const df = state.diffFiles[state.selectedDiffIdx];
+      const th = activeThread();
+      th.messages.push({ kind: 'user', author: '易子旭', time: '刚刚', mentions: ['@代码审查'], text: `请复核 @${df.path} 的变更边界与潜在风险。` });
+      simulateReply(th, 'bot:reviewer', { consult: !th.participants.includes('bot:reviewer'), customBody: `<p>已复核 <code>${esc(df.path)}</code>（由 @${esc(getEntity(df.ownerId).name)} 修改）：</p><ul><li>结构清晰，新增字段均安全兼容；</li><li>建议在合并前补充一条 <code>1280px</code> 宽度与空状态回归测试。</li></ul>`, delay: 750 });
+      toast(`已发起对 ${df.short} 的审查`);
+      return;
+    }
+    if (t.closest('#btnCommit')) {
+      const v = $('#commitMsg').value.trim();
+      toast(v ? `原型演示：已提交「${v}」` : '请先填写提交说明');
+      if (v) $('#commitMsg').value = '';
+      return;
+    }
+    if (t.closest('#btnWhisperSend')) { sendWhisper(); return; }
+
+    const mAdd = t.closest('[data-mem-add]');
+    if (mAdd) {
+      const scope = mAdd.dataset.memAdd;
+      if (scope === 'global') {
+        const inp = $('#memAddGlobal'); const v = inp.value.trim(); if (!v) return;
+        state.globalMemories.push(v); toast('已新增全局记忆');
+      } else if (scope === 'project') {
+        const inp = $('#memAddProj'); const v = inp.value.trim(); if (!v) return;
+        state.projectMemories[mAdd.dataset.pid] = state.projectMemories[mAdd.dataset.pid] || [];
+        state.projectMemories[mAdd.dataset.pid].push(v); toast('已新增项目记忆');
+      } else {
+        const bid = mAdd.dataset.bid;
+        const inp = document.getElementById(`memAddBot-${bid}`); const v = inp.value.trim(); if (!v) return;
+        state.bots.find(b => b.id === bid)?.memories.push(v); toast('已新增 Bot 专属记忆');
+      }
+      renderInspector();
+      return;
+    }
+
+    const insFile = t.closest('[data-insert-file]');
+    if (insFile) {
+      const ta = $('#composer');
+      ta.value += (ta.value && !ta.value.endsWith(' ') ? ' ' : '') + `@${insFile.dataset.insertFile} `;
+      state.drafts[activeThread().id] = ta.value;
+      ta.focus();
+      toast(`已插入引用 @${insFile.dataset.insertFile}`);
+    }
+  });
+
+  function sendWhisper() {
+    const inp = $('#whisperInput'); if (!inp) return;
+    const v = inp.value.trim(); if (!v) return;
+    const key = `${activeThread().id}|${state.inspMemberId}`;
+    state.whisperLogs[key] = state.whisperLogs[key] || [];
+    state.whisperLogs[key].push({ text: v, time: '刚刚' });
+    inp.value = '';
+    renderInspector();
+    toast(`已向 @${getEntity(state.inspMemberId).name} 单独补充上下文`);
+  }
+
+  $('#railSearch').addEventListener('input', e => { state.search = e.target.value; renderRail(); });
+
+  $('#composer').addEventListener('input', e => {
+    const val = e.target.value;
+    state.drafts[activeThread().id] = val;
+    const match = val.match(/@([^\s@]*)$/);
+    if (match) openMentionPop(match[1]); else closeMention();
+  });
+
+  $('#composer').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+    if (e.key === 'Escape') closeMention();
+  });
+
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { closePopover(); closeMention(); closeModal(); }
+    if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); state.leftOpen = true; renderTopbar(); $('#railSearch').focus(); }
+    if (e.ctrlKey && e.key.toLowerCase() === 'j') { e.preventDefault(); jumpNextPending(); }
+    if (e.target.id === 'whisperInput' && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendWhisper(); }
+  });
+
+  // Boot
+  renderAll();
+  $('#feed').scrollTop = $('#feed').scrollHeight;
+})();
+</script>
+</body>
+</html>

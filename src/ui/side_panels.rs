@@ -233,7 +233,7 @@ impl Workspace {
         let (count, pending, unread) = self.collaboration_counts();
 
         let buttons = SideTab::ALL.into_iter().map(|tab| {
-            let can_open = tab.can_open(&self.view);
+            let can_open = self.connection.is_none() && tab.can_open(&self.view);
             let disabled = busy || !ready || !can_open;
             let is_active = active == Some(tab) && can_open;
             let open_active = open && is_active;
@@ -250,7 +250,9 @@ impl Workspace {
 
             let name = tab.name();
             let shortcut = tab.shortcut_hint();
-            let tip = if !can_open {
+            let tip = if self.connection.is_some() {
+                tf!("{name} · Open on the host", "{name} · 请在主机上打开")
+            } else if !can_open {
                 if tab == SideTab::Review && self.view.work_dir.is_some() {
                     tf!(
                         "{name} · Not a Git repository",

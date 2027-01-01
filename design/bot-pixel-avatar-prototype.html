@@ -1,0 +1,1488 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>yi-code · Bot 像素头像生成器（潮玩积木版）</title>
+<style>
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; }
+body {
+  font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+  background: #10152c;
+  color: #f5f6ff;
+  -webkit-font-smoothing: antialiased;
+}
+button, input, select { font: inherit; color: inherit; outline: none; background: none; border: 0; margin: 0; padding: 0; }
+button {
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  border-radius: 9px; white-space: nowrap;
+  transition: background .15s, color .15s, border-color .15s, transform .1s, box-shadow .15s;
+}
+button:active { transform: translateY(1px); }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--lilac); outline-offset: 2px; }
+.mono { font-family: "Cascadia Mono", Consolas, "SF Mono", monospace; }
+
+#app {
+  --fg: #f5f6ff; --soft: #d7daed; --sub: #aeb5d2; --mut: #8e97b8;
+  --line: #d0dbff22; --edge: #e0e5ff36; --over: #e3eaff12; --on: #e3eaff22;
+  --glass: #141933cc; --paper: #151a33f2; --tint: #a8a0ff24; --tint-strong: #a8a0ff3b;
+  --lilac: #beb7ff; --ink: #191736; --accent-edge: #cac9ff48;
+  --inset: #0b0e1f88; --card: #191f3acc;
+  --green: #72ddbe; --green-bg: #72ddbe1f;
+  --red: #ff99ae; --red-bg: #ff99ae1f;
+  --blue: #8dcaff; --blue-bg: #8dcaff1f;
+  --gold: #efbc87; --gold-bg: #efbc8722;
+  --bg: radial-gradient(1100px 540px at 12% -8%, #342e7855, transparent 62%),
+        radial-gradient(900px 500px at 92% 6%, #1d4e7844, transparent 60%),
+        #10152c;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+}
+#app.light {
+  --fg: #18213b; --soft: #313c5c; --sub: #526080; --mut: #6c7794;
+  --line: #2e366320; --edge: #ffffffd6; --over: #3140680f; --on: #44548a1c;
+  --glass: #f6f8ffcf; --paper: #fdfdfff5; --tint: #6c68db1c; --tint-strong: #6c68db2e;
+  --lilac: #574cba; --ink: #ffffff; --accent-edge: #6f6ab840;
+  --inset: #e7ebf7cc; --card: #ffffffea;
+  --green: #007556; --green-bg: #009c7218;
+  --red: #b53754; --red-bg: #d93f6318;
+  --blue: #235cab; --blue-bg: #2a71d018;
+  --gold: #9a5b14; --gold-bg: #db89231f;
+  --bg: radial-gradient(1100px 540px at 12% -8%, #b9b5ff55, transparent 62%),
+        radial-gradient(900px 500px at 92% 6%, #a6d4ff55, transparent 60%),
+        #e8eeff;
+}
+
+/* Top Bar */
+.topbar {
+  height: 50px; padding: 0 18px; display: flex; align-items: center; gap: 10px;
+  border-bottom: 1px solid var(--line); background: var(--glass); backdrop-filter: blur(20px);
+  position: sticky; top: 0; z-index: 30;
+}
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 650; font-size: 14px; }
+.brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px var(--green-bg); }
+.tag {
+  height: 23px; padding: 0 9px; border-radius: 999px; font-size: 11.5px; font-weight: 550;
+  background: var(--tint); border: 1px solid var(--accent-edge); color: var(--lilac);
+  display: inline-flex; align-items: center;
+}
+.tag.pop-badge {
+  background: var(--gold-bg); border-color: color-mix(in srgb, var(--gold) 45%, transparent); color: var(--gold);
+}
+.spacer { flex: 1; }
+.btn {
+  height: 31px; padding: 0 11px; border-radius: 8px; font-size: 12px; font-weight: 550;
+  border: 1px solid var(--line); background: var(--over); color: var(--soft);
+}
+.btn:hover { border-color: var(--accent-edge); background: var(--on); color: var(--fg); }
+.btn.primary {
+  background: var(--lilac); color: var(--ink); border-color: transparent; font-weight: 650;
+}
+.btn.primary:hover { filter: brightness(1.06); }
+.btn.tint {
+  background: var(--tint); border-color: var(--accent-edge); color: var(--lilac);
+}
+.btn.tint:hover { background: var(--tint-strong); }
+.btn.sm { height: 25px; padding: 0 8px; font-size: 11.5px; border-radius: 7px; }
+.btn.active { background: var(--tint-strong); border-color: var(--lilac); color: var(--fg); }
+
+/* Main Grid */
+.layout {
+  max-width: 1440px; width: 100%; margin: 0 auto; padding: 16px 18px 28px;
+  display: grid;
+  grid-template-columns: 374px minmax(380px, 1fr) 360px;
+  gap: 14px;
+  align-items: start;
+}
+@media (max-width: 1220px) {
+  .layout { grid-template-columns: 1fr 1fr; }
+  .col-preview { grid-column: 1 / -1; }
+}
+@media (max-width: 820px) {
+  .layout { grid-template-columns: 1fr; }
+}
+
+.panel {
+  background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+  padding: 14px; backdrop-filter: blur(16px);
+  box-shadow: 0 10px 28px #05081624;
+}
+.panel-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin-bottom: 12px;
+}
+.panel-title { font-size: 13.5px; font-weight: 650; color: var(--fg); display: flex; align-items: center; gap: 7px; }
+.panel-sub { font-size: 11.5px; color: var(--mut); margin-top: 2px; }
+
+/* Stage / Pixel Canvas */
+.stage-wrap {
+  display: flex; flex-direction: column; align-items: center; gap: 12px;
+  padding: 14px; border-radius: 12px; background: var(--inset); border: 1px solid var(--line);
+}
+.canvas-box {
+  position: relative; width: 256px; height: 256px; border-radius: 28px;
+  overflow: hidden;
+  box-shadow: 0 14px 32px #00000036, inset 0 0 0 1.5px #00000022;
+  user-select: none; touch-action: none;
+}
+.pixel-grid { width: 100%; height: 100%; display: grid; }
+.px-cell { position: relative; }
+.px-cell.in-zone { cursor: pointer; }
+.px-cell.in-zone:hover::after {
+  content: ""; position: absolute; inset: 1px;
+  border: 1.5px solid #18213baa; border-radius: 2px; pointer-events: none;
+}
+.show-grid .px-cell {
+  box-shadow: inset 0 0 0 0.5px #18213b16;
+}
+
+/* Zone guide overlays */
+.zone-overlay {
+  position: absolute; pointer-events: none; border: 1.5px dashed; border-radius: 5px;
+  display: flex; align-items: flex-start; justify-content: flex-start;
+  transition: opacity .15s;
+}
+.zone-overlay span {
+  font-size: 9px; font-weight: 700; padding: 1px 4px; border-radius: 3px;
+  line-height: 1.2; transform: translate(2px, 2px); letter-spacing: .02em;
+}
+.hide-zones .zone-overlay { opacity: 0; }
+
+.stage-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; width: 100%;
+}
+
+/* Size Strip */
+.size-strip {
+  width: 100%; display: flex; align-items: flex-end; justify-content: space-around;
+  padding: 10px 12px; border-radius: 10px; background: var(--over); border: 1px solid var(--line);
+}
+.size-item { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.size-item span { font-size: 10.5px; color: var(--mut); }
+.av-frame {
+  overflow: hidden; display: inline-flex; flex: none;
+  box-shadow: inset 0 0 0 1px #00000020, 0 2px 6px #00000024;
+}
+#app.light .av-frame {
+  box-shadow: inset 0 0 0 1px #18213b22, 0 2px 6px #18213b14;
+}
+.av-frame svg { width: 100%; height: 100%; display: block; shape-rendering: crispEdges; }
+
+/* Zone Color & Control Rows */
+.zone-list { display: flex; flex-direction: column; gap: 8px; }
+.zone-card {
+  padding: 9px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--over);
+  display: flex; flex-direction: column; gap: 7px;
+}
+.zone-card.locked { border-color: var(--gold); background: color-mix(in srgb, var(--gold) 7%, var(--over)); }
+.zone-row { display: flex; align-items: center; gap: 7px; }
+.zone-badge { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+.zone-name { font-size: 12.5px; font-weight: 600; color: var(--fg); white-space: nowrap; flex: none; }
+.zone-dim { font-size: 11px; color: var(--mut); white-space: nowrap; flex: none; }
+.color-well {
+  position: relative; width: 28px; height: 24px; border-radius: 6px; overflow: hidden;
+  border: 1px solid var(--edge); cursor: pointer; flex: none;
+}
+.color-well input[type="color"] {
+  position: absolute; inset: -6px; width: 40px; height: 36px; cursor: pointer; border: 0; padding: 0; background: none;
+}
+.swatches { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.swatch {
+  width: 17px; height: 17px; border-radius: 5px; border: 1px solid #00000028; cursor: pointer;
+  transition: transform .1s, border-color .1s;
+}
+.swatch:hover { transform: scale(1.14); border-color: var(--fg); }
+.swatch.current { outline: 2px solid var(--lilac); outline-offset: 1px; }
+
+/* Rules Summary Chips & Controls */
+.rule-Lock-box {
+  margin-top: 11px; padding: 10px 11px; border-radius: 10px;
+  background: var(--over); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 7px;
+}
+.rule-badges { display: flex; flex-wrap: wrap; gap: 5px; }
+.rule-chip {
+  font-size: 11px; padding: 3px 8px; border-radius: 6px;
+  background: var(--green-bg); color: var(--green); font-weight: 600;
+}
+
+.ctrl-group { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.ctrl-item { display: flex; flex-direction: column; gap: 5px; }
+.ctrl-label { display: flex; justify-content: space-between; font-size: 12px; color: var(--soft); }
+.ctrl-label b { color: var(--lilac); font-weight: 600; }
+input[type="range"] { width: 100%; accent-color: var(--lilac); height: 5px; cursor: pointer; }
+.seg-group {
+  display: flex; gap: 4px; padding: 3px; border-radius: 9px; background: var(--inset); border: 1px solid var(--line);
+}
+.seg-btn {
+  flex: 1; height: 26px; font-size: 11.5px; border-radius: 6px; color: var(--sub); font-weight: 550;
+}
+.seg-btn.active { background: var(--tint-strong); color: var(--fg); border: 1px solid var(--accent-edge); }
+.theme-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+
+/* Right Column: yi-code Mock & Payload */
+.mock-section { display: flex; flex-direction: column; gap: 10px; }
+.mock-box {
+  border-radius: 11px; border: 1px solid var(--line); background: var(--inset); padding: 10px;
+}
+.mock-caption { font-size: 11px; font-weight: 600; color: var(--mut); margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+
+/* Sidebar Bot Roster Mock */
+.roster-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.bot-tile {
+  height: 46px; padding: 6px 8px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--card);
+  display: flex; align-items: center; gap: 8px; cursor: pointer; text-align: left; min-width: 0;
+}
+.bot-tile:hover { border-color: var(--accent-edge); background: var(--over); }
+.bot-tile.selected { border-color: var(--lilac); background: var(--tint); }
+.bot-av-wrap { position: relative; width: 30px; height: 30px; flex: none; }
+.status-dot {
+  position: absolute; right: -2px; bottom: -2px; width: 9px; height: 9px; border-radius: 50%;
+  border: 1.5px solid var(--card); background: var(--green);
+}
+.status-dot.busy { background: var(--lilac); }
+.status-dot.pending { background: var(--gold); }
+.bot-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1px; }
+.bot-meta .nm { font-size: 12px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-meta .st { font-size: 10.5px; color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Group Chat Mock */
+.chat-list { display: flex; flex-direction: column; gap: 8px; }
+.chat-msg {
+  padding: 8px 10px; border-radius: 9px; background: var(--card); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 5px;
+}
+.chat-head { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; color: var(--soft); }
+.chat-time { font-size: 10.5px; color: var(--mut); font-weight: 400; margin-left: auto; }
+.chat-body { font-size: 12px; color: var(--sub); line-height: 1.45; }
+
+/* Batch Gallery Wall */
+.wall-panel { margin-top: 2px; }
+.wall-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
+  gap: 9px;
+}
+.wall-item {
+  padding: 9px 6px; border-radius: 11px; border: 1px solid var(--line); background: var(--over);
+  display: flex; flex-direction: column; align-items: center; gap: 6px; cursor: pointer;
+}
+.wall-item:hover { border-color: var(--accent-edge); background: var(--on); transform: translateY(-1px); }
+.wall-item.active { border-color: var(--lilac); background: var(--tint); }
+.wall-seed { font-size: 10px; color: var(--mut); }
+
+.code-box {
+  padding: 9px 10px; border-radius: 9px; background: var(--inset); border: 1px solid var(--line);
+  font-size: 11px; color: var(--soft); word-break: break-all; line-height: 1.45;
+}
+.toast {
+  position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%) translateY(20px);
+  padding: 8px 14px; border-radius: 999px; background: var(--lilac); color: var(--ink);
+  font-size: 12px; font-weight: 650; opacity: 0; pointer-events: none;
+  transition: opacity .18s, transform .18s; z-index: 99;
+  box-shadow: 0 8px 24px #00000045;
+}
+.toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+</style>
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>yi-code · Bot 像素头像实验室</span>
+      <span class="tag" id="specTag">11×11 满画幅四分区</span>
+      <span class="tag pop-badge">🧱 潮玩积木定版规则</span>
+    </div>
+    <div class="spacer"></div>
+    <button class="btn" id="btnThemeToggle">🌗 浅色 / 深色</button>
+    <button class="btn primary" id="btnRerollTop">🎲 随机生成头像 (Space)</button>
+  </header>
+
+  <main class="layout">
+    <!-- Left Column: Zone Colors & Locks -->
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">🎨 潮玩积木配色与五官分区</div>
+          <div class="panel-sub">高饱和/奶油积木底色 + 深墨眼眸与撞色鼻嘴，支持单独改色与锁定</div>
+        </div>
+      </div>
+
+      <div style="margin-bottom: 11px;">
+        <div class="ctrl-label" style="margin-bottom: 6px;">
+          <span>配色主题（默认潮玩积木）</span>
+          <button class="btn sm tint" id="btnRerollColors">🎨 换一组积木配色</button>
+        </div>
+        <div class="theme-pills" id="paletteModeGroup">
+          <button class="btn sm active" data-pal="pop">🧱 潮玩积木</button>
+          <button class="btn sm" data-pal="cyber">赛博屏幕</button>
+          <button class="btn sm" data-pal="retro">复古荧光</button>
+          <button class="btn sm" data-pal="free">自由高对比</button>
+        </div>
+      </div>
+
+      <div class="zone-list" id="zoneControls"></div>
+    </section>
+
+    <!-- Center Column: Interactive Pixel Canvas & Enforced Constraints -->
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">👾 像素画布与对称规则</div>
+          <div class="panel-sub">点击分区格子可手绘微调（默认自动保持左右对称/双眼同步）</div>
+        </div>
+        <div style="display:flex; gap:5px;">
+          <button class="btn sm active" id="btnSymEdit" title="手绘点选格子时自动保持双眼/鼻/嘴对称">🔗 对称手绘</button>
+          <button class="btn sm active" id="btnToggleZones">分区框</button>
+          <button class="btn sm active" id="btnToggleGrid">网格线</button>
+        </div>
+      </div>
+
+      <div class="stage-wrap">
+        <div class="canvas-box" id="canvasBox">
+          <div class="pixel-grid show-grid" id="pixelGrid"></div>
+          <div id="zoneOverlays"></div>
+        </div>
+
+        <div class="stage-toolbar">
+          <button class="btn primary" id="btnRerollAll">🎲 重新随机全部</button>
+          <button class="btn tint" id="btnRerollPixelsOnly">✨ 仅重随五官形状</button>
+          <button class="btn" id="btnMirrorEyes" title="将右眼设为左眼的左右镜像">🪞 双眼镜像</button>
+          <button class="btn" id="btnSameDirEyes" title="将右眼设为与左眼完全同向（如一起往左/往右看）">👀 双眼同向</button>
+        </div>
+
+        <!-- Live Multi-size Ruler -->
+        <div class="size-strip" id="sizeStrip"></div>
+      </div>
+
+      <!-- Locked Core Spec Summary -->
+      <div class="rule-Lock-box">
+        <div style="font-size:11.5px; color:var(--sub); font-weight:600;">已锁定核心生成约束：</div>
+        <div class="rule-badges">
+          <span class="rule-chip">✓ 四邻域单连通笔画（防断笔/防色块）</span>
+          <span class="rule-chip">✓ 双眼 100% 左右镜像或同向</span>
+          <span class="rule-chip">✓ 嘴巴 & 鼻子 100% 左右对称</span>
+          <span class="rule-chip" id="chipNoNose">✓ 50% 概率无鼻子</span>
+        </div>
+      </div>
+
+      <!-- Fine-tuning Sliders within the rules -->
+      <div class="ctrl-group">
+        <div class="ctrl-item">
+          <div class="ctrl-label"><span>奇数网格规格（鼻/嘴严格居中）</span></div>
+          <div class="seg-group" id="gridSizeGroup">
+            <button class="seg-btn" data-grid="9">9×9 极简</button>
+            <button class="seg-btn active" data-grid="11">11×11 推荐</button>
+            <button class="seg-btn" data-grid="13">13×13 精细</button>
+          </div>
+        </div>
+
+        <div class="ctrl-item">
+          <div class="ctrl-label">
+            <span>双眼配对方式分配（100% 规整：镜像对称 vs 同向斜视）</span>
+            <b id="lblEyeModeRatio">70% 镜像 / 30% 同向</b>
+          </div>
+          <input type="range" id="rngEyeMirrorRatio" min="0" max="100" step="5" value="70">
+        </div>
+
+        <div class="ctrl-item">
+          <div class="ctrl-label">
+            <span>无鼻概率（鼻子区域留空 0 像素）</span>
+            <b id="lblNoNose">50%</b>
+          </div>
+          <input type="range" id="rngNoNose" min="0" max="100" step="5" value="50">
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Column: Real yi-code UI Context & Compact Payload -->
+    <section class="panel col-preview">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">🖥️ yi-code 真实场景预览</div>
+          <div class="panel-sub">实时检验 30px 侧栏卡片与 18px 群聊消息流下的辨识度</div>
+        </div>
+        <button class="btn sm" id="btnRerollRoster">换一组名册</button>
+      </div>
+
+      <div class="mock-section">
+        <div class="mock-box">
+          <div class="mock-caption">
+            <span>左侧栏 · Bot 名册 (30×30 / 圆角 9px)</span>
+            <span>点击卡片载入画布</span>
+          </div>
+          <div class="roster-grid" id="mockRoster"></div>
+        </div>
+
+        <div class="mock-box">
+          <div class="mock-caption">
+            <span>群聊面板 · 多 Bot 协作流 (18×18 / 圆角 5px)</span>
+            <span>小尺寸清晰度测试</span>
+          </div>
+          <div class="chat-list" id="mockChat"></div>
+        </div>
+
+        <div class="mock-box">
+          <div class="mock-caption">
+            <span>紧凑持久化数据 (<span id="payloadBytes">0</span> Bytes · 无需存图片)</span>
+            <div style="display:flex; gap:4px;">
+              <button class="btn sm" id="btnCopyJson">复制 JSON</button>
+              <button class="btn sm tint" id="btnCopySvg">复制 SVG</button>
+            </div>
+          </div>
+          <div class="code-box mono" id="payloadBox"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Full-width Batch Random Wall -->
+    <section class="panel wall-panel" style="grid-column: 1 / -1;">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">🧱 潮玩积木盲盒墙（24 个随机样本实时检验）</div>
+          <div class="panel-sub">100% 满足「双眼镜像/同向 + 鼻嘴严格对称 + 50% 无鼻」规则，点击任意头像可载入上方画布编辑</div>
+        </div>
+        <button class="btn primary" id="btnRegenWall">🔄 批量换一批盲盒 (24 个)</button>
+      </div>
+      <div class="wall-grid" id="wallGrid"></div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast">已复制到剪贴板</div>
+</div>
+
+<script>
+(() => {
+  // 1. Odd Grid Specs: 2-row forehead prevents rounded-corner clipping; strict >=1 cell isolation gap
+  const GRID_SPECS = {
+    9: {
+      size: 9,
+      zones: {
+        leftEye:  { label: '左眼', x: 1, y: 1, w: 2, h: 2, minPx: 2, maxPx: 3, guide: '#18213b' },
+        rightEye: { label: '右眼', x: 6, y: 1, w: 2, h: 2, minPx: 2, maxPx: 3, guide: '#235cab' },
+        nose:     { label: '鼻子', x: 3, y: 4, w: 3, h: 1, minPx: 1, maxPx: 3, guide: '#d95b26' },
+        mouth:    { label: '嘴巴', x: 2, y: 6, w: 5, h: 2, minPx: 3, maxPx: 5, guide: '#b53754' },
+      }
+    },
+    11: {
+      size: 11,
+      zones: {
+        leftEye:  { label: '左眼', x: 1, y: 2, w: 3, h: 3, minPx: 2, maxPx: 5, guide: '#18213b' },
+        rightEye: { label: '右眼', x: 7, y: 2, w: 3, h: 3, minPx: 2, maxPx: 5, guide: '#235cab' },
+        nose:     { label: '鼻子', x: 4, y: 6, w: 3, h: 1, minPx: 1, maxPx: 3, guide: '#d95b26' },
+        mouth:    { label: '嘴巴', x: 3, y: 8, w: 5, h: 2, minPx: 3, maxPx: 7, guide: '#b53754' },
+      }
+    },
+    13: {
+      size: 13,
+      zones: {
+        leftEye:  { label: '左眼', x: 1, y: 2, w: 4, h: 4, minPx: 3, maxPx: 7, guide: '#18213b' },
+        rightEye: { label: '右眼', x: 8, y: 2, w: 4, h: 4, minPx: 3, maxPx: 7, guide: '#235cab' },
+        nose:     { label: '鼻子', x: 5, y: 7, w: 3, h: 1, minPx: 1, maxPx: 3, guide: '#d95b26' },
+        mouth:    { label: '嘴巴', x: 3, y: 9, w: 7, h: 3, minPx: 3, maxPx: 9, guide: '#b53754' },
+      }
+    }
+  };
+
+  const ZONE_KEYS = ['leftEye', 'rightEye', 'nose', 'mouth'];
+
+  // Pop-Block tuned quick swatches (toy body colors + deep inks / pop accents)
+  const SWATCHES = {
+    bg: [
+      '#ffd84d', '#7ee2c8', '#ff9eb5', '#92ccff', '#c6b8ff',
+      '#ffb36b', '#b8eb8a', '#f5f1e6', '#ff8577', '#a6e8e0',
+      '#171c36', '#231738'
+    ],
+    feature: [
+      '#18213b', '#24152b', '#122b29', '#d1365a', '#e05324',
+      '#2454b5', '#5a43b5', '#007556', '#ffffff', '#ffe066',
+      '#72ddbe', '#ff99ae'
+    ]
+  };
+
+  // Rich Designer Pop-Block Color Collection (BrickHeadz / BMO / Designer Vinyl Toys)
+  const POP_BLOCK_PALETTES = [
+    // Sunny Lego Yellows
+    { bg: '#ffd84d', eye: '#18213b', nose: '#e05324', mouth: '#c93054' },
+    { bg: '#ffe169', eye: '#231836', nose: '#231836', mouth: '#d43b5e' },
+    // BMO Mint & Tiffany Teals
+    { bg: '#7ee2c8', eye: '#122b29', nose: '#0b6e54', mouth: '#c93458' },
+    { bg: '#9be7d8', eye: '#16243b', nose: '#e05a2b', mouth: '#16243b' },
+    // Bubblegum & Coral Pinks
+    { bg: '#ff9eb5', eye: '#261423', nose: '#b52d53', mouth: '#261423' },
+    { bg: '#ffb5c5', eye: '#1e1b38', nose: '#e04f33', mouth: '#b82e52' },
+    // Sky & Periwinkle Blues
+    { bg: '#8cc8ff', eye: '#152442', nose: '#2454b5', mouth: '#d1365a' },
+    { bg: '#a6d8ff', eye: '#18213b', nose: '#e05324', mouth: '#18213b' },
+    // Taro Lilac & Lavender
+    { bg: '#c6b8ff', eye: '#1d163b', nose: '#5a43b5', mouth: '#c93054' },
+    { bg: '#d6cbff', eye: '#211940', nose: '#211940', mouth: '#d13b63' },
+    // Apricot & Tangerine Toy Orange
+    { bg: '#ffb36b', eye: '#261710', nose: '#b8371a', mouth: '#261710' },
+    { bg: '#ffc685', eye: '#1b2138', nose: '#d94826', mouth: '#b52b4e' },
+    // Matcha & Lime Pop
+    { bg: '#b8eb8a', eye: '#172b1a', nose: '#267339', mouth: '#c93856' },
+    { bg: '#cdf2a7', eye: '#182436', nose: '#e05324', mouth: '#182436' },
+    // Cream / Milk Vinyl White
+    { bg: '#f5f1e6', eye: '#18213b', nose: '#e05324', mouth: '#d1365a' },
+    { bg: '#eef1fc', eye: '#1f2647', nose: '#5a43b5', mouth: '#d1365a' },
+    // Peach & Salmon Pop
+    { bg: '#ff9685', eye: '#261519', nose: '#8f2436', mouth: '#261519' },
+    { bg: '#ffd2b8', eye: '#211a30', nose: '#d94e28', mouth: '#bf3054' },
+  ];
+
+  const OTHER_THEMES = {
+    cyber: [
+      { bg: '#161b36', eye: '#72ddbe', nose: '#8dcaff', mouth: '#beb7ff' },
+      { bg: '#132030', eye: '#8dcaff', nose: '#72ddbe', mouth: '#efbc87' },
+      { bg: '#211636', eye: '#ffe066', nose: '#beb7ff', mouth: '#ff99ae' },
+      { bg: '#182429', eye: '#72f2c7', nose: '#96b3c2', mouth: '#72f2c7' },
+      { bg: '#241829', eye: '#ff99ae', nose: '#efbc87', mouth: '#beb7ff' },
+    ],
+    retro: [
+      { bg: '#0e1f14', eye: '#5aff8c', nose: '#35b862', mouth: '#5aff8c' },
+      { bg: '#211608', eye: '#ffb642', nose: '#c9821e', mouth: '#ffb642' },
+      { bg: '#121324', eye: '#b5aeff', nose: '#7871cc', mouth: '#b5aeff' },
+      { bg: '#8bac0f', eye: '#0f380f', nose: '#306230', mouth: '#0f380f' },
+    ]
+  };
+
+  // App State — initialized to user's Pop-Block & strict symmetry spec
+  const state = {
+    gridSize: 11,
+    paletteMode: 'pop',
+    linkEyesColor: true,
+    symEdit: true,
+    showZones: true,
+    showGrid: true,
+    eyeMirrorRatio: 0.70, // Within 100% paired eyes: 70% mirror symmetric, 30% parallel same-direction
+    eyePairMode: 'mirror', // 'mirror' | 'same' for current edited avatar
+    noNoseProb: 0.50,     // 50% chance of 0-pixel nose
+    locks: { bg: false, leftEye: false, rightEye: false, nose: false, mouth: false },
+    avatar: {
+      bg: '#ffd84d',
+      colors: {
+        leftEye: '#18213b',
+        rightEye: '#18213b',
+        nose: '#e05324',
+        mouth: '#c93054'
+      },
+      masks: { leftEye: 0, rightEye: 0, nose: 0, mouth: 0 }
+    },
+    rosterSelected: 0,
+    roster: [
+      { name: '架构顾问', sub: 'Gemini · 空闲', status: 'idle', avatar: null },
+      { name: '前端审查官', sub: 'Codex · 思考中…', status: 'busy', avatar: null },
+      { name: '周报秘书', sub: 'Claude · 待确认', status: 'pending', avatar: null },
+      { name: '测试巡检员', sub: 'Gemini · 空闲', status: 'idle', avatar: null },
+    ],
+    wall: [],
+    wallSelected: -1
+  };
+
+  // ---------- Color Utilities ----------
+  function hexToRgb(hex) {
+    const clean = hex.replace('#', '');
+    const n = parseInt(clean.length === 3 ? clean.split('').map(c => c + c).join('') : clean, 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  function hslToHex(h, s, l) {
+    s /= 100; l /= 100;
+    const k = n => (n + h / 30) % 12;
+    const a = s * Math.min(l, 1 - l);
+    const f = n => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+    const toHex = x => Math.round(255 * x).toString(16).padStart(2, '0');
+    return `#${toHex(f(0))}${toHex(f(8))}${toHex(f(4))}`;
+  }
+  function luminance(hex) {
+    const [r, g, b] = hexToRgb(hex).map(v => {
+      v /= 255;
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  function contrastRatio(c1, c2) {
+    const l1 = luminance(c1), l2 = luminance(c2);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  }
+
+  let popBag = [];
+  function nextPopPalette() {
+    // Shuffle-bag sampling so batch walls show diverse toy block colors without immediate repeats
+    if (!popBag.length) {
+      popBag = [...POP_BLOCK_PALETTES].sort(() => Math.random() - 0.5);
+    }
+    return popBag.pop();
+  }
+
+  function randomPalette(mode) {
+    if (mode === 'pop') {
+      const pick = nextPopPalette();
+      const heterochromia = !state.linkEyesColor && Math.random() < 0.5;
+      return {
+        bg: pick.bg,
+        leftEye: pick.eye,
+        rightEye: heterochromia ? pick.mouth : pick.eye,
+        nose: pick.nose,
+        mouth: pick.mouth
+      };
+    }
+    if (mode !== 'free' && OTHER_THEMES[mode]) {
+      const list = OTHER_THEMES[mode];
+      const pick = list[Math.floor(Math.random() * list.length)];
+      const heterochromia = !state.linkEyesColor && Math.random() < 0.5;
+      return {
+        bg: pick.bg,
+        leftEye: pick.eye,
+        rightEye: heterochromia ? pick.mouth : pick.eye,
+        nose: pick.nose,
+        mouth: pick.mouth
+      };
+    }
+    const darkBg = Math.random() < 0.45;
+    const bgH = Math.floor(Math.random() * 360);
+    const bg = hslToHex(bgH, darkBg ? 30 + Math.random() * 24 : 58 + Math.random() * 36, darkBg ? 12 + Math.random() * 8 : 74 + Math.random() * 14);
+    const pickFeature = (minContrast) => {
+      for (let i = 0; i < 24; i++) {
+        const h = (bgH + 70 + Math.floor(Math.random() * 250)) % 360;
+        const s = 62 + Math.random() * 34;
+        const l = darkBg ? 68 + Math.random() * 22 : 13 + Math.random() * 20;
+        const cand = hslToHex(h, s, l);
+        if (contrastRatio(bg, cand) >= minContrast) return cand;
+      }
+      return darkBg ? '#f5f6ff' : '#18213b';
+    };
+    const eye = pickFeature(4.5);
+    const rightEye = (!state.linkEyesColor && Math.random() < 0.65) ? pickFeature(4.2) : eye;
+    const mouth = Math.random() < 0.35 ? eye : pickFeature(3.8);
+    const nose = pickFeature(3.0);
+    return { bg, leftEye: eye, rightEye, nose, mouth };
+  }
+
+  // ---------- Bitmask & Symmetric Procedural Feature Generators ----------
+  function gridToMask(grid, w, h) {
+    let mask = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (grid[y][x]) mask |= (1 << (y * w + x));
+      }
+    }
+    return mask >>> 0;
+  }
+
+  function maskToGrid(mask, w, h) {
+    const grid = Array.from({ length: h }, () => Array(w).fill(false));
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        grid[y][x] = Boolean((mask >>> (y * w + x)) & 1);
+      }
+    }
+    return grid;
+  }
+
+  function mirrorMaskHoriz(mask, w, h) {
+    const g = maskToGrid(mask, w, h);
+    const mirrored = g.map(row => [...row].reverse());
+    return gridToMask(mirrored, w, h);
+  }
+
+  function isMaskSymmetricHoriz(mask, w, h) {
+    return (mask >>> 0) === mirrorMaskHoriz(mask, w, h);
+  }
+
+  function countBits(mask) {
+    let n = mask >>> 0, c = 0;
+    while (n) { c += n & 1; n >>>= 1; }
+    return c;
+  }
+
+  // Prevent 2x2 solid lumps so features read as crisp 1px-wide connected strokes (连通笔画)
+  function wouldCreate2x2(grid, w, h, x, y, symmetric) {
+    const mx = symmetric ? (w - 1 - x) : x;
+    const isOn = (cx, cy) => {
+      if (cx < 0 || cx >= w || cy < 0 || cy >= h) return false;
+      if (cy === y && (cx === x || cx === mx)) return true;
+      return grid[cy][cx];
+    };
+    const checkAt = (px, py) => {
+      for (let dy = -1; dy <= 0; dy++) {
+        for (let dx = -1; dx <= 0; dx++) {
+          const x0 = px + dx, y0 = py + dy;
+          if (x0 >= 0 && y0 >= 0 && x0 + 1 < w && y0 + 1 < h) {
+            if (isOn(x0, y0) && isOn(x0 + 1, y0) && isOn(x0, y0 + 1) && isOn(x0 + 1, y0 + 1)) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+    return checkAt(x, y) || (mx !== x && checkAt(mx, y));
+  }
+
+  function countOrthoNeighbors(grid, w, h, x, y) {
+    let n = 0;
+    if (x > 0 && grid[y][x - 1]) n++;
+    if (x + 1 < w && grid[y][x + 1]) n++;
+    if (y > 0 && grid[y - 1][x]) n++;
+    if (y + 1 < h && grid[y + 1][x]) n++;
+    return n;
+  }
+
+  // Core 4-Connected Orthogonal Stroke Generator (supports strict horizontal symmetry)
+  function growConnectedStrokeMask(w, h, targetCount, symmetric) {
+    if (targetCount <= 0) return 0;
+    const grid = Array.from({ length: h }, () => Array(w).fill(false));
+    let active = 0;
+
+    const setCell = (x, y) => {
+      if (!grid[y][x]) { grid[y][x] = true; active++; }
+      if (symmetric) {
+        const mx = w - 1 - x;
+        if (!grid[y][mx]) { grid[y][mx] = true; active++; }
+      }
+    };
+
+    if (symmetric) {
+      // Anchor on center column so symmetric left & right halves form a single unbroken 4-connected stroke
+      const center = Math.floor(w / 2);
+      const sy = Math.floor(Math.random() * h);
+      setCell(center, sy);
+
+      const halfW = Math.ceil(w / 2);
+      let guard = 0;
+      while (active < targetCount && guard++ < 80) {
+        const weighted = [];
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < halfW; x++) {
+            if (grid[y][x]) continue;
+            const nb = countOrthoNeighbors(grid, w, h, x, y);
+            if (nb === 0) continue;
+            if (wouldCreate2x2(grid, w, h, x, y, true)) continue;
+            // Favor extending stroke tips (nb === 1) to form clean lines, arches, smiles & U-strokes
+            const weight = nb === 1 ? 5 : 1;
+            for (let k = 0; k < weight; k++) weighted.push([x, y]);
+          }
+        }
+        if (!weighted.length) break;
+        const [nx, ny] = weighted[Math.floor(Math.random() * weighted.length)];
+        setCell(nx, ny);
+      }
+    } else {
+      const sx = Math.random() < 0.65 ? Math.floor(w / 2) : Math.floor(Math.random() * w);
+      const sy = Math.random() < 0.65 ? Math.floor(h / 2) : Math.floor(Math.random() * h);
+      setCell(sx, sy);
+
+      let guard = 0;
+      while (active < targetCount && guard++ < 80) {
+        const weighted = [];
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            if (grid[y][x]) continue;
+            const nb = countOrthoNeighbors(grid, w, h, x, y);
+            if (nb === 0) continue;
+            if (wouldCreate2x2(grid, w, h, x, y, false)) continue;
+            const weight = nb === 1 ? 5 : 1;
+            for (let k = 0; k < weight; k++) weighted.push([x, y]);
+          }
+        }
+        if (!weighted.length) break;
+        const [nx, ny] = weighted[Math.floor(Math.random() * weighted.length)];
+        setCell(nx, ny);
+      }
+    }
+    return gridToMask(grid, w, h);
+  }
+
+  // 1. Single Eye Generator: 1px-wide 4-connected orthogonal stroke (`─`, `│`, `┌`, `^`, `⊔`, `⊏`, `+`, `⊤`)
+  function generateEyeMask(z) {
+    const target = z.minPx + Math.floor(Math.random() * (z.maxPx - z.minPx + 1));
+    return growConnectedStrokeMask(z.w, z.h, target, false);
+  }
+
+  // 2. Strictly Symmetric & Connected Nose Generator: 50% empty (0 px), 50% connected symmetric stroke (`•` or `───`)
+  function generateNoseMask(z) {
+    if (Math.random() < state.noNoseProb) return 0;
+    const target = Math.random() < 0.62 ? 1 : 3;
+    return growConnectedStrokeMask(z.w, z.h, target, true);
+  }
+
+  // 3. Strictly Symmetric & 4-Connected Mouth Stroke Generator (`───`, `─────`, `⊔`, `⊓`, `⊤`, `┴`, stepped smile/pout)
+  function generateMouthMask(z) {
+    // Occasional cute 2px vertical center 'o' stroke, otherwise 3..maxPx symmetric connected stroke
+    const target = Math.random() < 0.10
+      ? Math.min(2, z.h)
+      : (z.minPx + Math.floor(Math.random() * (z.maxPx - z.minPx + 1)));
+    return growConnectedStrokeMask(z.w, z.h, target, true);
+  }
+
+  function pairRightEyeFromLeft(leftMask, spec, mode) {
+    const z = spec.zones.leftEye;
+    if (mode === 'same') {
+      // If leftMask itself is already horizontally symmetric, shifting or keeping identical is valid;
+      // parallel gaze shines brightest on asymmetric eye clusters (looking left/right together)
+      return leftMask >>> 0;
+    }
+    return mirrorMaskHoriz(leftMask, z.w, z.h);
+  }
+
+  function pickEyePairMode() {
+    return Math.random() < state.eyeMirrorRatio ? 'mirror' : 'same';
+  }
+
+  function createRandomAvatar(respectLocks = false, baseAvatar = null) {
+    const spec = GRID_SPECS[state.gridSize];
+    const pal = randomPalette(state.paletteMode);
+    const prev = baseAvatar || state.avatar;
+
+    const bg = (respectLocks && state.locks.bg) ? prev.bg : pal.bg;
+    const colors = {
+      leftEye:  (respectLocks && state.locks.leftEye)  ? prev.colors.leftEye  : pal.leftEye,
+      rightEye: (respectLocks && state.locks.rightEye) ? prev.colors.rightEye : (state.linkEyesColor ? ((respectLocks && state.locks.leftEye) ? prev.colors.leftEye : pal.leftEye) : pal.rightEye),
+      nose:     (respectLocks && state.locks.nose)     ? prev.colors.nose     : pal.nose,
+      mouth:    (respectLocks && state.locks.mouth)    ? prev.colors.mouth    : pal.mouth,
+    };
+
+    const pairMode = pickEyePairMode();
+    let leftEyeMask, rightEyeMask;
+
+    if (respectLocks && (state.locks.leftEye || state.locks.rightEye)) {
+      if (state.locks.leftEye && state.locks.rightEye) {
+        leftEyeMask = prev.masks.leftEye;
+        rightEyeMask = prev.masks.rightEye;
+      } else if (state.locks.leftEye) {
+        leftEyeMask = prev.masks.leftEye;
+        rightEyeMask = pairRightEyeFromLeft(leftEyeMask, spec, pairMode);
+      } else {
+        rightEyeMask = prev.masks.rightEye;
+        leftEyeMask = pairRightEyeFromLeft(rightEyeMask, spec, pairMode);
+      }
+    } else {
+      leftEyeMask = generateEyeMask(spec.zones.leftEye);
+      // If mode === 'same' and leftEye happened to be symmetric, retry once so parallel gaze feels distinct
+      if (pairMode === 'same' && isMaskSymmetricHoriz(leftEyeMask, spec.zones.leftEye.w, spec.zones.leftEye.h)) {
+        leftEyeMask = generateEyeMask(spec.zones.leftEye);
+      }
+      rightEyeMask = pairRightEyeFromLeft(leftEyeMask, spec, pairMode);
+    }
+
+    const noseMask = (respectLocks && state.locks.nose)
+      ? prev.masks.nose
+      : generateNoseMask(spec.zones.nose);
+
+    const mouthMask = (respectLocks && state.locks.mouth)
+      ? prev.masks.mouth
+      : generateMouthMask(spec.zones.mouth);
+
+    return {
+      gridSize: state.gridSize,
+      eyePairMode: pairMode,
+      bg,
+      colors,
+      masks: {
+        leftEye: leftEyeMask,
+        rightEye: rightEyeMask,
+        nose: noseMask,
+        mouth: mouthMask
+      }
+    };
+  }
+
+  // ---------- Crisp SVG Generator ----------
+  function avatarToSvg(av, gridSizeOverride) {
+    const gSize = av.gridSize || gridSizeOverride || state.gridSize;
+    const spec = GRID_SPECS[gSize];
+    const rects = [`<rect width="${gSize}" height="${gSize}" fill="${av.bg}"/>`];
+
+    for (const key of ZONE_KEYS) {
+      const z = spec.zones[key];
+      const mask = av.masks[key] >>> 0;
+      if (!mask) continue;
+      const color = av.colors[key];
+      for (let y = 0; y < z.h; y++) {
+        let x = 0;
+        while (x < z.w) {
+          const bit = (mask >>> (y * z.w + x)) & 1;
+          if (!bit) { x++; continue; }
+          let run = 1;
+          while (x + run < z.w && ((mask >>> (y * z.w + x + run)) & 1)) run++;
+          rects.push(`<rect x="${z.x + x}" y="${z.y + y}" width="${run}" height="1" fill="${color}"/>`);
+          x += run;
+        }
+      }
+    }
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${gSize} ${gSize}" shape-rendering="crispEdges">${rects.join('')}</svg>`;
+  }
+
+  function cloneAvatar(av) {
+    return {
+      gridSize: av.gridSize || state.gridSize,
+      eyePairMode: av.eyePairMode || 'mirror',
+      bg: av.bg,
+      colors: { ...av.colors },
+      masks: { ...av.masks }
+    };
+  }
+
+  // ---------- Interactive Canvas Painting (with Symmetric Sync) ----------
+  function findZoneAt(gx, gy) {
+    const spec = GRID_SPECS[state.gridSize];
+    for (const key of ZONE_KEYS) {
+      const z = spec.zones[key];
+      if (gx >= z.x && gx < z.x + z.w && gy >= z.y && gy < z.y + z.h) {
+        return { key, lx: gx - z.x, ly: gy - z.y, zone: z };
+      }
+    }
+    return null;
+  }
+
+  let dragPaintMode = null;
+
+  function setMaskBit(key, w, lx, ly, val) {
+    const bitIdx = ly * w + lx;
+    if (val) {
+      state.avatar.masks[key] = (state.avatar.masks[key] | (1 << bitIdx)) >>> 0;
+    } else {
+      state.avatar.masks[key] = (state.avatar.masks[key] & ~(1 << bitIdx)) >>> 0;
+    }
+  }
+
+  function toggleCell(gx, gy, forceVal = null) {
+    const hit = findZoneAt(gx, gy);
+    if (!hit) return;
+    const { key, lx, ly, zone } = hit;
+    const bitIdx = ly * zone.w + lx;
+    const cur = Boolean((state.avatar.masks[key] >>> bitIdx) & 1);
+    const next = forceVal === null ? !cur : forceVal;
+    if (next === cur) return;
+
+    setMaskBit(key, zone.w, lx, ly, next);
+
+    if (state.symEdit) {
+      if (key === 'mouth' || key === 'nose') {
+        // Keep mouth & nose strictly symmetric horizontally
+        setMaskBit(key, zone.w, zone.w - 1 - lx, ly, next);
+      } else if (key === 'leftEye' || key === 'rightEye') {
+        const otherKey = key === 'leftEye' ? 'rightEye' : 'leftEye';
+        const mode = state.avatar.eyePairMode || 'mirror';
+        const pairedX = mode === 'same' ? lx : (zone.w - 1 - lx);
+        setMaskBit(otherKey, zone.w, pairedX, ly, next);
+      }
+    }
+
+    syncActiveToRoster();
+    renderStageAndPreviews();
+    renderZoneControls();
+  }
+
+  function renderCanvas() {
+    const gSize = state.gridSize;
+    const spec = GRID_SPECS[gSize];
+    const gridEl = document.getElementById('pixelGrid');
+    gridEl.style.gridTemplateColumns = `repeat(${gSize}, 1fr)`;
+    gridEl.style.gridTemplateRows = `repeat(${gSize}, 1fr)`;
+    gridEl.style.background = state.avatar.bg;
+    gridEl.classList.toggle('show-grid', state.showGrid);
+
+    gridEl.innerHTML = '';
+    for (let y = 0; y < gSize; y++) {
+      for (let x = 0; x < gSize; x++) {
+        const cell = document.createElement('div');
+        cell.className = 'px-cell';
+        const hit = findZoneAt(x, y);
+        if (hit) {
+          cell.classList.add('in-zone');
+          const bit = (state.avatar.masks[hit.key] >>> (hit.ly * hit.zone.w + hit.lx)) & 1;
+          if (bit) cell.style.background = state.avatar.colors[hit.key];
+          cell.title = `${hit.zone.label} (${hit.lx}, ${hit.ly}) · 点击切换`;
+          cell.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            const cur = Boolean((state.avatar.masks[hit.key] >>> (hit.ly * hit.zone.w + hit.lx)) & 1);
+            dragPaintMode = !cur;
+            toggleCell(x, y, dragPaintMode);
+          });
+          cell.addEventListener('pointerenter', () => {
+            if (dragPaintMode !== null) toggleCell(x, y, dragPaintMode);
+          });
+        } else {
+          cell.title = '安全留白隔离带（防止五官粘连）';
+        }
+        gridEl.appendChild(cell);
+      }
+    }
+
+    const ovWrap = document.getElementById('zoneOverlays');
+    ovWrap.className = state.showZones ? '' : 'hide-zones';
+    ovWrap.innerHTML = '';
+    const darkBg = luminance(state.avatar.bg) < 0.28;
+    const guidePalette = darkBg
+      ? { leftEye: '#72ddbe', rightEye: '#8dcaff', nose: '#efbc87', mouth: '#ff99ae' }
+      : { leftEye: '#18213b', rightEye: '#235cab', nose: '#c94a1e', mouth: '#b53754' };
+
+    for (const key of ZONE_KEYS) {
+      const z = spec.zones[key];
+      const gCol = guidePalette[key];
+      const box = document.createElement('div');
+      box.className = 'zone-overlay';
+      box.style.left = `${(z.x / gSize) * 100}%`;
+      box.style.top = `${(z.y / gSize) * 100}%`;
+      box.style.width = `${(z.w / gSize) * 100}%`;
+      box.style.height = `${(z.h / gSize) * 100}%`;
+      box.style.borderColor = gCol + '99';
+      const tag = document.createElement('span');
+      tag.textContent = z.label;
+      tag.style.background = gCol + 'd8';
+      tag.style.color = darkBg ? '#10152c' : '#ffffff';
+      box.appendChild(tag);
+      ovWrap.appendChild(box);
+    }
+  }
+
+  window.addEventListener('pointerup', () => { dragPaintMode = null; });
+
+  function renderSizeStrip() {
+    const sizes = [
+      { px: 16, r: 4, label: '16px 徽标' },
+      { px: 20, r: 6, label: '20px 列表' },
+      { px: 30, r: 9, label: '30px 侧栏' },
+      { px: 44, r: 12, label: '44px 弹窗' },
+      { px: 68, r: 17, label: '68px 详情' },
+    ];
+    const svg = avatarToSvg(state.avatar);
+    const strip = document.getElementById('sizeStrip');
+    strip.innerHTML = sizes.map(s => `
+      <div class="size-item">
+        <div class="av-frame" style="width:${s.px}px;height:${s.px}px;border-radius:${s.r}px;">${svg}</div>
+        <span>${s.label}</span>
+      </div>
+    `).join('');
+  }
+
+  function renderZoneControls() {
+    const spec = GRID_SPECS[state.gridSize];
+    const wrap = document.getElementById('zoneControls');
+    wrap.innerHTML = '';
+
+    // 1. Face Base Background Card
+    const bgCard = document.createElement('div');
+    bgCard.className = `zone-card ${state.locks.bg ? 'locked' : ''}`;
+    bgCard.innerHTML = `
+      <div class="zone-row">
+        <span class="zone-badge" style="background:${state.avatar.bg};border:1px solid var(--edge);"></span>
+        <span class="zone-name">脸部底色</span>
+        <span class="zone-dim">${state.gridSize}×${state.gridSize} 积木底</span>
+        <div class="spacer"></div>
+        <button class="btn sm ${state.locks.bg ? 'active' : ''}" data-lock="bg">${state.locks.bg ? '🔒 已锁' : '🔓 锁定'}</button>
+        <label class="color-well" style="background:${state.avatar.bg}" title="自定义脸部底色">
+          <input type="color" value="${state.avatar.bg}" data-color="bg">
+        </label>
+      </div>
+      <div class="swatches">
+        ${SWATCHES.bg.map(c => `<button class="swatch ${state.avatar.bg.toLowerCase() === c ? 'current' : ''}" style="background:${c}" data-sw-target="bg" data-sw="${c}" title="${c}"></button>`).join('')}
+      </div>
+    `;
+    wrap.appendChild(bgCard);
+
+    // 2. 4 Anatomical Feature Zones
+    const badgeColors = { leftEye: '#72ddbe', rightEye: '#8dcaff', nose: '#efbc87', mouth: '#ff99ae' };
+    for (const key of ZONE_KEYS) {
+      const z = spec.zones[key];
+      const lit = countBits(state.avatar.masks[key]);
+      const total = z.w * z.h;
+      const color = state.avatar.colors[key];
+      const card = document.createElement('div');
+      card.className = `zone-card ${state.locks[key] ? 'locked' : ''}`;
+
+      let extraBtn = '';
+      if (key === 'leftEye') {
+        extraBtn = `<button class="btn sm ${state.linkEyesColor ? 'tint' : ''}" id="btnLinkEyeColor" title="左右眼颜色联动 / 异色瞳开关">${state.linkEyesColor ? '🔗 双眼同色' : '✨ 异色瞳'}</button>`;
+      } else if (key === 'rightEye') {
+        const modeLabel = (state.avatar.eyePairMode === 'same') ? '👀 同向' : '🪞 镜像';
+        extraBtn = `<span class="zone-dim">${modeLabel}</span>`;
+      } else if (key === 'nose') {
+        extraBtn = `<button class="btn sm" data-clear="nose" title="切换为无鼻（0像素）">${lit === 0 ? '无鼻' : '置空'}</button>`;
+      }
+
+      card.innerHTML = `
+        <div class="zone-row">
+          <span class="zone-badge" style="background:${badgeColors[key]}"></span>
+          <span class="zone-name">${z.label}</span>
+          <span class="zone-dim">${z.w}×${z.h} (${lit}/${total})</span>
+          <div class="spacer"></div>
+          ${extraBtn}
+          <button class="btn sm" data-reroll="${key}" title="按对称规则单独重随${z.label}">🎲</button>
+          <button class="btn sm ${state.locks[key] ? 'active' : ''}" data-lock="${key}" title="锁定${z.label}">${state.locks[key] ? '🔒' : '🔓'}</button>
+          <label class="color-well" style="background:${color}" title="设置${z.label}着色像素颜色">
+            <input type="color" value="${color}" data-color="${key}">
+          </label>
+        </div>
+        <div class="swatches">
+          ${SWATCHES.feature.map(c => `<button class="swatch ${color.toLowerCase() === c ? 'current' : ''}" style="background:${c}" data-sw-target="${key}" data-sw="${c}" title="${c}"></button>`).join('')}
+        </div>
+      `;
+      wrap.appendChild(card);
+    }
+
+    // Bind events
+    wrap.querySelectorAll('[data-color]').forEach(inp => {
+      inp.addEventListener('input', (e) => setZoneColor(inp.dataset.color, e.target.value, false));
+      inp.addEventListener('change', (e) => setZoneColor(inp.dataset.color, e.target.value, true));
+    });
+    wrap.querySelectorAll('[data-sw]').forEach(btn => {
+      btn.addEventListener('click', () => setZoneColor(btn.dataset.swTarget, btn.dataset.sw, true));
+    });
+    wrap.querySelectorAll('[data-lock]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const k = btn.dataset.lock;
+        state.locks[k] = !state.locks[k];
+        renderZoneControls();
+      });
+    });
+    wrap.querySelectorAll('[data-reroll]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const k = btn.dataset.reroll;
+        const specNow = GRID_SPECS[state.gridSize];
+        if (k === 'leftEye' || k === 'rightEye') {
+          const mode = pickEyePairMode();
+          state.avatar.eyePairMode = mode;
+          const m = generateEyeMask(specNow.zones.leftEye);
+          state.avatar.masks.leftEye = m;
+          state.avatar.masks.rightEye = pairRightEyeFromLeft(m, specNow, mode);
+        } else if (k === 'nose') {
+          state.avatar.masks.nose = generateNoseMask(specNow.zones.nose);
+        } else if (k === 'mouth') {
+          state.avatar.masks.mouth = generateMouthMask(specNow.zones.mouth);
+        }
+        syncActiveToRoster();
+        renderAll();
+      });
+    });
+    const clearNose = wrap.querySelector('[data-clear="nose"]');
+    if (clearNose) {
+      clearNose.addEventListener('click', () => {
+        state.avatar.masks.nose = 0;
+        syncActiveToRoster();
+        renderAll();
+      });
+    }
+    const linkBtn = document.getElementById('btnLinkEyeColor');
+    if (linkBtn) {
+      linkBtn.addEventListener('click', () => {
+        state.linkEyesColor = !state.linkEyesColor;
+        if (state.linkEyesColor) {
+          state.avatar.colors.rightEye = state.avatar.colors.leftEye;
+        }
+        syncActiveToRoster();
+        renderAll();
+      });
+    }
+  }
+
+  function setZoneColor(target, hex, fullRender) {
+    if (target === 'bg') {
+      state.avatar.bg = hex;
+    } else {
+      state.avatar.colors[target] = hex;
+      if (state.linkEyesColor && (target === 'leftEye' || target === 'rightEye')) {
+        state.avatar.colors.leftEye = hex;
+        state.avatar.colors.rightEye = hex;
+      }
+    }
+    syncActiveToRoster();
+    if (fullRender) {
+      renderAll();
+    } else {
+      renderStageAndPreviews();
+    }
+  }
+
+  function renderMocksAndPayload() {
+    const rosterEl = document.getElementById('mockRoster');
+    rosterEl.innerHTML = state.roster.map((bot, idx) => `
+      <button class="bot-tile ${idx === state.rosterSelected ? 'selected' : ''}" data-ridx="${idx}">
+        <div class="bot-av-wrap">
+          <div class="av-frame" style="width:30px;height:30px;border-radius:9px;">${avatarToSvg(bot.avatar)}</div>
+          <span class="status-dot ${bot.status}"></span>
+        </div>
+        <div class="bot-meta">
+          <span class="nm">${bot.name}</span>
+          <span class="st">${bot.sub}</span>
+        </div>
+      </button>
+    `).join('');
+    rosterEl.querySelectorAll('[data-ridx]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.ridx);
+        state.rosterSelected = idx;
+        const picked = cloneAvatar(state.roster[idx].avatar);
+        if (picked.gridSize && picked.gridSize !== state.gridSize) {
+          state.gridSize = picked.gridSize;
+          updateGridSizeButtons();
+        }
+        state.avatar = picked;
+        state.linkEyesColor = state.avatar.colors.leftEye === state.avatar.colors.rightEye;
+        renderAll();
+      });
+    });
+
+    const chatSamples = [
+      { idx: 0, time: '21:14', text: '潮玩积木底色在深色和浅色侧栏里都很醒目，一眼就能区分不同职责的 Bot。' },
+      { idx: 1, time: '21:15', text: '双眼 100% 镜像/同向 + 鼻嘴对称后，彻底没有坏点感了，50% 无鼻留白也很灵动。' },
+      { idx: 2, time: '21:15', text: '数据结构保持 4 个位掩码 + 5 个色值，约 83 字节就能存进 Bot 配置。' },
+    ];
+    const chatEl = document.getElementById('mockChat');
+    chatEl.innerHTML = chatSamples.map(msg => {
+      const bot = state.roster[msg.idx];
+      return `
+        <div class="chat-msg">
+          <div class="chat-head">
+            <div class="av-frame" style="width:18px;height:18px;border-radius:5px;">${avatarToSvg(bot.avatar)}</div>
+            <span>${bot.name}</span>
+            <span class="chat-time">${msg.time}</span>
+          </div>
+          <div class="chat-body">${msg.text}</div>
+        </div>
+      `;
+    }).join('');
+
+    const payload = {
+      g: state.gridSize,
+      m: [
+        state.avatar.masks.leftEye,
+        state.avatar.masks.rightEye,
+        state.avatar.masks.nose,
+        state.avatar.masks.mouth
+      ],
+      c: [
+        state.avatar.bg,
+        state.avatar.colors.leftEye,
+        state.avatar.colors.rightEye,
+        state.avatar.colors.nose,
+        state.avatar.colors.mouth
+      ]
+    };
+    const jsonStr = JSON.stringify(payload);
+    document.getElementById('payloadBytes').textContent = new TextEncoder().encode(jsonStr).length;
+    document.getElementById('payloadBox').textContent = jsonStr;
+  }
+
+  function regenWall() {
+    state.wall = Array.from({ length: 24 }, () => createRandomAvatar(false));
+    state.wallSelected = -1;
+    renderWall();
+  }
+
+  function renderWall() {
+    const wallEl = document.getElementById('wallGrid');
+    wallEl.innerHTML = state.wall.map((av, idx) => {
+      const hasNose = av.masks.nose !== 0;
+      const modeIcon = av.eyePairMode === 'same' ? '👀' : '🪞';
+      return `
+        <button class="wall-item ${idx === state.wallSelected ? 'active' : ''}" data-widx="${idx}" title="点击载入画布 · ${modeIcon} ${hasNose ? '有鼻' : '无鼻'}">
+          <div class="av-frame" style="width:44px;height:44px;border-radius:12px;">${avatarToSvg(av)}</div>
+          <span class="wall-seed mono">#${String(idx + 1).padStart(2, '0')} ${hasNose ? '·鼻' : '·空'}</span>
+        </button>
+      `;
+    }).join('');
+    wallEl.querySelectorAll('[data-widx]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.widx);
+        state.wallSelected = idx;
+        state.avatar = cloneAvatar(state.wall[idx]);
+        state.linkEyesColor = state.avatar.colors.leftEye === state.avatar.colors.rightEye;
+        syncActiveToRoster();
+        renderAll();
+      });
+    });
+  }
+
+  function syncActiveToRoster() {
+    if (state.roster[state.rosterSelected]) {
+      state.roster[state.rosterSelected].avatar = cloneAvatar(state.avatar);
+    }
+  }
+
+  function renderStageAndPreviews() {
+    renderCanvas();
+    renderSizeStrip();
+    renderMocksAndPayload();
+  }
+
+  function renderAll() {
+    document.getElementById('specTag').textContent = `${state.gridSize}×${state.gridSize} 满画幅四分区`;
+    renderZoneControls();
+    renderStageAndPreviews();
+    renderWall();
+  }
+
+  function showToast(msg) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(showToast._timer);
+    showToast._timer = setTimeout(() => t.classList.remove('show'), 1600);
+  }
+
+  function updateGridSizeButtons() {
+    document.querySelectorAll('#gridSizeGroup .seg-btn').forEach(b => {
+      b.classList.toggle('active', Number(b.dataset.grid) === state.gridSize);
+    });
+  }
+
+  // ---------- Event Wiring ----------
+  function rerollAvatar(respectLocks = true) {
+    state.avatar = createRandomAvatar(respectLocks, state.avatar);
+    syncActiveToRoster();
+    renderAll();
+  }
+
+  document.getElementById('btnRerollTop').addEventListener('click', () => rerollAvatar(true));
+  document.getElementById('btnRerollAll').addEventListener('click', () => rerollAvatar(true));
+
+  document.getElementById('btnRerollPixelsOnly').addEventListener('click', () => {
+    const savedBg = state.avatar.bg;
+    const savedColors = { ...state.avatar.colors };
+    const next = createRandomAvatar(true, state.avatar);
+    next.bg = savedBg;
+    next.colors = savedColors;
+    state.avatar = next;
+    syncActiveToRoster();
+    renderAll();
+  });
+
+  document.getElementById('btnRerollColors').addEventListener('click', () => {
+    const pal = randomPalette(state.paletteMode);
+    if (!state.locks.bg) state.avatar.bg = pal.bg;
+    if (!state.locks.leftEye) state.avatar.colors.leftEye = pal.leftEye;
+    if (!state.locks.rightEye) {
+      state.avatar.colors.rightEye = state.linkEyesColor ? state.avatar.colors.leftEye : pal.rightEye;
+    }
+    if (!state.locks.nose) state.avatar.colors.nose = pal.nose;
+    if (!state.locks.mouth) state.avatar.colors.mouth = pal.mouth;
+    syncActiveToRoster();
+    renderAll();
+  });
+
+  document.getElementById('btnMirrorEyes').addEventListener('click', () => {
+    const spec = GRID_SPECS[state.gridSize];
+    state.avatar.eyePairMode = 'mirror';
+    state.avatar.masks.rightEye = mirrorMaskHoriz(state.avatar.masks.leftEye, spec.zones.leftEye.w, spec.zones.leftEye.h);
+    syncActiveToRoster();
+    renderAll();
+  });
+
+  document.getElementById('btnSameDirEyes').addEventListener('click', () => {
+    state.avatar.eyePairMode = 'same';
+    state.avatar.masks.rightEye = state.avatar.masks.leftEye >>> 0;
+    syncActiveToRoster();
+    renderAll();
+  });
+
+  document.getElementById('btnSymEdit').addEventListener('click', (e) => {
+    state.symEdit = !state.symEdit;
+    e.currentTarget.classList.toggle('active', state.symEdit);
+  });
+
+  document.getElementById('btnToggleZones').addEventListener('click', (e) => {
+    state.showZones = !state.showZones;
+    e.currentTarget.classList.toggle('active', state.showZones);
+    renderCanvas();
+  });
+
+  document.getElementById('btnToggleGrid').addEventListener('click', (e) => {
+    state.showGrid = !state.showGrid;
+    e.currentTarget.classList.toggle('active', state.showGrid);
+    renderCanvas();
+  });
+
+  document.getElementById('btnThemeToggle').addEventListener('click', () => {
+    document.getElementById('app').classList.toggle('light');
+  });
+
+  // Palette mode pills
+  document.querySelectorAll('#paletteModeGroup [data-pal]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.paletteMode = btn.dataset.pal;
+      document.querySelectorAll('#paletteModeGroup [data-pal]').forEach(b => b.classList.toggle('active', b === btn));
+      rerollAvatar(true);
+      state.roster.forEach((r, i) => {
+        if (i !== state.rosterSelected) r.avatar = createRandomAvatar(false);
+      });
+      regenWall();
+      renderAll();
+    });
+  });
+
+  // Grid size switch
+  document.querySelectorAll('#gridSizeGroup [data-grid]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.gridSize = Number(btn.dataset.grid);
+      updateGridSizeButtons();
+      state.avatar = createRandomAvatar(false);
+      state.roster.forEach(r => { r.avatar = createRandomAvatar(false); });
+      state.roster[state.rosterSelected].avatar = cloneAvatar(state.avatar);
+      regenWall();
+      renderAll();
+    });
+  });
+
+  // Sliders
+  document.getElementById('rngEyeMirrorRatio').addEventListener('input', (e) => {
+    const mirrorPct = Number(e.target.value);
+    state.eyeMirrorRatio = mirrorPct / 100;
+    document.getElementById('lblEyeModeRatio').textContent = `${mirrorPct}% 镜像 / ${100 - mirrorPct}% 同向`;
+  });
+  document.getElementById('rngEyeMirrorRatio').addEventListener('change', () => regenWall());
+
+  document.getElementById('rngNoNose').addEventListener('input', (e) => {
+    const pct = Number(e.target.value);
+    state.noNoseProb = pct / 100;
+    document.getElementById('lblNoNose').textContent = `${pct}%`;
+    document.getElementById('chipNoNose').textContent = `✓ ${pct}% 概率无鼻子`;
+  });
+  document.getElementById('rngNoNose').addEventListener('change', () => regenWall());
+
+  document.getElementById('btnRegenWall').addEventListener('click', regenWall);
+  document.getElementById('btnRerollRoster').addEventListener('click', () => {
+    state.roster.forEach((r, i) => {
+      r.avatar = createRandomAvatar(false);
+      if (i === state.rosterSelected) state.avatar = cloneAvatar(r.avatar);
+    });
+    renderAll();
+  });
+
+  document.getElementById('btnCopyJson').addEventListener('click', () => {
+    navigator.clipboard.writeText(document.getElementById('payloadBox').textContent);
+    showToast('紧凑 JSON 已复制');
+  });
+
+  document.getElementById('btnCopySvg').addEventListener('click', () => {
+    navigator.clipboard.writeText(avatarToSvg(state.avatar));
+    showToast('高清像素 SVG 已复制');
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' && !['INPUT', 'TEXTAREA', 'BUTTON'].includes(document.activeElement?.tagName)) {
+      e.preventDefault();
+      rerollAvatar(true);
+    }
+  });
+
+  // ---------- Initial Boot ----------
+  state.avatar = createRandomAvatar(false);
+  state.roster.forEach((r, i) => {
+    r.avatar = i === 0 ? cloneAvatar(state.avatar) : createRandomAvatar(false);
+  });
+  regenWall();
+  renderAll();
+})();
+</script>
+</body>
+</html>

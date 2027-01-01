@@ -5,12 +5,14 @@ pub mod acp;
 #[cfg_attr(target_os = "macos", path = "antigravity_macos.rs")]
 pub mod antigravity;
 pub mod attachment;
+pub mod bot_avatar;
 pub mod bot_commands;
 pub mod cli;
 pub mod codex_chat;
 pub mod collaboration;
 pub mod command;
 pub mod extensions;
+pub mod flowchart;
 pub mod git;
 pub mod group_history;
 pub mod headless;

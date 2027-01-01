@@ -1,8 +1,10 @@
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
@@ -10,6 +12,8 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr::{null_mut, slice_from_raw_parts},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::INVALID_HANDLE_VALUE,
@@ -66,7 +70,40 @@ fn replace_file_with_retry(mut staged: tempfile::NamedTempFile, target: &Path) -
     unreachable!()
 }
 
+const SIGNATURE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+
+struct VerifiedSignatureCache {
+    path: PathBuf,
+    file_size: u64,
+    last_write_time: u64,
+    sha256: [u8; 32],
+    verified_at: Instant,
+}
+
+static VERIFIED_CACHE: LazyLock<Mutex<Option<VerifiedSignatureCache>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn clear_signature_cache() {
+    *VERIFIED_CACHE.lock().unwrap() = None;
+}
+
+fn sha256_open_file(file: &File) -> Result<[u8; 32]> {
+    let mut reader = file.try_clone()?;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
 pub fn install() -> Result<()> {
+    clear_signature_cache();
     let manifest = fetch_manifest()?;
     let bin = installation_dir(&local_app_data()?, true)?;
     let staged = download_verified(&bin, &manifest)?;
@@ -76,6 +113,7 @@ pub fn install() -> Result<()> {
 
 pub fn update() -> Result<()> {
     crate::acp::mux::shutdown(&crate::cli::default_data_dir());
+    clear_signature_cache();
     let manifest = fetch_manifest()?;
     let bin = installation_dir(&local_app_data()?, true)?;
     let target = bin.join("agy.exe");
@@ -88,7 +126,9 @@ pub fn update() -> Result<()> {
         }
     }
     let staged = download_verified(&bin, &manifest)?;
-    replace_file_with_retry(staged, &target)
+    let res = replace_file_with_retry(staged, &target);
+    clear_signature_cache();
+    res
 }
 
 pub fn uninstall() -> Result<()> {
@@ -96,6 +136,7 @@ pub fn uninstall() -> Result<()> {
     let verified = installed()?;
     let path = verified.path.clone();
     drop(verified);
+    clear_signature_cache();
     fs::remove_file(path).context(t(
         "Failed to remove Antigravity CLI. Close any programs using it and try again.",
         "无法移除 Antigravity CLI，可关闭正在使用它的程序后重试",
@@ -175,13 +216,33 @@ fn resolve(root: &Path) -> Result<Installed> {
         .share_mode(FILE_SHARE_READ)
         .open(&path)
         .with_context(|| crate::tf!("Failed to open {}", "无法打开 {}", path.display()))?;
-    verify_signature(&path, &file).with_context(|| {
-        crate::tf!(
-            "Official CLI identity verification failed: {}",
-            "官方 CLI 身份校验失败 {}",
-            path.display()
-        )
-    })?;
+    let file_meta = file.metadata()?;
+    let file_size = file_meta.file_size();
+    let last_write_time = file_meta.last_write_time();
+    let digest = sha256_open_file(&file)?;
+    let cache_hit = VERIFIED_CACHE.lock().unwrap().as_ref().is_some_and(|c| {
+        c.path == path
+            && c.file_size == file_size
+            && c.last_write_time == last_write_time
+            && c.sha256 == digest
+            && c.verified_at.elapsed() < SIGNATURE_CACHE_TTL
+    });
+    if !cache_hit {
+        verify_signature(&path, &file).with_context(|| {
+            crate::tf!(
+                "Official CLI identity verification failed: {}",
+                "官方 CLI 身份校验失败 {}",
+                path.display()
+            )
+        })?;
+        *VERIFIED_CACHE.lock().unwrap() = Some(VerifiedSignatureCache {
+            path: path.clone(),
+            file_size,
+            last_write_time,
+            sha256: digest,
+            verified_at: Instant::now(),
+        });
+    }
     Ok(Installed { path, _file: file })
 }
 

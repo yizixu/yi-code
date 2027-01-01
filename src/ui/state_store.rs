@@ -206,6 +206,12 @@ pub(crate) enum NavSection {
     Schedules,
 }
 
+impl NavSection {
+    pub(crate) fn is_spaces(self) -> bool {
+        !matches!(self, Self::Schedules)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct CachedProviderQuota {
     pub status: crate::providers::Status,
@@ -228,6 +234,18 @@ pub(crate) struct UiState {
     pub group_drafts: BTreeMap<uuid::Uuid, String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unread_group_mentions: BTreeSet<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub closed_group_tabs: BTreeSet<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pinned_sessions: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pinned_groups: BTreeSet<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bots_collapsed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scratch_collapsed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub projects_collapsed: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub background_sessions: BTreeMap<String, uuid::Uuid>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -541,5 +559,36 @@ mod tests {
 
         let restored = UiState::load(dir.path());
         assert_eq!(restored.browser, state.browser);
+    }
+
+    #[test]
+    fn nav_section_is_spaces_and_unified_ui_state_roundtrips() {
+        use super::NavSection;
+        assert!(NavSection::Projects.is_spaces());
+        assert!(NavSection::Conversations.is_spaces());
+        assert!(NavSection::BotsAndGroups.is_spaces());
+        assert!(!NavSection::Schedules.is_spaces());
+
+        let dir = tempfile::tempdir().unwrap();
+        let default_state = UiState::default();
+        let default_json = serde_json::to_value(&default_state).unwrap();
+        assert!(default_json.get("closed_group_tabs").is_none());
+        assert!(default_json.get("bots_collapsed").is_none());
+        assert!(default_json.get("scratch_collapsed").is_none());
+        assert!(default_json.get("projects_collapsed").is_none());
+
+        let group_id = uuid::Uuid::new_v4();
+        let mut state = UiState::default();
+        state.closed_group_tabs.insert(group_id);
+        state.bots_collapsed = true;
+        state.scratch_collapsed = true;
+        state.projects_collapsed = true;
+        state.save(dir.path()).unwrap();
+
+        let restored = UiState::load(dir.path());
+        assert!(restored.closed_group_tabs.contains(&group_id));
+        assert!(restored.bots_collapsed);
+        assert!(restored.scratch_collapsed);
+        assert!(restored.projects_collapsed);
     }
 }

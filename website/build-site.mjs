@@ -17,9 +17,13 @@ for (const file of [
   'site.css',
   'site.js',
   'workbench-review.webp',
+  'workbench-review-light.webp',
   'workbench-group.webp',
+  'workbench-group-light.webp',
   'workbench-collab.webp',
+  'workbench-collab-light.webp',
   'workbench-files.webp',
+  'workbench-files-light.webp',
 ]) {
   await copyFile(join(site, file), join(output, file));
 }

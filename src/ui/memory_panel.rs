@@ -417,7 +417,7 @@ impl Workspace {
         let nav_item = |id: SharedString,
                         target: MemoryScope,
                         label: String,
-                        icon: Icon,
+                        icon: AnyElement,
                         count: usize,
                         pinned: bool,
                         window: &mut Window,
@@ -502,7 +502,7 @@ impl Workspace {
                         .min_w_0()
                         .gap_2()
                         .items_center()
-                        .child(icon.flex_shrink_0())
+                        .child(icon)
                         .child(text_label)
                         .when(count > 0, |r| {
                             r.child(
@@ -573,11 +573,13 @@ impl Workspace {
         let global_icon =
             Icon::new(Asset::Globe)
                 .with_size(px(14.5))
+                .flex_shrink_0()
                 .text_color(if global_active {
                     theme.ring
                 } else {
                     surfaces.sub
-                });
+                })
+                .into_any_element();
 
         let mut list = col().w_full().p_3().gap_3p5().child(nav_item(
             "memory-nav-global".into(),
@@ -590,20 +592,21 @@ impl Workspace {
             cx,
         ));
 
-        let bots: Vec<(Uuid, String, Agent)> = self
+        let bots: Vec<(Uuid, String, crate::store::BotAvatar)> = self
             .view
             .library
             .global_bots
             .iter()
-            .map(|b| (b.id, b.name.clone(), b.agent))
+            .map(|b| (b.id, b.name.clone(), b.resolved_avatar()))
             .collect();
         if !bots.is_empty() {
             let bot_count = bots.len();
             let mut bot_items = col();
-            for (bot_id, bot_name, bot_agent) in bots {
+            for (bot_id, bot_name, bot_avatar) in bots {
                 let target = MemoryScope::Bot(bot_id);
                 let count = store.count(&target);
-                let icon = agent_icon(bot_agent, cx).with_size(px(14.));
+                let icon =
+                    super::bots::bot_pixel_avatar(bot_avatar, px(15.), px(4.5)).into_any_element();
                 bot_items = bot_items.child(nav_item(
                     SharedString::from(format!("memory-nav-bot-{bot_id}")),
                     target,
@@ -635,7 +638,9 @@ impl Workspace {
                 let count = store.count(&target);
                 let icon = Icon::new(Asset::Folder)
                     .with_size(px(14.))
-                    .text_color(if active { theme.ring } else { surfaces.sub });
+                    .flex_shrink_0()
+                    .text_color(if active { theme.ring } else { surfaces.sub })
+                    .into_any_element();
                 project_items = project_items.child(nav_item(
                     SharedString::from(format!("memory-nav-project-{key}")),
                     target,
@@ -1095,9 +1100,6 @@ impl Workspace {
                             .text_color(theme.muted_foreground)
                             .child(subtitle),
                     )
-                    .when_some(self.error.as_ref(), |d, e| {
-                        d.child(error_message("command-error", e, cx))
-                    })
                     .child(tabs)
                     .when(tab_entries_active && doc_error.is_none(), |d| {
                         d.child(self.memory_quick_add(scope, cx))

@@ -100,12 +100,14 @@ enum MemberLiveActivity {
     Thinking,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, PartialEq, Eq)]
 struct GroupSidebarStatus {
     icon: Option<SessionStatus>,
     badge: Option<String>,
 }
 
+#[allow(dead_code)]
 fn summarize_group_sidebar_status(
     approval: bool,
     question: bool,
@@ -254,6 +256,7 @@ fn member_bubble(surfaces: &Surfaces, to_user: bool) -> Div {
 }
 
 impl Workspace {
+    #[allow(dead_code)]
     pub(in crate::ui) fn group_sidebar(
         &self,
         query: &str,
@@ -549,7 +552,7 @@ impl Workspace {
         Some(col().gap_1().child(title).child(groups_col))
     }
 
-    fn show_group_menu(
+    pub(in crate::ui) fn show_group_menu(
         &mut self,
         group_id: Uuid,
         event: &MouseDownEvent,
@@ -561,6 +564,18 @@ impl Workspace {
         }
         cx.stop_propagation();
         let weak = cx.weak_entity();
+        let is_pinned = self.ui_state.pinned_groups.contains(&group_id);
+        let pin_label = if is_pinned {
+            t("Unpin group", "取消置顶")
+        } else {
+            t("Pin group", "置顶群聊")
+        };
+        let pin_icon = if is_pinned {
+            Asset::StarFill
+        } else {
+            Asset::Star
+        };
+        let weak_pin = weak.clone();
         let item = |label, icon, form: Form| {
             let weak = weak.clone();
             PopupMenuItem::new(label)
@@ -570,7 +585,17 @@ impl Workspace {
                 })
         };
         self.show_menu_at(event.position, window, cx, |menu| {
-            menu.item(item(
+            menu.item(
+                PopupMenuItem::new(pin_label)
+                    .icon(pin_icon)
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_pin.update(cx, |s, cx| {
+                            s.click(Click::TogglePinGroup(group_id), window, cx);
+                        });
+                    }),
+            )
+            .separator()
+            .item(item(
                 t("Edit group", "编辑群聊"),
                 Asset::Pencil,
                 Form::GroupEditor(Some(group_id)),
@@ -735,7 +760,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn group_stop_button(
+    pub(in crate::ui) fn group_stop_button(
         &self,
         id: Uuid,
         member: Option<&crate::store::GroupMember>,
@@ -774,89 +799,7 @@ impl Workspace {
     fn group_header(&self, group: &Group, cx: &Context<Self>) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let id = group.id;
-        let running = group
-            .members
-            .iter()
-            .any(|m| self.groups.pending(id, &m.slug).is_some());
-        let host = group
-            .members
-            .iter()
-            .find(|m| Some(&m.slug) == group.host.as_ref());
-        let mode = host.map_or_else(
-            || t("All members", "默认全员").to_owned(),
-            |m| tf!("Host · {}", "主持人 · {}", m.name),
-        );
-        let title_tip = group.name.clone();
-        let top_strip = row()
-            .h(STRIP_HEIGHT)
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .px_3p5()
-            .gap_2()
-            .border_b_1()
-            .border_color(surfaces.line)
-            .child(
-                row()
-                    .id("group-header-title")
-                    .flex_1()
-                    .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(surfaces.tab_active_fg)
-                    .tooltip(move |w, cx| Tooltip::new(title_tip.clone()).build(w, cx))
-                    .child(
-                        Icon::new(Asset::MessageSquare)
-                            .with_size(px(15.))
-                            .text_color(cx.theme().ring)
-                            .flex_shrink_0(),
-                    )
-                    .child(div().min_w_0().truncate().child(group.name.clone()))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .h(px(22.))
-                            .px_2()
-                            .rounded_full()
-                            .bg(surfaces.over.opacity(0.75))
-                            .border_1()
-                            .border_color(surfaces.line)
-                            .flex()
-                            .items_center()
-                            .text_xs()
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(surfaces.sub)
-                            .child(mode),
-                    ),
-            )
-            .when(running, |d| d.child(self.group_stop_button(id, None, cx)))
-            .child(
-                self.toolbar_button(
-                    "edit-group",
-                    t("Edit group", "编辑群聊"),
-                    Asset::Settings,
-                    Click::Form(Form::GroupEditor(Some(id))),
-                    cx,
-                )
-                .small()
-                .size(px(30.))
-                .rounded(px(8.)),
-            )
-            .child(
-                self.toolbar_button(
-                    "close-group",
-                    t("Close group", "关闭群聊"),
-                    Asset::X,
-                    Click::Run(Command::SelectGroup(None)),
-                    cx,
-                )
-                .small()
-                .size(px(30.))
-                .rounded(px(8.)),
-            );
-        let members_strip = row()
+        row()
             .w_full()
             .min_w_0()
             .flex_shrink_0()
@@ -895,7 +838,13 @@ impl Workspace {
                 let icon: AnyElement = if let Some(status) = member_status {
                     crate::ui::navigation::status_icon(status, px(13.), cx)
                 } else if let Some(session) = session {
-                    if session.bot_id.is_some() {
+                    if let Some(bot) = session
+                        .bot_id
+                        .and_then(|id| self.view.library.global_bot(id))
+                    {
+                        crate::ui::bots::bot_pixel_avatar(bot.resolved_avatar(), px(14.), px(4.))
+                            .into_any_element()
+                    } else if session.bot_id.is_some() {
                         Icon::new(Asset::Bot)
                             .with_size(px(13.))
                             .text_color(cx.theme().ring)
@@ -919,7 +868,11 @@ impl Workspace {
                 let slug = m.slug.clone();
                 let name = m.name.clone();
                 let disabled = self.is_processing();
-                let tip = tf!("Open {}'s session", "打开 {} 的会话", m.name);
+                let tip = tf!(
+                    "Open {}'s trace & private steer in right panel",
+                    "在右侧面板查看 {} 的执行轨迹与耳语微调",
+                    m.name
+                );
                 row()
                     .items_center()
                     .gap_0p5()
@@ -963,11 +916,7 @@ impl Workspace {
                                 d.cursor_pointer()
                                     .hover(|s| s.text_color(cx.theme().foreground))
                                     .on_click(cx.listener(move |s, _, w, cx| {
-                                        s.click(
-                                            Click::Run(Command::SelectSession(slug.clone())),
-                                            w,
-                                            cx,
-                                        );
+                                        s.open_side_chat_session(&slug, false, w, cx);
                                     }))
                             })
                             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
@@ -999,12 +948,29 @@ impl Workspace {
                     .when(active.is_some(), |d| {
                         d.child(self.group_stop_button(id, Some(m), cx))
                     })
-            }));
-        col()
-            .w_full()
-            .flex_shrink_0()
-            .child(top_strip)
-            .child(members_strip)
+            }))
+            .child(
+                Button::new("group-invite-member")
+                    .ghost()
+                    .xsmall()
+                    .h(px(26.))
+                    .px_2()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(surfaces.accent_edge.opacity(0.75))
+                    .bg(surfaces.tint.opacity(0.6))
+                    .icon(
+                        Icon::new(Asset::UserPlus)
+                            .with_size(px(12.))
+                            .text_color(cx.theme().ring),
+                    )
+                    .label(t("Invite", "拉入成员"))
+                    .tooltip(t("Manage or invite group members", "管理或拉入群成员"))
+                    .disabled(self.is_processing())
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.click(Click::Form(Form::GroupEditor(Some(id))), w, cx);
+                    })),
+            )
     }
 
     fn member_live_activity(&self, slug: &str) -> MemberLiveActivity {
@@ -1098,10 +1064,20 @@ impl Workspace {
             .sessions()
             .find(|session| session.slug == reply.slug);
         let avatar_icon: AnyElement = match member_session {
-            Some(session) if session.bot_id.is_some() => Icon::new(Asset::Bot)
-                .with_size(px(13.))
-                .text_color(cx.theme().ring)
-                .into_any_element(),
+            Some(session) if session.bot_id.is_some() => {
+                if let Some(bot) = session
+                    .bot_id
+                    .and_then(|id| self.view.library.global_bot(id))
+                {
+                    crate::ui::bots::bot_pixel_avatar(bot.resolved_avatar(), px(16.), px(5.))
+                        .into_any_element()
+                } else {
+                    Icon::new(Asset::Bot)
+                        .with_size(px(13.))
+                        .text_color(cx.theme().ring)
+                        .into_any_element()
+                }
+            }
             Some(session) => agent_icon(session.agent, cx)
                 .with_size(px(13.))
                 .into_any_element(),
@@ -1114,6 +1090,7 @@ impl Workspace {
             activity,
             MemberLiveActivity::WaitingApproval | MemberLiveActivity::WaitingQuestion
         );
+        let trace_slug = reply.slug.clone();
         let title = row()
             .px_1()
             .gap_1p5()
@@ -1137,7 +1114,31 @@ impl Workspace {
                     d.child(effects::running_icon(px(12.), cx.theme().ring))
                 }
             })
-            .when_some(display.header_badge, |d, badge| d.child(hint(badge, cx)));
+            .when_some(display.header_badge, |d, badge| d.child(hint(badge, cx)))
+            .child(
+                Button::new(SharedString::from(format!(
+                    "reply-trace-{}-{}",
+                    round.id, reply.slug
+                )))
+                .ghost()
+                .xsmall()
+                .h(px(20.))
+                .px_1p5()
+                .rounded(px(6.))
+                .icon(
+                    Icon::new(Asset::Network)
+                        .with_size(px(11.))
+                        .text_color(surfaces.mut_fg),
+                )
+                .label(t("Trace", "轨迹"))
+                .tooltip(t(
+                    "Open member trace & private steer in right panel",
+                    "在右侧面板查看工具调用轨迹并单独补充耳语",
+                ))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.open_side_chat_session(&trace_slug, false, w, cx);
+                })),
+            );
         let bubble = member_bubble(surfaces, history::user_message(&text).is_some())
             .when(reply.error.is_some(), |d| {
                 d.border_color(cx.theme().danger.opacity(0.35))

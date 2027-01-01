@@ -18,9 +18,10 @@ pub(super) enum SortListId {
     Projects,
     Workspaces(usize),
     Bots,
+    #[allow(dead_code)]
     Groups,
-    SessionTabs(String),
     QueuedMessages(Uuid),
+    ScratchNotes(String),
     GroupMembers,
     FilePreviews,
     TerminalTabs(PathBuf),
@@ -399,6 +400,7 @@ pub(super) fn drag_grip(color: Hsla) -> Div {
 pub(super) enum GhostIcon {
     Asset(Asset),
     Agent(Agent),
+    BotAvatar(crate::store::BotAvatar),
     StatusDot(bool),
 }
 
@@ -442,6 +444,12 @@ impl Render for DragGhost {
                 .with_size(icon_size)
                 .flex_shrink_0()
                 .into_any_element(),
+            GhostIcon::BotAvatar(avatar) => super::bots::bot_pixel_avatar(
+                *avatar,
+                if self.spec.compact { px(14.) } else { px(16.) },
+                px(if self.spec.compact { 4. } else { 5. }),
+            )
+            .into_any_element(),
             GhostIcon::StatusDot(running) => dot(*running, cx).into_any_element(),
         };
 
@@ -535,13 +543,7 @@ pub(super) struct DragBot {
     pub spec: GhostSpec,
 }
 
-#[derive(Clone)]
-pub(super) struct DragSessionTab {
-    pub list: SortListId,
-    pub slot: usize,
-    pub spec: GhostSpec,
-}
-
+#[allow(dead_code)]
 #[derive(Clone)]
 pub(super) struct DragGroup {
     pub slot: usize,
@@ -557,6 +559,13 @@ pub(super) struct DragGroupMember {
 #[derive(Clone)]
 pub(super) struct DragQueuedMessage {
     pub generation: Uuid,
+    pub slot: usize,
+    pub spec: GhostSpec,
+}
+
+#[derive(Clone)]
+pub(super) struct DragScratchNote {
+    pub scope: String,
     pub slot: usize,
     pub spec: GhostSpec,
 }

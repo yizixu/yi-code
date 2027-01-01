@@ -202,6 +202,33 @@ pub fn is_compact_command(text: &str) -> bool {
     parse_compact_command(text).is_some()
 }
 
+/// Returns `true` when `text` is a normal user message eligible for `[yi-code CLI]`
+/// host prompt prepending. Leading slash commands (`/compact`, `/review`, `/skill:foo`, …)
+/// must start at byte 0 so backend runtimes recognize them; host injection is deferred
+/// until the next normal user message.
+pub(crate) fn should_inject_host_prompt(text: &str) -> bool {
+    parse_slash_command_name(text).is_none()
+}
+
+fn apply_pending_host_prefix<'a>(
+    text: &mut String,
+    pending_host: &mut Option<&'a ChatHost>,
+    events: &async_channel::Sender<Event>,
+) -> std::ops::ControlFlow<()> {
+    if should_inject_host_prompt(text)
+        && let Some(host) = *pending_host
+    {
+        let Some(memory) = host.read_memory(events) else {
+            return std::ops::ControlFlow::Break(());
+        };
+        let prefix = host.cli.prompt_prefix(&memory);
+        text.insert_str(0, &prefix);
+        let _ = events.try_send(Event::InjectedPrompt(prefix));
+        *pending_host = None;
+    }
+    std::ops::ControlFlow::Continue(())
+}
+
 fn is_antigravity_full_access(value: &str) -> bool {
     value.eq_ignore_ascii_case(ANTIGRAVITY_FULL_ACCESS)
 }
@@ -1038,14 +1065,11 @@ async fn connect(
                                     )));
                                 }
                             }
-                            if let Some(host) = pending_host {
-                                let Some(memory) = host.read_memory(events) else {
-                                    continue;
-                                };
-                                let prefix = host.cli.prompt_prefix(&memory);
-                                text.insert_str(0, &prefix);
-                                let _ = events.try_send(Event::InjectedPrompt(prefix));
-                                pending_host = None;
+                            let is_compact = is_compact_command(&text);
+                            if apply_pending_host_prefix(&mut text, &mut pending_host, events)
+                                .is_break()
+                            {
+                                continue;
                             }
                             if let Err(error) = prompt(
                                 agent,
@@ -1061,6 +1085,9 @@ async fn connect(
                             .await
                             {
                                 return Ok(Err(error));
+                            }
+                            if is_compact {
+                                pending_host = host;
                             }
                         }
                         Ok(Input::Steer { entry, .. }) => {
@@ -1754,6 +1781,57 @@ mod tests {
         assert_eq!(parse_slash_command_name("/usr/bin/env"), None);
         assert_eq!(parse_slash_command_name("/path/to/file.rs"), None);
         assert_eq!(parse_slash_command_name("normal text"), None);
+    }
+
+    #[test]
+    fn defers_host_prompt_injection_across_slash_commands_until_normal_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli: crate::cli::HostContext = serde_json::from_value(serde_json::json!({
+            "executable": dir.path().join("yi.exe"),
+            "data_dir": dir.path(),
+            "workspace": "ws-1",
+            "session": "chat-1",
+            "extensions": yi_session::ExtensionSelection::default(),
+        }))
+        .unwrap();
+        let cli = cli.with_persona_section("[Bot 角色设定]\n当前身份：秘书");
+        let chat_host = ChatHost {
+            cli,
+            memory: crate::memory::SessionMemory {
+                store: crate::memory::MemoryStore::new(dir.path()),
+                project: None,
+                bot: None,
+            },
+        };
+        let (ev_tx, ev_rx) = async_channel::unbounded();
+        let mut pending_host = Some(&chat_host);
+
+        // 1. `/compact` and other slash commands must not receive `[yi-code CLI]` prefix,
+        // and must leave `pending_host` armed for the next normal message.
+        for slash in ["/compact", "  /compact 保留待办  ", "/skill:review-pr"] {
+            let mut text = slash.to_owned();
+            assert!(apply_pending_host_prefix(&mut text, &mut pending_host, &ev_tx).is_continue());
+            assert_eq!(text, slash);
+            assert!(pending_host.is_some());
+            assert!(ev_rx.is_empty());
+        }
+
+        // 2. The next normal user prompt receives `[yi-code CLI]` and clears `pending_host`.
+        let mut normal = "今天有什么待办".to_owned();
+        assert!(apply_pending_host_prefix(&mut normal, &mut pending_host, &ev_tx).is_continue());
+        assert!(normal.starts_with("[yi-code CLI]\n"));
+        assert!(normal.contains("[Bot 角色设定]\n当前身份：秘书"));
+        assert!(normal.ends_with("[/yi-code CLI]\n\n今天有什么待办"));
+        assert_eq!(crate::cli::user_text(&normal), "今天有什么待办");
+        assert!(pending_host.is_none());
+        assert!(matches!(ev_rx.try_recv(), Ok(Event::InjectedPrompt(_))));
+
+        // 3. Unix paths are not slash commands and still allow host prompt injection.
+        pending_host = Some(&chat_host);
+        let mut path_msg = "/usr/bin/env python3 报错了".to_owned();
+        assert!(apply_pending_host_prefix(&mut path_msg, &mut pending_host, &ev_tx).is_continue());
+        assert!(path_msg.starts_with("[yi-code CLI]\n"));
+        assert!(pending_host.is_none());
     }
 
     #[test]

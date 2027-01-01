@@ -154,6 +154,21 @@ impl Workspace {
                 _ => {}
             }
         }
+        if let Some(gid) = self.view.library.active_group()
+            && let Some((ws, group)) = self.view.library.group(gid)
+        {
+            for member in &group.members {
+                if let Some(session) = ws.sessions.iter().find(|s| s.slug == member.slug) {
+                    match self.chats.session_status(session) {
+                        SessionStatus::Approval
+                        | SessionStatus::Question
+                        | SessionStatus::Failed => pending += 1,
+                        SessionStatus::Running | SessionStatus::Connecting => active += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
         (active + pending, pending, unread)
     }
 
@@ -475,13 +490,35 @@ impl Workspace {
             None
         };
 
-        let switcher_items: Vec<(String, String, SessionStatus, bool)> = siblings
-            .iter()
-            .map(|s| {
+        let is_member = session.is_group_member();
+        let member_group = is_member
+            .then(|| self.view.library.member_group(&slug))
+            .flatten();
+        let mut switcher_items: Vec<(String, String, SessionStatus, bool)> = Vec::new();
+        if let Some(group) = member_group {
+            for m in &group.members {
+                if let Some(ms) = self
+                    .view
+                    .library
+                    .workspace()
+                    .and_then(|ws| ws.sessions.iter().find(|s| s.slug == m.slug))
+                {
+                    let st = self.chats.session_status(ms);
+                    switcher_items.push((
+                        ms.slug.clone(),
+                        m.name.clone(),
+                        st,
+                        ms.slug == session.slug,
+                    ));
+                }
+            }
+        }
+        for s in &siblings {
+            if !switcher_items.iter().any(|(slug, _, _, _)| slug == &s.slug) {
                 let st = self.chats.session_status(s);
-                (s.slug.clone(), s.name.clone(), st, s.slug == session.slug)
-            })
-            .collect();
+                switcher_items.push((s.slug.clone(), s.name.clone(), st, s.slug == session.slug));
+            }
+        }
         let sibling_count = switcher_items.len();
         let switcher_menu_width = side_chat_switcher_menu_width(width);
         let switcher_item_content_width = switcher_menu_width - px(44.);
@@ -611,6 +648,7 @@ impl Workspace {
         let more_slug = slug.clone();
         let more_name = name.clone();
         let more_origin = origin_jump.clone();
+        let more_group_id = member_group.map(|g| g.id);
         let more_menu = Button::new(SharedString::from(format!("side-chat-more-{slug}")))
             .ghost()
             .size(px(26.))
@@ -620,24 +658,37 @@ impl Workspace {
             .tooltip(t("More actions", "更多操作"))
             .accessibility_label(t("More collaboration session actions", "协作会话更多操作"))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                let weak = weak_more.clone();
-                let s_promote = more_slug.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(t(
-                        "Promote to Regular Session (Open in Main)",
-                        "转为常规会话（主区打开）",
-                    ))
-                    .icon(Asset::ArrowUpRight)
-                    .on_click(move |_, w, cx| {
-                        let _ = weak.update(cx, |s, cx| {
-                            s.click(
-                                Click::Run(Command::PromoteSideChat(s_promote.clone())),
-                                w,
-                                cx,
-                            );
-                        });
-                    }),
-                );
+                if let Some(gid) = more_group_id {
+                    let weak = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t("Manage Group Members", "管理群成员"))
+                            .icon(Asset::UserPlus)
+                            .on_click(move |_, w, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    s.click(Click::Form(Form::GroupEditor(Some(gid))), w, cx);
+                                });
+                            }),
+                    );
+                } else {
+                    let weak = weak_more.clone();
+                    let s_promote = more_slug.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t(
+                            "Promote to Regular Session (Open in Main)",
+                            "转为常规会话（主区打开）",
+                        ))
+                        .icon(Asset::ArrowUpRight)
+                        .on_click(move |_, w, cx| {
+                            let _ = weak.update(cx, |s, cx| {
+                                s.click(
+                                    Click::Run(Command::PromoteSideChat(s_promote.clone())),
+                                    w,
+                                    cx,
+                                );
+                            });
+                        }),
+                    );
+                }
                 if let Some((origin_slug, origin_name)) = more_origin.clone() {
                     let weak = weak_more.clone();
                     menu = menu.item(
@@ -716,6 +767,9 @@ impl Workspace {
                                 cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
                             }),
                     );
+                }
+                if more_group_id.is_some() {
+                    return menu;
                 }
                 menu = menu.separator();
                 let weak = weak_more.clone();
@@ -852,28 +906,30 @@ impl Workspace {
                             )),
                         )
                     })
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "side-chat-promote-{promote_slug}"
-                        )))
-                        .ghost()
-                        .size(px(26.))
-                        .rounded(px(7.))
-                        .icon(Asset::ExternalLink)
-                        .disabled(busy)
-                        .tooltip(t(
-                            "Promote to regular session (open in main area)",
-                            "转为常规会话（在主内容区打开）",
-                        ))
-                        .accessibility_label(t("Promote to regular session", "转为常规会话"))
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.click(
-                                Click::Run(Command::PromoteSideChat(promote_slug.clone())),
-                                w,
-                                cx,
-                            );
-                        })),
-                    )
+                    .when(!is_member, |r| {
+                        r.child(
+                            Button::new(SharedString::from(format!(
+                                "side-chat-promote-{promote_slug}"
+                            )))
+                            .ghost()
+                            .size(px(26.))
+                            .rounded(px(7.))
+                            .icon(Asset::ExternalLink)
+                            .disabled(busy)
+                            .tooltip(t(
+                                "Promote to regular session (open in main area)",
+                                "转为常规会话（在主内容区打开）",
+                            ))
+                            .accessibility_label(t("Promote to regular session", "转为常规会话"))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.click(
+                                    Click::Run(Command::PromoteSideChat(promote_slug.clone())),
+                                    w,
+                                    cx,
+                                );
+                            })),
+                        )
+                    })
                     .child(more_menu)
                     .child(self.panel_expand_button(
                         "side-chat-detail-expand",
@@ -890,6 +946,30 @@ impl Workspace {
             .min_w_0()
             .overflow_hidden()
             .child(header)
+            .when(is_member, |d| {
+                d.child(
+                    row()
+                        .flex_shrink_0()
+                        .px_3()
+                        .py_1()
+                        .gap_1p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(surfaces.line)
+                        .bg(surfaces.tint.opacity(0.45))
+                        .text_size(px(11.))
+                        .text_color(surfaces.soft)
+                        .child(
+                            group_chat_icon()
+                                .with_size(px(12.))
+                                .text_color(surfaces.info),
+                        )
+                        .child(t(
+                            "Member Trace · Private Steer (messages stay off group feed)",
+                            "成员轨迹 · 单独耳语（在此发送的消息仅注入该成员，不刷屏群公屏）",
+                        )),
+                )
+            })
             .child(self.render_chat_surface(
                 session,
                 ChatSurface::Side,
@@ -971,7 +1051,86 @@ impl Workspace {
             .px_2p5()
             .pb_3()
             .gap_1p5();
-        let empty = groups.is_empty();
+        let active_group_trace = self.view.library.active_group().and_then(|gid| {
+            let (ws, group) = self.view.library.group(gid)?;
+            let members: Vec<_> = group
+                .members
+                .iter()
+                .filter_map(|m| {
+                    let s = ws.sessions.iter().find(|s| s.slug == m.slug)?;
+                    Some((m.slug.clone(), m.name.clone(), s.agent, self.chats.session_status(s)))
+                })
+                .collect();
+            (!members.is_empty()).then_some((group.name.clone(), members))
+        });
+        if let Some((group_name, members)) = active_group_trace.as_ref() {
+            list = list.child(
+                row()
+                    .px_1p5()
+                    .min_w_0()
+                    .gap_1p5()
+                    .pt_2()
+                    .pb_0p5()
+                    .items_center()
+                    .text_xs()
+                    .text_color(surfaces.sub)
+                    .child(
+                        group_chat_icon()
+                            .with_size(px(12.))
+                            .text_color(surfaces.info),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(tf!(
+                                "Group Member Traces · {group_name}",
+                                "当前群成员轨迹 · {group_name}"
+                            )),
+                    ),
+            );
+            for (mslug, mname, magent, mstatus) in members.iter().cloned() {
+                let mcolor = status_accent_color(mstatus, &surfaces, cx);
+                list = list.child(
+                    row()
+                        .id(SharedString::from(format!("collab-group-member-{mslug}")))
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(10.))
+                        .bg(surfaces.card)
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(surfaces.over.opacity(0.65)))
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.open_side_chat_session(&mslug, false, w, cx);
+                        }))
+                        .child(agent_icon(magent, cx).with_size(px(14.)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(mname),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(mcolor)
+                                .child(status_short_label(mstatus)),
+                        ),
+                );
+            }
+        }
+        let empty = groups.is_empty() && active_group_trace.is_none();
         for (parent, items) in groups {
             let source = parent.and_then(|id| parents.get(id).copied());
             let title = match (source, parent) {
@@ -1551,7 +1710,7 @@ impl Workspace {
                     MouseButton::Right,
                     cx.listener({
                         let slug = slug.clone();
-                        move |s, e, w, cx| s.show_session_menu(&slug, false, e, w, cx)
+                        move |s, e, w, cx| s.show_session_menu(&slug, e, w, cx)
                     }),
                 )
             })
@@ -1946,6 +2105,68 @@ mod tests {
             assert!(status_dot_has_halo(SessionStatus::Unread));
             assert!(status_dot_has_halo(SessionStatus::Approval));
             assert!(status_dot_has_halo(SessionStatus::Failed));
+        });
+    }
+
+    #[gpui::test]
+    fn group_member_trace_opens_in_side_chat_without_leaving_group(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{SideTab, Workspace};
+        use crate::store::{Conversation, Group, GroupMember};
+        use uuid::Uuid;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let mut store = Store::open(data).unwrap();
+        let m1_slug = GroupMember::new_slug();
+        let m2_slug = GroupMember::new_slug();
+        let s1 = Conversation::group_member(m1_slug.clone(), "评审 · 甲".into(), Agent::CodexChat, None);
+        let s2 = Conversation::group_member(
+            m2_slug.clone(),
+            "评审 · 乙".into(),
+            Agent::AntigravityChat,
+            None,
+        );
+        let gid = Uuid::new_v4();
+        let group = Group {
+            id: gid,
+            name: "评审群".into(),
+            members: vec![
+                GroupMember::new(m1_slug.clone(), "甲".into()),
+                GroupMember::new(m2_slug.clone(), "乙".into()),
+            ],
+            host: Some(m1_slug.clone()),
+        };
+        store.save_group("scratch", group, vec![s1, s2]).unwrap();
+        store.select_group(Some(gid)).unwrap();
+        let library = store.library.clone();
+        let unavailable_dir = temp.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut ws = Workspace::new(unavailable_dir, w, cx);
+            ws.error = None;
+            ws.view.library = library;
+            ws.view.work_dir = None;
+            ws
+        });
+
+        workspace.update_in(cx, |ws, w, cx| {
+            ws.open_side_chat_session(&m2_slug, false, w, cx);
+        });
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(ws.view.library.active_group(), Some(gid));
+            assert_eq!(ws.active_side_tab(), Some(SideTab::SideChat));
+            assert!(ws.panels.open);
+            assert_eq!(
+                ws.active_side_chat_session().map(|s| s.slug.as_str()),
+                Some(m2_slug.as_str())
+            );
         });
     }
 }

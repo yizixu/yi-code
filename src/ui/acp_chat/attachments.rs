@@ -1065,7 +1065,7 @@ impl Workspace {
         let chat = self.chats.tasks.get(&task.slug)?;
         (self.form.is_none()
             && !self.is_processing()
-            && self.settings.can_use_provider(task.agent)
+            && (self.connection.is_some() || self.settings.can_use_provider(task.agent))
             && chat.core.phase.accepts_draft())
         .then(|| (task.slug.clone(), chat.generation))
     }
@@ -2288,7 +2288,6 @@ impl Workspace {
                                         .top(img_rect.origin.y)
                                         .w(img_rect.size.width)
                                         .h(img_rect.size.height)
-                                        .rounded(px(10.))
                                         .object_fit(ObjectFit::Contain)
                                         .with_animation(
                                             ("image-preview-img-fade", preview.index),

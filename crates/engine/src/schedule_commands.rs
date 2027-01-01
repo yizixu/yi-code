@@ -601,6 +601,7 @@ mod tests {
             agent: Agent::CodexChat,
             prompt: "检查构建".into(),
             defaults: Default::default(),
+            avatar: None,
         };
         store.save_global_bot(bot.clone())?;
         let mut schedules = ScheduleStore::load(dir.path());

@@ -3,10 +3,10 @@ use crate::{
     acp,
     attachment::{Attachments, ImageAttachment},
     question::{Answer, Question},
-    session_config::{Config, DefaultConfigStep, SelectConfig, default_steps},
+    session_config::{Config, DefaultConfigStep, SelectConfig, default_steps_for_member},
     store::{
-        Bot, Conversation, Library, MessageQueues, PermissionMode, QueuedMessage, ReplyTiming,
-        ReplyTimings,
+        Bot, Conversation, GroupMember, Library, MessageQueues, PermissionMode, QueuedMessage,
+        ReplyTiming, ReplyTimings,
     },
 };
 use agent_client_protocol::v1::schema::{
@@ -16,7 +16,7 @@ use agent_client_protocol::v1::schema::{
     ToolCallStatus,
 };
 use gpui::{
-    base::motion::{Easing, Transition, transition},
+    base::motion::{Transition, transition},
     component::{
         menu::{DropdownMenu, PopupMenuItem},
         popover::{Popover, PopoverState},
@@ -39,6 +39,7 @@ pub(in crate::ui) mod cli;
 mod collaboration;
 mod collaboration_card;
 pub(in crate::ui) mod composer;
+mod connected;
 mod details;
 pub(super) mod groups;
 mod links;
@@ -48,12 +49,15 @@ mod queue;
 mod references;
 mod replay;
 mod replies;
+pub(in crate::ui) mod scratch_notes;
+mod token_speed;
 mod transcript;
 use attachments::{AttachmentSource, DraftAttachment};
 pub(super) use attachments::{
     ImagePreview, ImagePreviewItem, ImageSaveSource, append_save_menu_items, prompt_save_image,
 };
 use composer::{LocalCommand, PopupAction, PopupItem, PopupState, WorkspaceEntry};
+use scratch_notes::{ScratchAction, ScratchNotesData, ScratchNotesState};
 pub(super) use transcript::Transcript;
 use transcript::{Entry, MessageDetails, ReplyKeys, RoleInChat, SteerStatus, Tool};
 pub(super) use yi_session::SessionStatus;
@@ -140,6 +144,7 @@ pub(super) enum ChatAction {
     ToggleBackgroundTasks(String),
     DismissBackgroundTasks(String),
     PrefillStopBackgroundTask(String, ChatSurface, String),
+    Scratch(ScratchAction),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -163,6 +168,7 @@ pub(super) enum QueuedAction {
     Steer,
     MoveToFront,
     Edit,
+    MoveToScratchpad,
     Remove,
 }
 
@@ -489,13 +495,20 @@ fn configured_default_model_for<'a>(
     defaults: &'a settings::ChatDefaults,
     task: &Conversation,
 ) -> Option<&'a str> {
-    task.bot_id
-        .and_then(|id| library.global_bot(id))
-        .filter(|bot| bot.agent == task.agent)
-        .and_then(|b| b.defaults.model.as_deref())
-        .or_else(|| defaults.default_model(task.agent))
+    library
+        .group_member(&task.slug)
+        .and_then(|m| m.model.as_deref())
         .map(str::trim)
         .filter(|model| !model.is_empty())
+        .or_else(|| {
+            task.bot_id
+                .and_then(|id| library.global_bot(id))
+                .filter(|bot| bot.agent == task.agent)
+                .and_then(|b| b.defaults.model.as_deref())
+                .or_else(|| defaults.default_model(task.agent))
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+        })
 }
 
 fn resolve_known_model_value(
@@ -596,7 +609,7 @@ fn fallback_model_config_for(
     }))
 }
 
-fn model_matches_query(name: &str, value: &str, query: &str) -> bool {
+pub(super) fn model_matches_query(name: &str, value: &str, query: &str) -> bool {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return true;
@@ -708,6 +721,7 @@ struct Chat {
     activity_expanded: HashMap<usize, bool>,
     turn_timings: HashMap<usize, MessageDetails>,
     active_turn: Option<ActiveTurn>,
+    token_speed: token_speed::TokenSpeedTracker,
     flow_reply: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
     group_turn: Option<Uuid>,
     group_result: Option<groups::GroupResult>,
@@ -722,6 +736,7 @@ struct Chat {
     background_tasks: background_tasks::BackgroundTasksState,
     runtime_steering_supported: Option<bool>,
     question_cards: HashMap<Uuid, questions::QuestionCard>,
+    connected_queue: VecDeque<QueuedMessage>,
     plan: plan::PlanState,
     queue_error: Option<String>,
     reply_timings: Option<ReplyTimings>,
@@ -943,6 +958,7 @@ impl Chat {
             .push_back(DefaultConfigStep::Model(model.to_owned()));
     }
 
+    #[cfg(test)]
     fn enqueue_defaults(
         &mut self,
         agent: Agent,
@@ -950,12 +966,29 @@ impl Chat {
         bot: Option<&Bot>,
         has_saved_mode: bool,
     ) {
+        self.enqueue_defaults_for_member(agent, defaults, bot, None, has_saved_mode);
+    }
+
+    fn enqueue_defaults_for_member(
+        &mut self,
+        agent: Agent,
+        defaults: &settings::ChatDefaults,
+        bot: Option<&Bot>,
+        member: Option<&GroupMember>,
+        has_saved_mode: bool,
+    ) {
         if self.defaults_enqueued {
             return;
         }
         self.defaults_enqueued = true;
         self.pending_defaults
-            .extend(default_steps(agent, defaults, bot, has_saved_mode));
+            .extend(default_steps_for_member(
+                agent,
+                defaults,
+                bot,
+                member,
+                has_saved_mode,
+            ));
     }
 
     fn enqueue_scheduled_config(
@@ -1082,6 +1115,7 @@ impl Chat {
                 notification,
                 ended_at: Some(now),
                 elapsed: None,
+                avg_tokens_per_sec: None,
                 steer,
                 suppressed: false,
                 images,
@@ -1174,6 +1208,7 @@ impl Chat {
             started_at: Instant::now(),
             finished: None,
         });
+        self.token_speed.reset();
         true
     }
 
@@ -1423,10 +1458,15 @@ impl Chat {
         let Some(turn) = self.active_turn.take() else {
             return;
         };
-        let timing = turn.finished.unwrap_or_else(|| ReplyTiming {
+        let mut timing = turn.finished.unwrap_or_else(|| ReplyTiming {
             completed_at_ms: chrono::Utc::now().timestamp_millis(),
             elapsed: turn.started_at.elapsed(),
+            avg_tokens_per_sec: None,
         });
+        if timing.avg_tokens_per_sec.is_none() {
+            timing.avg_tokens_per_sec = self.token_speed.average_tokens_per_sec(timing.elapsed);
+        }
+        self.token_speed.reset();
         self.last_activity_at = chrono::DateTime::from_timestamp_millis(timing.completed_at_ms)
             .map(|time| time.with_timezone(&chrono::Local));
         if let Some(id) = self.group_turn.take() {
@@ -1638,6 +1678,7 @@ impl Chat {
         mut buffer: replay::ReplayBuffer,
     ) -> ReconcileOutcome {
         self.transcript.invalidate_search(0);
+        self.transcript.invalidate_codex_outcomes();
         if let Some(fork) = &mut buffer.fork_context
             && fork.origin_slug.is_none()
         {
@@ -1927,6 +1968,27 @@ impl Chat {
         }
     }
 
+    pub(super) fn live_tokens_per_sec(&self, now: Instant) -> f32 {
+        if !self.core.phase.is_running() {
+            return 0.0;
+        }
+        self.token_speed.tokens_per_sec(now)
+    }
+
+    pub(super) fn record_stream_chunk(&mut self, update: &SessionUpdate, now: Instant) {
+        if self.core.phase.is_opening() || !self.core.phase.is_running() {
+            return;
+        }
+        let chunk = match update {
+            SessionUpdate::AgentMessageChunk(chunk)
+            | SessionUpdate::AgentThoughtChunk(chunk) => chunk,
+            _ => return,
+        };
+        if let ContentBlock::Text(text) = &chunk.content {
+            self.token_speed.record_text(&text.text, now);
+        }
+    }
+
     fn update(&mut self, update: SessionUpdate) {
         if let SessionUpdate::ConfigOptionUpdate(config) = update {
             self.apply_config(config.config_options);
@@ -2130,6 +2192,7 @@ pub(super) struct Chats {
     pub input: Entity<TextareaState>,
     pub side_input: Entity<TextareaState>,
     tasks: HashMap<String, Chat>,
+    pub(super) connected_states: Option<HashMap<String, yi_engine::cli::desktop::State>>,
     failed_cli_creations: VecDeque<cli::FailedCliCreation>,
     callback_retry: bool,
     queues: Result<MessageQueues, String>,
@@ -2154,6 +2217,7 @@ pub(super) struct Chats {
     pub(super) search_input: Entity<InputState>,
     search: transcript::search::ChatSearch,
     search_jump_seq: u64,
+    pub(super) scratch_notes: ScratchNotesState,
     /// Measured height of the steady bottom dock (composer + cards/banners)
     /// per chat surface, used as tail clearance on the last transcript row.
     dock_heights: [std::cell::Cell<f32>; 2],
@@ -2259,6 +2323,9 @@ impl Chats {
     }
 
     pub(super) fn session_id(&self, task: &Conversation) -> Option<String> {
+        if let Some(states) = &self.connected_states {
+            return states.get(&task.slug)?.provider_session_id.clone();
+        }
         self.tasks
             .get(&task.slug)
             .and_then(|chat| chat.session.as_ref())
@@ -2317,6 +2384,7 @@ impl Chats {
             match event {
                 InputEvent::Change => {
                     s.sync_composer_popup_for(ChatSurface::Main, w, cx);
+                    s.sync_scratch_on_composer_change(ChatSurface::Main, cx);
                     s.persist_active_draft(cx);
                 }
                 InputEvent::PressEnter {
@@ -2369,6 +2437,7 @@ impl Chats {
             match event {
                 InputEvent::Change => {
                     s.sync_composer_popup_for(ChatSurface::Side, w, cx);
+                    s.sync_scratch_on_composer_change(ChatSurface::Side, cx);
                     s.persist_side_draft(cx);
                 }
                 InputEvent::PressEnter {
@@ -2458,6 +2527,9 @@ impl Chats {
             match event {
                 InputEvent::Change => {
                     s.update_chat_search(0, cx);
+                    if s.chats.search_open {
+                        s.search_connected_history(cx);
+                    }
                 }
                 InputEvent::PressEnter { shift, .. } => {
                     s.update_chat_search(if *shift { -1 } else { 1 }, cx);
@@ -2487,10 +2559,12 @@ impl Chats {
             },
         )
         .detach();
+        let scratch_notes = ScratchNotesState::new(w, cx);
         Self {
             input,
             side_input,
             tasks: HashMap::new(),
+            connected_states: None,
             failed_cli_creations: VecDeque::new(),
             callback_retry: false,
             queues,
@@ -2515,6 +2589,7 @@ impl Chats {
             search_input,
             search: Default::default(),
             search_jump_seq: 0,
+            scratch_notes,
             dock_heights: [std::cell::Cell::new(134.), std::cell::Cell::new(120.)],
         }
     }
@@ -2612,21 +2687,32 @@ impl Chats {
     }
 
     pub fn task_label(&self, task: &Conversation) -> String {
-        if let Some(chat) = self.tasks.get(&task.slug) {
-            if !chat.core.permissions().is_empty() {
-                return tf!("Needs approval · {}", "待审批 · {}", task.name);
-            }
-            if !chat.core.questions().is_empty() {
-                return tf!("Needs answer · {}", "待回答 · {}", task.name);
-            }
-            if chat.core.phase == Phase::Prompting {
-                return tf!("Generating · {}", "生成中 · {}", task.name);
-            }
+        match self.session_status(task) {
+            SessionStatus::Approval => tf!("Needs approval · {}", "待审批 · {}", task.name),
+            SessionStatus::Question => tf!("Needs answer · {}", "待回答 · {}", task.name),
+            SessionStatus::Running => tf!("Generating · {}", "生成中 · {}", task.name),
+            _ => task.name.clone(),
         }
-        task.name.clone()
+    }
+
+    pub(in crate::ui) fn member_status_flags(&self, slug: &str) -> (bool, bool, bool, bool) {
+        let Some(chat) = self.tasks.get(slug) else {
+            return (false, false, false, false);
+        };
+        (
+            !chat.core.permissions().is_empty(),
+            !chat.core.questions().is_empty(),
+            chat.has_unread_error(),
+            chat.unread_completed_at.is_some(),
+        )
     }
 
     pub(super) fn session_status(&self, task: &Conversation) -> SessionStatus {
+        if let Some(states) = &self.connected_states {
+            return states
+                .get(&task.slug)
+                .map_or(SessionStatus::Offline, |state| state.session_status());
+        }
         let queued = self
             .queues
             .as_ref()
@@ -2639,6 +2725,9 @@ impl Chats {
     }
 
     pub(super) fn unread_at(&self, slug: &str) -> Option<chrono::DateTime<chrono::Local>> {
+        if let Some(states) = &self.connected_states {
+            return states.get(slug).filter(|state| state.unread)?.updated_at;
+        }
         self.tasks
             .get(slug)
             .and_then(|chat| chat.unread_completed_at)
@@ -2649,15 +2738,10 @@ impl Chats {
     }
 
     pub(super) fn last_activity_at(&self, slug: &str) -> Option<chrono::DateTime<chrono::Local>> {
+        if let Some(states) = &self.connected_states {
+            return states.get(slug)?.updated_at;
+        }
         self.tasks.get(slug).and_then(|chat| chat.last_activity_at)
-    }
-
-    pub(super) fn unread_slugs(&self) -> HashSet<String> {
-        self.tasks
-            .iter()
-            .filter(|(_, chat)| chat.unread_completed_at.is_some())
-            .map(|(slug, _)| slug.clone())
-            .collect()
     }
 
     pub(super) fn pending_queue_summary(
@@ -2959,7 +3043,11 @@ impl Workspace {
             .workspace()?
             .sessions
             .iter()
-            .find(|session| session.slug == slug && !session.archived && session.side_chat)
+            .find(|session| {
+                session.slug == slug
+                    && !session.archived
+                    && (session.side_chat || session.is_group_member())
+            })
     }
 
     pub(super) fn chat_surface_task(&self, surface: ChatSurface) -> Option<&Conversation> {
@@ -2998,6 +3086,9 @@ impl Workspace {
     }
 
     pub(super) fn is_session_visible(&self, slug: &str) -> bool {
+        if self.active_machine.is_some() {
+            return false;
+        }
         if self.is_side_chat_visible(slug) {
             return true;
         }
@@ -3132,6 +3223,411 @@ impl Workspace {
         }
     }
 
+    pub(super) fn extract_session_context_summary(&self, slug: &str) -> String {
+        let Some(chat) = self.chats.tasks.get(slug) else {
+            return String::new();
+        };
+        let mut snippets: Vec<String> = Vec::new();
+        for entry in chat.entries.iter().rev() {
+            let Entry::Message(role, _, text, _) = entry else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let speaker = match role {
+                RoleInChat::User => t("User", "用户"),
+                RoleInChat::Agent => t("Assistant", "助手"),
+                RoleInChat::Thought => continue,
+            };
+            let clipped = if trimmed.chars().count() > 600 {
+                let head: String = trimmed.chars().take(600).collect();
+                format!("{head}…")
+            } else {
+                trimmed.to_owned()
+            };
+            snippets.push(format!("{speaker}: {clipped}"));
+            if snippets.len() >= 10 {
+                break;
+            }
+        }
+        snippets.reverse();
+        let mut out = snippets.join("\n\n");
+        const MAX_BYTES: usize = 8000;
+        if out.len() > MAX_BYTES {
+            out.truncate(out.floor_char_boundary(MAX_BYTES));
+            out.push('…');
+        }
+        out
+    }
+
+    pub(super) fn is_chat_landing(&self, task: &Conversation) -> bool {
+        let chat = self.chats.tasks.get(&task.slug);
+        let phase = chat.map_or(&Phase::Offline, |chat| &chat.core.phase);
+        let saved = task.acp.as_ref().or_else(|| {
+            chat.and_then(|chat| {
+                chat.session
+                    .as_ref()
+                    .filter(|_| chat.restore != Some(acp::Restore::Unavailable))
+            })
+        });
+        let visible_chat = chat.filter(|chat| {
+            !phase.is_opening()
+                || matches!(phase, Phase::LoadingConfig | Phase::Saving)
+                || chat.showing_cache
+        });
+        let empty_entries = visible_chat.is_none_or(|chat| chat.transcript.list.item_count() == 0);
+        let landing_latched = chat.is_some_and(|chat| chat.landing_latched.get());
+        let restoring = !landing_latched
+            && empty_entries
+            && saved.is_some()
+            && (*phase == Phase::Offline || phase.is_opening());
+        empty_entries && !restoring
+    }
+
+    pub(super) fn active_memory_pill(
+        &self,
+        id: &'static str,
+        bot_ids: Vec<Uuid>,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.connection.is_some() {
+            return None;
+        }
+        let project = self.view.library.project().filter(|p| !p.scratch);
+        let project_info = project.map(|p| (p.name(), p.memory_key()));
+        let mut unique_bots = Vec::new();
+        for bid in bot_ids {
+            if let Some(bot) = self.view.library.global_bot(bid)
+                && !unique_bots.iter().any(|(existing, _)| *existing == bid)
+            {
+                unique_bots.push((bid, bot.name.clone()));
+            }
+        }
+        let layers = 1 + usize::from(project_info.is_some()) + usize::from(!unique_bots.is_empty());
+        let label = tf!("Memory · {layers}", "记忆 · {layers}层");
+        let trigger = Button::new(id)
+            .ghost()
+            .xsmall()
+            .h(px(26.))
+            .px_2p5()
+            .rounded_full()
+            .bg(surfaces.over.opacity(0.65))
+            .border_1()
+            .border_color(surfaces.line)
+            .cursor_pointer()
+            .accessibility_label(label.clone())
+            .tooltip(t(
+                "View active memory layers (global, project, Bot)",
+                "查看当前生效的多级记忆（全局 / 项目 / 在场 Bot）",
+            ))
+            .child(
+                row()
+                    .gap_1()
+                    .items_center()
+                    .text_xs()
+                    .text_color(surfaces.soft)
+                    .child(
+                        Icon::new(gpui::assets::IconName::Brain)
+                            .with_size(px(12.))
+                            .text_color(surfaces.sub),
+                    )
+                    .child(label),
+            );
+
+        let weak = cx.weak_entity();
+        let data_dir = self.ui_state_dir.clone();
+        let pop_bg = cx.theme().popover;
+        let line = surfaces.line;
+        let shadow = Surfaces::pane_shadow(cx);
+        let frosted = self.settings.appearance.frosted_glass;
+        Some(
+            Popover::new(SharedString::from(format!("{id}-popover")))
+                .anchor(Anchor::TopRight)
+                .offset(px(6.))
+                .p_0()
+                .w(px(360.))
+                .bg(pop_bg)
+                .rounded(px(14.))
+                .border_1()
+                .border_color(line)
+                .shadow(shadow)
+                .trigger(trigger)
+                .content(move |_, _, cx| {
+                    let surfaces = Surfaces::for_mode(frosted, cx);
+                    let store = crate::memory::MemoryStore::new(&data_dir);
+                    let scope_card = |title: String,
+                                      scope: crate::memory::MemoryScope,
+                                      max_items: usize,
+                                      empty_text: &'static str,
+                                      weak: WeakEntity<Workspace>| {
+                        let entries = store
+                            .load(&scope)
+                            .map(|doc| doc.entries)
+                            .unwrap_or_default();
+                        let count = entries.len();
+                        let scope_id = match &scope {
+                            crate::memory::MemoryScope::Global => "global".to_owned(),
+                            crate::memory::MemoryScope::Project(k) => format!("proj-{k}"),
+                            crate::memory::MemoryScope::Bot(id) => format!("bot-{id}"),
+                        };
+                        let manage_scope = scope.clone();
+                        col()
+                            .w_full()
+                            .p_2p5()
+                            .gap_1p5()
+                            .rounded(px(10.))
+                            .bg(surfaces.card)
+                            .border_1()
+                            .border_color(surfaces.line)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        row()
+                                            .gap_1p5()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(cx.theme().foreground)
+                                                    .truncate()
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .rounded_full()
+                                                    .bg(surfaces.over)
+                                                    .text_size(px(10.))
+                                                    .text_color(surfaces.mut_fg)
+                                                    .child(count.to_string()),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "mem-pop-manage-{count}-{scope_id}"
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(t("Manage", "管理"))
+                                        .on_click(move |_, w, cx| {
+                                            let target = manage_scope.clone();
+                                            let _ = weak.update(cx, |s, cx| {
+                                                s.click(
+                                                    Click::Form(Form::Memory { scope: target }),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                    ),
+                            )
+                            .when(entries.is_empty(), |c| {
+                                c.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(surfaces.mut_fg)
+                                        .child(empty_text),
+                                )
+                            })
+                            .children(entries.into_iter().take(max_items).map(|entry| {
+                                div()
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .bg(surfaces.over.opacity(0.6))
+                                    .text_xs()
+                                    .text_color(surfaces.soft)
+                                    .truncate()
+                                    .child(entry.content)
+                            }))
+                    };
+                    let mut body = col().w_full().p_3().gap_2().child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child(t("Active Memory Layers", "当前线程生效记忆")),
+                    );
+                    body = body.child(scope_card(
+                        t("Global Memory", "第 1 层 · 全局记忆").to_owned(),
+                        crate::memory::MemoryScope::Global,
+                        3,
+                        t("No global memories yet", "暂无全局记忆"),
+                        weak.clone(),
+                    ));
+                    if let Some((proj_name, proj_key)) = &project_info {
+                        body = body.child(scope_card(
+                            tf!("Project · {proj_name}", "第 2 层 · 项目（{proj_name}）"),
+                            crate::memory::MemoryScope::Project(proj_key.clone()),
+                            3,
+                            t("No project memories yet", "当前项目暂无记忆"),
+                            weak.clone(),
+                        ));
+                    } else {
+                        body = body.child(
+                            div()
+                                .px_2p5()
+                                .py_2()
+                                .rounded(px(10.))
+                                .bg(surfaces.over.opacity(0.5))
+                                .border_1()
+                                .border_color(surfaces.line)
+                                .text_xs()
+                                .text_color(surfaces.sub)
+                                .child(t(
+                                    "Global chat space does not load repository memories.",
+                                    "全局对话空间不会混入任何项目记忆。",
+                                )),
+                        );
+                    }
+                    for (bid, bname) in &unique_bots {
+                        body = body.child(scope_card(
+                            tf!("Bot · {bname}", "第 3 层 · Bot（{bname}）"),
+                            crate::memory::MemoryScope::Bot(*bid),
+                            2,
+                            t("No Bot memories yet", "该 Bot 暂无专属记忆"),
+                            weak.clone(),
+                        ));
+                    }
+                    scroll_edges::VerticalScroll::new(body.id("active-memory-popover-scroll"))
+                        .max_h(px(420.))
+                        .scrollbar()
+                })
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn start_bot_consult(
+        &mut self,
+        parent_slug: &str,
+        bot_id: Uuid,
+        question: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bot) = self.view.library.global_bot(bot_id).cloned() else {
+            return;
+        };
+        if !self.settings.can_use_provider(bot.agent) {
+            self.push_notice(
+                notices::NoticeLevel::Error,
+                tf!(
+                    "{} is currently unavailable. Check Providers settings.",
+                    "{} 当前不可用，请在供应商设置中检查。",
+                    bot.agent.name()
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some((_, workspace, parent)) = self.view.library.session_workspace(parent_slug) else {
+            return;
+        };
+        let ws_id = workspace.id.clone();
+        let parent_name = parent.name.clone();
+        let excerpt = self.extract_session_context_summary(parent_slug);
+        let draft = if excerpt.trim().is_empty() {
+            tf!(
+                "[Consult · From \"{parent_name}\"]\n\n{question}",
+                "[即席会诊 · 来自会话「{parent_name}」]\n\n{question}"
+            )
+        } else {
+            tf!(
+                "[Consult · From \"{parent_name}\"]\n\n{excerpt}\n\n---\n{question}",
+                "[即席会诊 · 来自会话「{parent_name}」]\n\n{excerpt}\n\n---\n{question}"
+            )
+        };
+        let existing = workspace
+            .sessions
+            .iter()
+            .find(|s| {
+                !s.archived
+                    && s.side_chat
+                    && s.helper_for.as_deref() == Some(parent_slug)
+                    && s.bot_id == Some(bot_id)
+            })
+            .map(|s| s.slug.clone());
+        if let Some(existing_slug) = existing {
+            self.open_side_chat_session(&existing_slug, true, w, cx);
+            self.set_side_input_text(&draft, true, w, cx);
+            self.push_notice(
+                notices::NoticeLevel::Info,
+                tf!(
+                    "Opened consult with @{} in Collaboration panel",
+                    "已在右侧协作面板唤起 @{} 会诊",
+                    bot.name
+                ),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        if self.pending_command.is_some() || self.tx.is_none() {
+            return;
+        }
+        let consult_slug = format!("chat-{}", Uuid::new_v4().simple());
+        self.prefill_side_chat_draft(&consult_slug, &draft, cx);
+        self.panels.pending_focus_side_chat = Some(consult_slug.clone());
+        self.run(
+            Command::RunGlobalBot(
+                ws_id,
+                bot_id,
+                consult_slug.clone(),
+                SessionLaunch::Helper {
+                    parent: parent_slug.to_owned(),
+                    allow_delegation: false,
+                    side_chat: true,
+                },
+            ),
+            cx,
+        );
+        if self.pending_command.is_none() {
+            self.panels.pending_focus_side_chat = None;
+            self.clear_prefilled_side_chat_draft(&consult_slug, cx);
+        } else {
+            self.push_notice(
+                notices::NoticeLevel::Info,
+                tf!(
+                    "Summoning @{} in Collaboration panel (current chat stays 1v1)",
+                    "正在右侧唤起 @{} 即席会诊（当前会话保持单聊）",
+                    bot.name
+                ),
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn match_bot_consult<'a>(&'a self, text: &'a str, current_bot: Option<Uuid>) -> Option<(Uuid, String)> {
+        let trimmed = text.trim();
+        let rest = trimmed.strip_prefix('@')?;
+        let mut best: Option<(&Bot, &str)> = None;
+        for bot in &self.view.library.global_bots {
+            if current_bot == Some(bot.id) {
+                continue;
+            }
+            let name = bot.name.as_str();
+            if let Some(after) = rest.get(name.len()..)
+                && rest
+                    .get(..name.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(name))
+                && after.chars().next().is_some_and(char::is_whitespace)
+                && best.is_none_or(|(prev, _)| name.len() > prev.name.len())
+            {
+                best = Some((bot, after.trim()));
+            }
+        }
+        let (bot, question) = best?;
+        (!question.is_empty()).then(|| (bot.id, question.to_owned()))
+    }
+
     pub(super) fn open_side_chat_session(
         &mut self,
         slug: &str,
@@ -3142,7 +3638,7 @@ impl Workspace {
         let Some((project, workspace, session)) = self.view.library.session_workspace(slug) else {
             return;
         };
-        if session.archived || !session.side_chat {
+        if session.archived || !(session.side_chat || session.is_group_member()) {
             return;
         }
         let same_workspace = self
@@ -3151,6 +3647,15 @@ impl Workspace {
             .workspace()
             .is_some_and(|active| active.id == workspace.id);
         if !same_workspace {
+            if session.is_group_member()
+                && let Some(group_id) = self.view.library.member_group(slug).map(|g| g.id)
+            {
+                self.panels.active_side_chat = Some(slug.to_owned());
+                self.panels.select(SideTab::SideChat);
+                self.set_right_open(true, w, cx);
+                self.run(Command::SelectGroup(Some(group_id)), cx);
+                return;
+            }
             let _ = project;
             self.click(Click::Run(Command::SelectSession(slug.to_owned())), w, cx);
             return;
@@ -3292,9 +3797,10 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((_, workspace, session)) = self.view.library.session_workspace(&slug)
+        if self.connection.is_none()
+            && let Some((_, workspace, session)) = self.view.library.session_workspace(&slug)
             && !session.archived
-            && session.side_chat
+            && (session.side_chat || session.is_group_member())
             && self
                 .view
                 .library
@@ -3348,10 +3854,7 @@ impl Workspace {
             && !task.draft
             && self
                 .chats
-                .queues
-                .as_ref()
-                .ok()
-                .and_then(|q| q.get(&task.slug))
+                .pending_messages(&task.slug)
                 .is_some_and(|queue| queue.iter().any(|m| !m.notification));
         let action = if steer_input {
             ChatAction::Steer(task.slug.clone(), chat.generation, true)
@@ -3387,10 +3890,7 @@ impl Workspace {
         }
         let has_queued = self
             .chats
-            .queues
-            .as_ref()
-            .ok()
-            .and_then(|q| q.get(&task.slug))
+            .pending_messages(&task.slug)
             .is_some_and(|queue| queue.iter().any(|m| !m.notification));
         if has_queued {
             self.click(
@@ -3404,12 +3904,16 @@ impl Workspace {
     pub(super) fn open_chat_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.chats.search_open = true;
         self.update_chat_search(0, cx);
+        self.search_connected_history(cx);
         self.chats.search_input.focus_handle(cx).focus(w, cx);
         cx.notify();
     }
 
     pub(super) fn close_chat_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.chats.reset_search();
+        if let Some(chat) = self.connected_chat() {
+            chat.update(cx, |view, cx| view.search_history(String::new(), cx));
+        }
         self.chats.input.focus_handle(cx).focus(w, cx);
         cx.notify();
     }
@@ -4021,6 +4525,9 @@ impl Workspace {
     }
 
     pub(super) fn open_chat(&mut self, slug: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if self.connection.is_some() {
+            return;
+        }
         let Some((project, workspace, task)) = self.view.library.session_workspace(slug) else {
             return;
         };
@@ -4318,7 +4825,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let ChatAction::ExportMarkdown(target) = &action {
-            self.export_chat_to_file(target, w, cx);
+            if self.connection.is_none() {
+                self.export_chat_to_file(target, w, cx);
+            }
             return;
         }
         if self.form.is_some()
@@ -4342,6 +4851,19 @@ impl Workspace {
         if let ChatAction::SearchStep(step) = action {
             self.update_chat_search(step, cx);
             cx.notify();
+            return;
+        }
+        if let ChatAction::Scratch(scratch_action) = action {
+            self.handle_scratch_action(scratch_action, w, cx);
+            return;
+        }
+        if self.connection.is_some()
+            && !matches!(
+                action,
+                ChatAction::TriggerMention(_) | ChatAction::AddAttachments(..)
+            )
+        {
+            self.connected_action(action, w, cx);
             return;
         }
         if let ChatAction::ClearForkSeed(target) = action {
@@ -4474,7 +4996,11 @@ impl Workspace {
                 chat.mark_error_read();
             }
         }
-        let provider_available = self.settings.can_use_provider(task.agent);
+        let provider_available = if self.connection.is_some() {
+            !self.connected_chat_busy(cx)
+        } else {
+            self.settings.can_use_provider(task.agent)
+        };
         if matches!(action, ChatAction::Open(_)) {
             self.open_chat(&slug, w, cx);
             return;
@@ -4489,6 +5015,31 @@ impl Workspace {
             action,
             ChatAction::Steer(..) | ChatAction::Queued(_, _, _, QueuedAction::Steer)
         );
+        if let ChatAction::Send(target, generation) = &action
+            && surface == ChatSurface::Main
+            && self.connection.is_none()
+            && !task.is_group_member()
+            && provider_available
+            && target == &slug
+            && self
+                .chats
+                .tasks
+                .get(&slug)
+                .is_some_and(|c| c.generation == *generation && c.core.phase.accepts_input())
+        {
+            let text = input.read(cx).value().to_string();
+            let current_bot = task.bot_id;
+            if let Some((consult_bot_id, question)) = self.match_bot_consult(&text, current_bot) {
+                self.chats.popup.close();
+                input.update(cx, |i, cx| i.set_value("", w, cx));
+                if self.ui_state.set_draft(&slug, "") {
+                    self.schedule_ui_state_save(cx);
+                }
+                self.start_bot_consult(&slug, consult_bot_id, question, w, cx);
+                cx.notify();
+                return;
+            }
+        }
         let chat = self.chats.tasks.entry(slug.clone()).or_default();
         match action {
             ChatAction::SetConfig(target, generation, id, value)
@@ -4566,6 +5117,15 @@ impl Workspace {
                     if chat.send_steer(Uuid::new_v4(), text, attachments, previews) {
                         attachments::keep(std::mem::take(&mut chat.draft_attachments));
                         chat.attachment_error = None;
+                        let scratch_dir = self
+                            .connection
+                            .is_none()
+                            .then_some(self.ui_state_dir.as_path());
+                        self.chats.scratch_notes.consume_staged_for_session(
+                            &self.view.library,
+                            &slug,
+                            scratch_dir,
+                        );
                         input.update(cx, |i, cx| i.set_value("", w, cx));
                         if self.ui_state.set_draft(&slug, "") {
                             self.ui_state_save_task = None;
@@ -4613,6 +5173,15 @@ impl Workspace {
                             if chat.queue_result(queues.replace(&slug, next)).is_some() {
                                 attachments::keep(std::mem::take(&mut chat.draft_attachments));
                                 chat.attachment_error = None;
+                                let scratch_dir = self
+                                    .connection
+                                    .is_none()
+                                    .then_some(self.ui_state_dir.as_path());
+                                self.chats.scratch_notes.consume_staged_for_session(
+                                    &self.view.library,
+                                    &slug,
+                                    scratch_dir,
+                                );
                                 input.update(cx, |i, cx| i.set_value("", w, cx));
                                 if self.ui_state.set_draft(&slug, "") {
                                     self.ui_state_save_task = None;
@@ -4683,6 +5252,15 @@ impl Workspace {
                         .detach();
                     }
                     input.update(cx, |i, cx| i.set_value("", w, cx));
+                    let scratch_dir = self
+                        .connection
+                        .is_none()
+                        .then_some(self.ui_state_dir.as_path());
+                    self.chats.scratch_notes.consume_staged_for_session(
+                        &self.view.library,
+                        &slug,
+                        scratch_dir,
+                    );
                     if self.ui_state.set_draft(&slug, "") {
                         self.ui_state_save_task = None;
                         let _ = self.ui_state.save(&self.ui_state_dir);
@@ -4807,6 +5385,42 @@ impl Workspace {
                             return;
                         }
                     }
+                    QueuedAction::MoveToScratchpad => {
+                        let eligible =
+                            queues
+                                .get(&slug)
+                                .and_then(|q| q.get(index))
+                                .is_some_and(|m| {
+                                    !m.notification
+                                        && m.attachments.is_empty()
+                                        && !m.text.trim().is_empty()
+                                });
+                        if eligible
+                            && let Some(scope) =
+                                ScratchNotesData::scope_for_session(&self.view.library, &slug)
+                            && let Some(message) = chat.queue_result(queues.remove(&slug, id))
+                        {
+                            if actively_viewed {
+                                chat.mark_error_read();
+                            }
+                            if self
+                                .chats
+                                .scratch_notes
+                                .data
+                                .add(&scope, &message.text, Some(&slug))
+                                .is_some()
+                            {
+                                self.save_scratch_notes();
+                                self.push_notice(
+                                    notices::NoticeLevel::Info,
+                                    t("Moved to scratchpad", "已转为随手记"),
+                                    cx,
+                                );
+                            }
+                            self.drive_notifications(w, cx);
+                            return;
+                        }
+                    }
                     QueuedAction::Remove => {
                         chat.queue_result(queues.remove(&slug, id));
                         if actively_viewed {
@@ -4919,6 +5533,7 @@ impl Workspace {
             return;
         };
         let delivery = delivery.into();
+        let is_previous_delivery = delivery.previous;
         let was_opening = chat.core.phase.is_opening();
         let cancelling = chat.core.phase == Phase::Cancelling;
         let effect = chat.apply_delivery(&delivery);
@@ -5061,17 +5676,20 @@ impl Workspace {
                 let bot = task
                     .and_then(|task| task.bot_id)
                     .and_then(|id| self.view.library.global_bot(id));
+                let member = self.view.library.group_member(slug);
                 let group_bot = bot.is_some() && task.is_some_and(Conversation::is_group_member);
+                let member_override = member.is_some_and(GroupMember::has_config_override);
                 let saved_mode = task
                     .filter(|_| !group_bot)
                     .and_then(|task| task.permission_mode.as_ref());
-                if (is_brand_new || group_bot)
+                if (is_brand_new || group_bot || member_override)
                     && let Some(agent) = agent
                 {
-                    chat.enqueue_defaults(
+                    chat.enqueue_defaults_for_member(
                         agent,
                         &self.settings.chat_defaults,
                         bot,
+                        member,
                         saved_mode.is_some(),
                     );
                     if chat.models.is_none() {
@@ -5159,6 +5777,9 @@ impl Workspace {
                         _ => None,
                     })
                     .flatten();
+                if !is_previous_delivery {
+                    chat.record_stream_chunk(&update, Instant::now());
+                }
                 chat.update(*update);
                 if let Some(id) = updated_tool_id {
                     chat.record_background_task_starts();
@@ -5662,22 +6283,24 @@ impl Workspace {
         let compact = surface.is_compact();
         let input_entity = self.chat_surface_input(surface);
         let chat = self.chats.tasks.get(&task.slug);
-        let queue = self
-            .chats
-            .queues
-            .as_ref()
-            .ok()
-            .and_then(|q| q.get(&task.slug));
+        let queue = self.chats.pending_messages(&task.slug);
+        self.mark_connected_read(window, cx);
         let phase = chat.map_or(&Phase::Offline, |chat| &chat.core.phase);
-        let busy = self.is_processing() || self.form.is_some();
+        let connected = self.connection.is_some();
+        let busy = self.is_processing() || self.form.is_some() || self.connected_chat_busy(cx);
         let provider_enabled = self.settings.provider_enabled(task.agent);
-        let provider_available = self.settings.can_use_provider(task.agent);
+        let provider_available = connected || self.settings.can_use_provider(task.agent);
         let provider_notice = if provider_enabled {
             t("Managing provider…", "正在管理供应商…")
         } else {
             t("Provider disabled", "供应商已停用")
         };
-        let send_ready = *phase == Phase::Idle && !busy && provider_available;
+        let send_ready = *phase == Phase::Idle
+            && !busy
+            && provider_available
+            && self
+                .connected_chat()
+                .is_none_or(|session| session.read(cx).snapshot.configurable);
         let input_enabled = !busy && provider_available && phase.accepts_input();
         let can_type = !busy && provider_available && phase.accepts_draft();
         let saved = task.acp.as_ref().or_else(|| {
@@ -5754,7 +6377,8 @@ impl Workspace {
                 Phase::Idle | Phase::Connecting | Phase::LoadingConfig | Phase::Offline
             )
             && (*phase != Phase::Offline || saved.is_none());
-        let can_switch_provider = task.can_configure()
+        let can_switch_provider = !connected
+            && task.can_configure()
             && empty_entries
             && queue.is_none()
             && self.form.is_none()
@@ -5915,8 +6539,10 @@ impl Workspace {
                 .on_click(
                     cx.listener(move |s, _, w, cx| s.click(Click::Chat(action.clone()), w, cx)),
                 );
+            let stash_btn = self.scratch_stash_button(task, surface, has_text, can_type, cx);
             row()
                 .gap_1()
+                .when_some(stash_btn, |d, btn| d.child(btn))
                 .when(running && has_payload, |d| {
                     d.child(
                         Button::new(surface.id("chat-stop"))
@@ -5957,13 +6583,9 @@ impl Workspace {
             window,
             cx,
         );
-        let floor_energy = transition(
-            SharedString::from(format!("chat-floor-energy-{}", task.slug)),
-            if phase.is_running() { 1.0_f32 } else { 0.0 },
-            Transition::new(Duration::from_millis(950)).easing(Easing::EaseInOut),
-            window,
-            cx,
-        );
+        let live_tokens_per_sec = chat.map_or(0.0, |c| c.live_tokens_per_sec(Instant::now()));
+        let (floor_energy, floor_pace) =
+            ambient_floor::floor_drive(phase.is_running(), live_tokens_per_sec);
         let floor_animate =
             !self.hidden_to_tray && !cx.reduce_motion() && window.is_window_active();
         let composer_ring = cx.theme().ring;
@@ -6192,9 +6814,10 @@ impl Workspace {
                                             )
                                         })),
                                 )
+                                .child(self.scratch_toolbar_button(task, surface, busy, cx))
                                 .child(div().w(px(1.)).h(px(16.)).mx_1().bg(surfaces.line))
                             })
-                            .child(self.session_extension_button(&task.slug, cx))
+                            .when(!connected, |d| d.child(self.session_extension_button(&task.slug, cx)))
                             .child(self.model_selector(
                                 task,
                                 chat,
@@ -6274,6 +6897,7 @@ impl Workspace {
                     viewport_h,
                     cx.theme().ring,
                     floor_energy,
+                    floor_pace,
                     cx.theme().is_dark(),
                     floor_animate,
                     window,
@@ -6286,8 +6910,10 @@ impl Workspace {
             .is_some();
         // Keep the Bot row's space stable while the session connects / loads config
         // (pills only toggle disabled), so the hero never jumps by a row.
-        let show_bot_capsule =
-            task.can_configure() && empty_entries && !self.view.library.global_bots.is_empty();
+        let show_bot_capsule = !connected
+            && task.can_configure()
+            && empty_entries
+            && !self.view.library.global_bots.is_empty();
         let hero_h = 136.0_f32
             + if active_bot_present { 26.0 } else { 0.0 }
             + if show_bot_capsule { 46.0 } else { 0.0 };
@@ -6325,7 +6951,7 @@ impl Workspace {
         let steady_dock = col()
             .w_full()
             .when_some(chat.and_then(|chat| chat.error.as_ref()), |d, error| {
-                if is_auth_error(error) {
+                if !connected && is_auth_error(error) {
                     let agent = task.agent;
                     let (logging_in, busy) = self.settings.provider_login_state(agent);
                     let wait_hint = if agent.uses_browser_login() {
@@ -6468,6 +7094,19 @@ impl Workspace {
                                 )),
                         )
                     })
+                    .when_some(
+                        self.scratch_notes_card(
+                            task,
+                            surface,
+                            chat,
+                            queue.is_some(),
+                            landing,
+                            can_type && *phase != Phase::Offline,
+                            window,
+                            cx,
+                        ),
+                        |d, card| d.child(div().w_full().flex_shrink_0().occlude().child(card)),
+                    )
                     .child(composer_box),
             );
         let measured_steady_dock = div()
@@ -6539,7 +7178,11 @@ impl Workspace {
                             segmented_toggle(("chat-hero-bot", i), selected, &surfaces, cx)
                                 .accessibility_label(bot.name.clone())
                                 .disabled(!can_configure || !self.settings.can_use_provider(bot.agent))
-                                .child(Icon::new(gpui::assets::IconName::Bot).xsmall())
+                                .child(crate::ui::bots::bot_pixel_avatar(
+                                    bot.resolved_avatar(),
+                                    px(14.),
+                                    px(4.),
+                                ))
                                 .child(bot.name.clone())
                                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                                 .on_change(move |_, event, window, cx| assign(event, window, cx))
@@ -6552,21 +7195,8 @@ impl Workspace {
                         .child(hint(t("As Bot", "以 Bot 身份"), cx).text_xs())
                         .child(segmented_toggles("chat-hero-bots", &surfaces).flex_wrap().justify_center().children(pills))
                 });
-                let hero_icon = if active_bot.is_some() {
-                    div()
-                        .size(px(38.))
-                        .rounded_xl()
-                        .bg(cx.theme().primary.opacity(0.12))
-                        .border_1()
-                        .border_color(cx.theme().primary.opacity(0.28))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(gpui::assets::IconName::Bot)
-                                .with_size(px(19.))
-                                .text_color(cx.theme().primary),
-                        )
+                let hero_icon = if let Some(bot) = active_bot {
+                    crate::ui::bots::bot_pixel_avatar(bot.resolved_avatar(), px(38.), px(12.))
                 } else {
                     div()
                         .size(px(38.))
@@ -6677,6 +7307,7 @@ impl Workspace {
                 .when_some(self.collaboration_origin(task, cx), |d, link| d.child(link))
                 .when(self.chats.search_open, |d| {
                     d.child(self.render_chat_search_bar(window, cx))
+                        .children(self.connected_chat().cloned())
                 })
             })
             .child(
@@ -6740,7 +7371,7 @@ impl Workspace {
                         .debug_selector(|| "question-panel-slot".into())
                         .child(card.panel(
                             chat.core.questions().len(),
-                            self.is_processing(),
+                            self.is_processing() || self.connected_chat_busy(cx),
                             &Surfaces::for_mode(self.settings.appearance.frosted_glass, cx),
                             cx,
                             move |s, action, w, cx| {
@@ -6804,20 +7435,21 @@ impl Workspace {
         let runtime_models = (!is_connecting)
             .then(|| chat.and_then(|chat| chat.models.as_ref()))
             .flatten();
-        let fallback_models = if !is_connecting && runtime_models.is_none() {
-            chat.and_then(|chat| {
-                fallback_model_config_for(
-                    &self.view.library,
-                    &self.settings.chat_defaults,
-                    &self.ui_state.known_models,
-                    &self.chats.provider_configs,
-                    task,
-                    chat,
-                )
-            })
-        } else {
-            None
-        };
+        let fallback_models =
+            if self.connection.is_none() && !is_connecting && runtime_models.is_none() {
+                chat.and_then(|chat| {
+                    fallback_model_config_for(
+                        &self.view.library,
+                        &self.settings.chat_defaults,
+                        &self.ui_state.known_models,
+                        &self.chats.provider_configs,
+                        task,
+                        chat,
+                    )
+                })
+            } else {
+                None
+            };
         let models = runtime_models.or(fallback_models.as_ref());
         let name = models
             .map(|m| m.current_name())
@@ -7035,8 +7667,10 @@ impl Workspace {
             || matches!(phase, Phase::Connecting | Phase::LoadingConfig);
         let is_switching_model =
             matches!(phase, Phase::SwitchingModel) || chat.is_some_and(|c| c.applying_default);
-        let provider_available = self.settings.can_use_provider(display_agent);
+        let provider_available =
+            self.connection.is_some() || self.settings.can_use_provider(display_agent);
         let can_select_model = *phase == Phase::Idle
+            && !self.connected_chat_busy(cx)
             && !self.is_processing()
             && self.form.is_none()
             && provider_available
@@ -7046,7 +7680,7 @@ impl Workspace {
         }
         let query = self.chats.model_search_input.read(cx).value().to_string();
         let runtime_models = chat.and_then(|c| c.models.as_ref());
-        let fallback_models = if runtime_models.is_none() {
+        let fallback_models = if self.connection.is_none() && runtime_models.is_none() {
             chat.and_then(|c| {
                 fallback_model_config_for(
                     &self.view.library,
@@ -7144,6 +7778,52 @@ impl Workspace {
             })
     }
 
+    pub(super) fn available_models_for_agent(
+        &self,
+        agent: Agent,
+    ) -> Vec<state_store::CachedModelChoice> {
+        let cached = self
+            .ui_state
+            .known_models
+            .get(settings::provider_config_key(agent));
+        for session in self
+            .view
+            .library
+            .sessions()
+            .filter(|s| !s.archived && s.agent == agent)
+        {
+            if let Some(chat) = self.chats.tasks.get(&session.slug)
+                && let Some(models) = chat.models.as_ref()
+                && !models.choices.is_empty()
+            {
+                let live_current = models.current.0.as_ref();
+                let live_has_speed = chat.speeds.is_some();
+                return models
+                    .choices
+                    .iter()
+                    .map(|choice| {
+                        let value = choice.value.0.to_string();
+                        let supports_fast = cached
+                            .and_then(|list| {
+                                list.iter()
+                                    .find(|m| m.value.eq_ignore_ascii_case(&value))
+                                    .and_then(|m| m.supports_fast)
+                            })
+                            .or_else(|| {
+                                (value.eq_ignore_ascii_case(live_current)).then_some(live_has_speed)
+                            });
+                        state_store::CachedModelChoice {
+                            value,
+                            name: choice.name.clone(),
+                            supports_fast,
+                        }
+                    })
+                    .collect();
+            }
+        }
+        cached.cloned().unwrap_or_default()
+    }
+
     fn render_model_search_empty(&self, query: &str, surfaces: &Surfaces) -> Div {
         let search_input = self.chats.model_search_input.clone();
         col()
@@ -7203,7 +7883,7 @@ impl Workspace {
         };
         let display_agent = switching_provider_target.unwrap_or(task.agent);
         let empty_entries = chat.is_none_or(|chat| chat.transcript.list.item_count() == 0);
-        let queue = self.chats.queues.as_ref().ok().and_then(|q| q.get(slug));
+        let queue = self.chats.pending_messages(slug);
         let saved = task.acp.as_ref().or_else(|| {
             chat.and_then(|chat| {
                 chat.session
@@ -7211,7 +7891,8 @@ impl Workspace {
                     .filter(|_| chat.restore != Some(acp::Restore::Unavailable))
             })
         });
-        let can_switch_provider = task.can_configure()
+        let can_switch_provider = self.connection.is_none()
+            && task.can_configure()
             && empty_entries
             && queue.is_none()
             && self.form.is_none()
@@ -7229,27 +7910,30 @@ impl Workspace {
             || matches!(phase, Phase::Connecting | Phase::LoadingConfig);
         let is_switching_model =
             matches!(phase, Phase::SwitchingModel) || chat.is_some_and(|c| c.applying_default);
-        let provider_available = self.settings.can_use_provider(display_agent);
+        let provider_available =
+            self.connection.is_some() || self.settings.can_use_provider(display_agent);
 
         let runtime_models = (!is_connecting)
             .then(|| chat.and_then(|chat| chat.models.as_ref()))
             .flatten();
-        let fallback_models = if !is_connecting && runtime_models.is_none() {
-            chat.and_then(|chat| {
-                fallback_model_config_for(
-                    &self.view.library,
-                    &self.settings.chat_defaults,
-                    &self.ui_state.known_models,
-                    &self.chats.provider_configs,
-                    task,
-                    chat,
-                )
-            })
-        } else {
-            None
-        };
+        let fallback_models =
+            if self.connection.is_none() && !is_connecting && runtime_models.is_none() {
+                chat.and_then(|chat| {
+                    fallback_model_config_for(
+                        &self.view.library,
+                        &self.settings.chat_defaults,
+                        &self.ui_state.known_models,
+                        &self.chats.provider_configs,
+                        task,
+                        chat,
+                    )
+                })
+            } else {
+                None
+            };
         let models = runtime_models.or(fallback_models.as_ref());
         let can_select_model = *phase == Phase::Idle
+            && !self.connected_chat_busy(cx)
             && !self.is_processing()
             && self.form.is_none()
             && provider_available
@@ -8214,7 +8898,7 @@ impl Workspace {
                     permission.token,
                     option.option_id.clone(),
                 )),
-                self.is_processing(),
+                self.is_processing() || self.connected_chat_busy(cx),
                 cx,
             )
         });
@@ -9094,7 +9778,7 @@ impl Workspace {
             .as_ref()
             .map(|trigger| trigger.kind)
         {
-            Some(composer::TriggerKind::Slash) if !slash_open => {
+            Some(composer::TriggerKind::Slash) if !slash_open && self.connection.is_none() => {
                 use yi_engine::extensions::Extensions;
                 let slug = self
                     .chat_surface_task(surface)
@@ -9115,6 +9799,9 @@ impl Workspace {
     }
 
     fn ensure_workspace_file_index(&mut self, cx: &mut Context<Self>) {
+        if self.connection.is_some() {
+            return;
+        }
         let Some(dir) = self.view.work_dir.clone() else {
             return;
         };
@@ -9160,16 +9847,47 @@ impl Workspace {
             ));
         }
         if trigger.kind == composer::TriggerKind::Mention {
-            if trigger.query.is_empty() {
-                return references::categories();
+            let mut consult_items: Vec<references::Row> = Vec::new();
+            if surface == ChatSurface::Main
+                && self.connection.is_none()
+                && let Some(task) = self.chat_surface_task(surface)
+                && !task.is_group_member()
+            {
+                let q = trigger.query.to_lowercase();
+                for bot in &self.view.library.global_bots {
+                    if task.bot_id == Some(bot.id) {
+                        continue;
+                    }
+                    if q.is_empty() || bot.name.to_lowercase().contains(&q) {
+                        consult_items.push(references::Row::Ready(PopupItem {
+                            label: format!("@{}", bot.name),
+                            detail: t(
+                                "Ad-hoc consult in side panel (stays 1v1)",
+                                "在右侧唤起即席会诊（保持当前单聊）",
+                            )
+                            .into(),
+                            badge: Some(t("Consult", "即席会诊")),
+                            icon: gpui::assets::IconName::Bot,
+                            action: PopupAction::Insert(format!("@{} ", bot.name)),
+                        }));
+                    }
+                }
             }
-            return self
-                .chats
-                .popup
-                .references
-                .as_ref()
-                .map(|c| c.matches.clone())
-                .unwrap_or_default();
+            let base: std::rc::Rc<[references::Row]> = if trigger.query.is_empty() {
+                references::categories(self)
+            } else {
+                self.chats
+                    .popup
+                    .references
+                    .as_ref()
+                    .map(|c| c.matches.clone())
+                    .unwrap_or_default()
+            };
+            if consult_items.is_empty() {
+                return base;
+            }
+            consult_items.extend(base.iter().cloned());
+            return consult_items.into();
         }
         let Some(task) = self.chat_surface_task(surface) else {
             return Default::default();
@@ -9178,13 +9896,26 @@ impl Workspace {
             let Some(chat) = self.chats.tasks.get(&task.slug) else {
                 return Default::default();
             };
-            return ready(composer::build_slash_items(
+            let mut items = composer::build_slash_items(
                 &trigger.query,
                 task.agent,
                 self.view.is_git,
                 &chat.available_commands,
                 &chat.workbench_skills,
-            ));
+            );
+            if self.connection.is_some() {
+                items.retain(|item| {
+                    !matches!(
+                        item.action,
+                        PopupAction::Local(
+                            LocalCommand::OpenFiles
+                                | LocalCommand::OpenTerminal
+                                | LocalCommand::OpenReview
+                        )
+                    )
+                });
+            }
+            return ready(items);
         }
         let workspace = self.view.library.workspace();
         let siblings: Vec<&Conversation> = workspace
@@ -10133,10 +10864,7 @@ mod unread_tests {
         )?;
 
         let member_slug = GroupMember::new_slug();
-        let member = GroupMember {
-            slug: member_slug.clone(),
-            name: "成员A".into(),
-        };
+        let member = GroupMember::new(member_slug.clone(), "成员A".into());
         let member_session =
             Conversation::group_member(member_slug, member.name.clone(), Agent::CodexChat, None);
         let group_id = Uuid::new_v4();
@@ -10275,14 +11003,8 @@ mod unread_tests {
             SessionLaunch::Regular { activate: false },
         )?;
 
-        let member_unread = GroupMember {
-            slug: GroupMember::new_slug(),
-            name: "成员未读".into(),
-        };
-        let member_running = GroupMember {
-            slug: GroupMember::new_slug(),
-            name: "成员运行".into(),
-        };
+        let member_unread = GroupMember::new(GroupMember::new_slug(), "成员未读".into());
+        let member_running = GroupMember::new(GroupMember::new_slug(), "成员运行".into());
         let group_id = Uuid::new_v4();
         store.save_group(
             &ws0,
@@ -10717,6 +11439,7 @@ mod unread_tests {
                 fast: Some(true),
                 ..Default::default()
             },
+            avatar: None,
         };
         let mut chat = Chat::default();
         chat.enqueue_defaults(bot.agent, &defaults, Some(&bot), false);
@@ -10764,6 +11487,7 @@ mod unread_tests {
                     model: Some("gemini-4-neon".into()),
                     ..Default::default()
                 },
+                avatar: None,
             })
             .unwrap();
         let global_bot_id = Uuid::new_v4();
@@ -10774,6 +11498,7 @@ mod unread_tests {
                 agent: Agent::AntigravityChat,
                 prompt: "协助专利审查".into(),
                 defaults: BotDefaults::default(),
+                avatar: None,
             })
             .unwrap();
 
@@ -11012,6 +11737,7 @@ mod unread_tests {
                 agent,
                 prompt: "描述图片".into(),
                 defaults: Default::default(),
+                avatar: None,
             })
             .unwrap();
         let slug = "bot-origin";
@@ -11195,6 +11921,7 @@ mod unread_tests {
                     ReplyTiming {
                         completed_at_ms: chrono::Utc::now().timestamp_millis(),
                         elapsed: Duration::from_secs(1),
+                        avg_tokens_per_sec: None,
                     },
                 ));
                 let replies = &ws.chats.tasks[slug].core.replies;
@@ -14064,6 +14791,7 @@ mod unread_tests {
             agent: Agent::CodexChat,
             prompt: String::new(),
             defaults: BotDefaults::default(),
+            avatar: None,
         };
         library.global_bots.push(bot.clone());
         let work_dir = library.directory().map(std::path::Path::to_path_buf);
@@ -14106,6 +14834,9 @@ mod unread_tests {
         let nickname = cx
             .debug_bounds("group-editor-nickname-0")
             .expect("group member nickname input bounds");
+        let config = cx
+            .debug_bounds("group-editor-config-0")
+            .expect("group member config picker bounds");
         let remove = cx
             .debug_bounds("group-editor-remove-0")
             .expect("group member remove button bounds");
@@ -14114,6 +14845,7 @@ mod unread_tests {
             ("name_input", f32::from(name.size.height)),
             ("host_picker", f32::from(host.size.height)),
             ("nickname_input", f32::from(nickname.size.height)),
+            ("config_picker", f32::from(config.size.height)),
             ("remove_btn", f32::from(remove.size.height)),
         ];
         for (label, h) in heights {
@@ -14121,6 +14853,116 @@ mod unread_tests {
                 (h - 36.0).abs() <= 0.5,
                 "{label} height should match ACTION_HEIGHT (36px), got {h:.1}px (all={heights:?})"
             );
+        }
+    }
+
+    #[gpui::test]
+    fn group_editor_supports_native_agents_and_session_upgrade_prefill(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::Workspace;
+        use crate::{
+            store::{Bot, BotDefaults, SessionLaunch},
+            workspace::Command,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let mut store = Store::open(data).unwrap();
+        let bot = Bot {
+            id: Uuid::new_v4(),
+            name: "Reviewer".into(),
+            agent: Agent::AntigravityChat,
+            prompt: "Review carefully".into(),
+            defaults: BotDefaults::default(),
+            avatar: None,
+        };
+        store.save_global_bot(bot.clone()).unwrap();
+        store
+            .create_session(
+                "scratch",
+                "solo-1".into(),
+                "Solo Task".into(),
+                Agent::CodexChat,
+                SessionLaunch::Active,
+            )
+            .unwrap();
+        let library = store.library.clone();
+        let work_dir = library.directory().map(std::path::Path::to_path_buf);
+        let unavailable_dir = temp.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut ws = Workspace::new(unavailable_dir, w, cx);
+            ws.error = None;
+            ws.tx = Some(tx);
+            ws.view.library = library;
+            ws.view.work_dir = work_dir;
+            ws
+        });
+
+        // 1. Adding a native agent without requiring a global Bot saves a valid group,
+        // including per-member model / thought effort / fast overrides.
+        workspace.update_in(cx, |ws, w, cx| {
+            ws.form = Some(crate::ui::Form::GroupEditor(None));
+            ws.begin_group_editor_in("scratch".into(), None, w, cx);
+            ws.group_editor.add_agent(Agent::CodexChat, w, cx);
+            ws.group_editor.set_member_config_for_test(
+                0,
+                Some("gpt-5.4".into()),
+                crate::store::DefaultThoughtLevel::High,
+                Some(true),
+            );
+            ws.group_editor.name_set_for_test("原生协作群", w, cx);
+            ws.save_group_editor(cx);
+        });
+        match rx.try_recv().expect("should emit SaveGroup for native agent") {
+            Command::SaveGroup(ws_id, group, additions) => {
+                assert_eq!(ws_id, "scratch");
+                assert_eq!(group.members.len(), 1);
+                assert_eq!(group.members[0].model.as_deref(), Some("gpt-5.4"));
+                assert_eq!(
+                    group.members[0].effort,
+                    crate::store::DefaultThoughtLevel::High
+                );
+                assert_eq!(group.members[0].fast, Some(true));
+                assert_eq!(additions.len(), 1);
+                assert_eq!(additions[0].agent, Agent::CodexChat);
+                assert!(additions[0].bot_id.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        workspace.update(cx, |ws, _| ws.pending_command = None);
+
+        // 2. Upgrading a 1v1 session prefills its agent as host and appends extra_bot.
+        workspace.update_in(cx, |ws, w, cx| {
+            ws.begin_upgrade_session_to_group("solo-1", Some(bot.id), w, cx);
+        });
+        workspace.read_with(cx, |ws, _| {
+            assert!(matches!(ws.form, Some(crate::ui::Form::GroupEditor(None))));
+            assert_eq!(
+                ws.group_editor.upgrade_from_slug.as_deref(),
+                Some("solo-1")
+            );
+        });
+        workspace.update_in(cx, |ws, _, cx| {
+            ws.save_group_editor(cx);
+        });
+        match rx.try_recv().expect("should emit SaveGroup for upgrade") {
+            Command::SaveGroup(ws_id, group, additions) => {
+                assert_eq!(ws_id, "scratch");
+                assert_eq!(group.members.len(), 2);
+                assert_eq!(group.host.as_deref(), Some(group.members[0].slug.as_str()));
+                assert_eq!(additions.len(), 2);
+                assert!(additions[0].bot_id.is_none());
+                assert_eq!(additions[1].bot_id, Some(bot.id));
+            }
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 }

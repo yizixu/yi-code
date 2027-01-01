@@ -190,6 +190,8 @@ pub struct BotDefaults {
     pub extensions: ExtensionSelection,
 }
 
+pub use crate::bot_avatar::BotAvatar;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bot {
     pub id: Uuid,
@@ -198,6 +200,24 @@ pub struct Bot {
     pub prompt: String,
     #[serde(default)]
     pub defaults: BotDefaults,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<BotAvatar>,
+}
+
+impl Bot {
+    pub fn resolved_avatar(&self) -> BotAvatar {
+        self.avatar
+            .map(BotAvatar::sanitized)
+            .unwrap_or_else(|| BotAvatar::from_uuid(self.id))
+    }
+
+    pub fn runtime_config_eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.agent == other.agent
+            && self.prompt == other.prompt
+            && self.defaults == other.defaults
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,7 +264,7 @@ impl WorkArea {
         self.sessions.iter().filter(|session| session.is_open_tab())
     }
 
-    fn restore_selection(&mut self, previous_slug: Option<String>) {
+    pub(crate) fn restore_selection(&mut self, previous_slug: Option<String>) {
         self.selected = previous_slug
             .and_then(|slug| {
                 self.sessions
@@ -1333,9 +1353,10 @@ impl Store {
             .map(str::trim)
             .filter(|model| !model.is_empty())
             .map(str::to_owned);
+        bot.avatar = bot.avatar.map(BotAvatar::sanitized);
         if lib
             .global_bot(bot.id)
-            .is_some_and(|previous| previous != &bot)
+            .is_some_and(|previous| !previous.runtime_config_eq(&bot))
         {
             for member in lib
                 .projects
@@ -1855,7 +1876,7 @@ impl Store {
     }
 }
 
-fn next_open_selection(
+pub(crate) fn next_open_selection(
     sessions: &[Conversation],
     closed_index: usize,
     avoid: &std::collections::HashSet<String>,

@@ -642,6 +642,7 @@ pub fn add_account_default(
     data_dir: &Path,
     current_status: Option<&Status>,
 ) -> Result<AddAccountOutcome> {
+    providers::invalidate_probe_cache(crate::agent::Agent::AntigravityChat);
     yi_engine::acp::mux::shutdown(data_dir);
     let vault = WindowsCredentialVault;
     let marker = default_session_marker_path()?;
@@ -666,6 +667,7 @@ pub fn switch_to_account_default(
     target_id: Uuid,
     current_email: Option<&str>,
 ) -> Result<SwitchAccountOutcome> {
+    providers::invalidate_probe_cache(crate::agent::Agent::AntigravityChat);
     yi_engine::acp::mux::shutdown(data_dir);
     let vault = WindowsCredentialVault;
     let marker = default_session_marker_path()?;
@@ -681,6 +683,7 @@ pub fn switch_to_account_default(
 }
 
 pub fn remove_account_default(data_dir: &Path, target_id: Uuid) -> Result<AccountPool> {
+    providers::invalidate_probe_cache(crate::agent::Agent::AntigravityChat);
     let vault = WindowsCredentialVault;
     remove_account_with(data_dir, &vault, target_id)
 }

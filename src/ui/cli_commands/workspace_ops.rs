@@ -183,6 +183,7 @@ impl Workspace {
             cli::PanelName::Terminal => SideTab::Terminal,
             cli::PanelName::SideChat => SideTab::SideChat,
             cli::PanelName::Browser => SideTab::Browser,
+            cli::PanelName::SystemFlow => SideTab::SystemFlow,
         };
         ensure!(
             tab.can_open(&self.view),
@@ -201,6 +202,253 @@ impl Workspace {
             cx,
         );
         Ok(json!({"applied": true}))
+    }
+
+    pub(super) fn handle_cli_flow(
+        &mut self,
+        action: cli::Flow,
+        sender: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Outcome> {
+        use yi_engine::flowchart;
+        let workspace_filter = match &action {
+            cli::Flow::Read { workspace, .. }
+            | cli::Flow::Write { workspace, .. }
+            | cli::Flow::Select { workspace, .. }
+            | cli::Flow::Delete { workspace, .. }
+            | cli::Flow::Baseline { workspace } => workspace.as_deref(),
+        };
+        let (workspace_id, raw_dir) =
+            flowchart::resolve_flow_workspace(&self.view.library, workspace_filter, sender)?;
+        let (dir, is_active) =
+            terminal_pane::resolve_terminal_dir(raw_dir, self.view.work_dir.as_deref());
+        let flow_dir = flowchart::flowcharts_dir(&self.ui_state_dir);
+        let filename = flowchart::flowchart_file_name(&dir);
+        let path = flow_dir.join(&filename);
+        let existing_panel = if is_active {
+            self.panels.flow.clone()
+        } else {
+            self.inactive_panels
+                .get(&Some(dir.clone()))
+                .and_then(|panels| panels.flow.clone())
+        };
+        let can_open_ui = is_active && self.connection.is_none();
+
+        let mut value = match action {
+            cli::Flow::Read {
+                page, changes_only, ..
+            } => {
+                let (mut snap, preview_pending) = if let Some(panel) = existing_panel {
+                    panel.update(cx, |panel, cx| {
+                        let flushed = panel.flush_live_edit(cx);
+                        let doc = if panel.has_load_error() {
+                            None
+                        } else {
+                            Some(panel.document_snapshot())
+                        };
+                        let preview_pending = panel.has_preview();
+                        let mut snap = flowchart::Document::snapshot_json(
+                            doc.as_ref().map(|(d, demo)| (d, *demo)),
+                            &workspace_id,
+                            page.as_deref(),
+                            changes_only,
+                        )?;
+                        if let Some(obj) = snap.as_object_mut() {
+                            obj.insert("live_edit_flushed".into(), json!(flushed));
+                        }
+                        Ok::<_, anyhow::Error>((snap, preview_pending))
+                    })?
+                } else {
+                    let doc = flowchart::Document::load(&path)?;
+                    let snap = flowchart::Document::snapshot_json(
+                        doc.as_ref().map(|d| (d, false)),
+                        &workspace_id,
+                        page.as_deref(),
+                        changes_only,
+                    )?;
+                    (snap, false)
+                };
+                if let Some(obj) = snap.as_object_mut() {
+                    obj.insert(
+                        "panel_open".into(),
+                        json!(
+                            is_active
+                                && self.panels.open
+                                && self.active_side_tab() == Some(SideTab::SystemFlow)
+                        ),
+                    );
+                    obj.insert("preview_pending".into(), json!(preview_pending));
+                }
+                snap
+            }
+            cli::Flow::Write {
+                name,
+                source,
+                text,
+                replace,
+                no_open,
+                ..
+            } => {
+                let raw = text.unwrap_or_default();
+                let pages = flowchart::parse_flow_input(&raw, name.as_deref(), source.as_deref())?;
+                let should_open = can_open_ui && !no_open;
+                if should_open {
+                    // Do not steal focus from the user's active chat input while AI runs.
+                    self.panels.select(SideTab::SystemFlow);
+                    self.set_right_open(true, window, cx);
+                    self.ensure_flow_panel(window, cx);
+                }
+                let target_panel = if is_active {
+                    self.panels.flow.clone()
+                } else {
+                    existing_panel
+                };
+                let mut snap = if let Some(panel) = target_panel {
+                    panel.update(cx, |panel, cx| {
+                        panel.apply_cli_write(pages, replace, window, cx)?;
+                        let (doc, demo) = panel.document_snapshot();
+                        flowchart::Document::snapshot_json(
+                            Some((&doc, demo)),
+                            &workspace_id,
+                            None,
+                            false,
+                        )
+                    })?
+                } else {
+                    let mut doc =
+                        flowchart::Document::load(&path)?.unwrap_or_else(|| flowchart::Document {
+                            pages: Vec::new(),
+                            active: 0,
+                            baseline_pages: Vec::new(),
+                        });
+                    doc.apply_write(false, pages, replace);
+                    doc.save(&flow_dir, &filename)?;
+                    flowchart::Document::snapshot_json(
+                        Some((&doc, false)),
+                        &workspace_id,
+                        None,
+                        false,
+                    )?
+                };
+                if let Some(obj) = snap.as_object_mut() {
+                    obj.insert("panel_opened".into(), json!(should_open));
+                }
+                snap
+            }
+            cli::Flow::Select { page, .. } => {
+                let should_open = can_open_ui;
+                if should_open {
+                    self.panels.select(SideTab::SystemFlow);
+                    self.set_right_open(true, window, cx);
+                    self.ensure_flow_panel(window, cx);
+                }
+                let target_panel = if is_active {
+                    self.panels.flow.clone()
+                } else {
+                    existing_panel
+                };
+                let mut snap = if let Some(panel) = target_panel {
+                    panel.update(cx, |panel, cx| {
+                        if let Some(target) = page.as_deref() {
+                            panel.apply_cli_select(target, window, cx)?;
+                        }
+                        let (doc, demo) = panel.document_snapshot();
+                        flowchart::Document::snapshot_json(
+                            Some((&doc, demo)),
+                            &workspace_id,
+                            None,
+                            false,
+                        )
+                    })?
+                } else {
+                    let mut doc = flowchart::Document::load(&path)?.context(t(
+                        "No saved flowchart for this workspace",
+                        "当前工作区暂无已保存的流程图",
+                    ))?;
+                    if let Some(target) = page.as_deref() {
+                        doc.select_page(target)?;
+                        doc.save(&flow_dir, &filename)?;
+                    }
+                    flowchart::Document::snapshot_json(
+                        Some((&doc, false)),
+                        &workspace_id,
+                        None,
+                        false,
+                    )?
+                };
+                if let Some(obj) = snap.as_object_mut() {
+                    obj.insert("panel_opened".into(), json!(should_open));
+                }
+                snap
+            }
+            cli::Flow::Delete { page, all, .. } => {
+                if let Some(panel) = existing_panel {
+                    panel.update(cx, |panel, cx| {
+                        panel.apply_cli_delete(page.as_deref(), all, window, cx)
+                    })?
+                } else if let Some(mut doc) = flowchart::Document::load(&path)? {
+                    let remaining = doc.delete_page(page.as_deref(), all)?;
+                    if remaining {
+                        doc.save(&flow_dir, &filename)?;
+                        json!({
+                            "workspace_id": workspace_id,
+                            "deleted": true,
+                            "remaining": doc.pages.len(),
+                            "active_page": doc.page().name,
+                            "panel_opened": false,
+                        })
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                        json!({
+                            "workspace_id": workspace_id,
+                            "deleted": true,
+                            "remaining": 0,
+                            "panel_opened": false,
+                        })
+                    }
+                } else {
+                    json!({
+                        "workspace_id": workspace_id,
+                        "deleted": false,
+                        "remaining": 0,
+                        "panel_opened": false,
+                    })
+                }
+            }
+            cli::Flow::Baseline { .. } => {
+                if let Some(panel) = existing_panel {
+                    panel.update(cx, |panel, cx| {
+                        panel.apply_cli_baseline(cx)?;
+                        let (doc, demo) = panel.document_snapshot();
+                        flowchart::Document::snapshot_json(
+                            Some((&doc, demo)),
+                            &workspace_id,
+                            None,
+                            false,
+                        )
+                    })?
+                } else {
+                    let mut doc = flowchart::Document::load(&path)?.context(t(
+                        "No saved flowchart for this workspace",
+                        "当前工作区暂无已保存的流程图",
+                    ))?;
+                    doc.accept_baseline();
+                    doc.save(&flow_dir, &filename)?;
+                    flowchart::Document::snapshot_json(
+                        Some((&doc, false)),
+                        &workspace_id,
+                        None,
+                        false,
+                    )?
+                }
+            }
+        };
+        if let Some(obj) = value.as_object_mut() {
+            obj.entry("workspace_id").or_insert(json!(workspace_id));
+        }
+        cx.notify();
+        Ok(Outcome::Now(value))
     }
 
     pub(super) fn handle_cli_editor(

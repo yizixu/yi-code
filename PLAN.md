@@ -33,7 +33,7 @@
 | 9.3（Windows 本地通过） | 独立客户端示例 | Python 只读客户端可显示完整快照，断线重连，归档后退出 |
 | 10.1（Windows 本地通过） | 依赖边界与去重 | 工作区后端、脚本与 Git 操作移入 yi-engine，单独构建引擎并验证依赖树 |
 | 10.2（本地通过，跨平台由 CI 验证） | 集成验收 | Windows 双宿主、双程序发行构建和本地更新，Linux 会话测试，macOS 引擎测试与 CLI、MCP 冒烟，多读端持续验收 |
-| 11.1（Windows 多进程与手机 Web 通过） | 多台电脑与手机共用可自托管的 WSS 中继和主机引擎 | 一次性配对、角色与工作区授权、撤销、跨主机项目归组、附件与已读同步、断线只读、按游标补齐订阅及写入投递次数 |
+| 11.1（Windows 多进程与手机 Web 通过） | 多台电脑与手机共用可自托管的 WSS 中继和主机引擎 | 一次性配对、角色与工作区授权、撤销、原窗口切换机器、草稿隔离、附件与已读同步、断线只读、按游标补齐订阅及写入投递次数 |
 | 11.2（Windows 多进程通过） | CLI 和 MCP 跨机派单 | 校验目标主机与工具组权限，验证智能体、Bot、回执和计划调度，执行前重新检查 Bot 挂载 |
 
 ## 前端与引擎边界
@@ -58,11 +58,11 @@
 
 双向交接验收使用 `--schedule-handoff`。桌面自动触发会话并派发普通助手和 Bot，无窗口宿主接回后收齐批次并自动触发群聊，再交回桌面完成顺序讨论。脚本检查 Worker 对应的模拟 ACP 进程、执行 ID、成员发言顺序、汇总次数和助手归档结果。
 
-[yi-engine](crates/engine/Cargo.toml) 独立生成 `yi`，提供 `serve`、CLI、MCP 和会话 Worker。[桌面程序](src/main.rs) 负责 GPUI、终端 Worker 和独立观察窗口。Windows 按源程序分别保留会话与终端的 Worker 副本。`yi-code --connect [会话ID]` 复用桌面主窗口、聊天记录虚拟列表、Markdown 渲染缓存和输入框样式。客户端用 `call_connected` 发命令，用 `watch_connected` 接收快照，切换会话时释放旧订阅。客户端通过 `catalog` 获取工作区和智能体，按 `workspace_id` 展示会话。新建、[发送附件](src/ui/session_view/composer.rs)和[检索历史](src/ui/session_view/history.rs)分别调用 `session new`、`session send` 和 `session read`。常驻引擎持有 Store、队列及 Worker。直接启动完整工作台时由桌面接管数据目录。
+[yi-engine](crates/engine/Cargo.toml) 独立生成 `yi`，提供 `serve`、CLI、MCP 和会话 Worker。[桌面程序](src/main.rs) 负责 GPUI、终端 Worker 和独立观察窗口。Windows 按源程序分别保留会话与终端的 Worker 副本。`yi-code --connect [会话ID]` 和从标题栏切换机器都使用同一个 `Workspace` 渲染项目树、会话标签、消息和输入框。客户端用 `call_connected` 发命令，用 `watch_connected` 接收快照，切换会话时释放旧订阅。新建、[发送附件](src/ui/acp_chat/connected.rs)和[检索历史](src/ui/session_view/history.rs)分别调用 `session new`、`session send` 和 `session read`。常驻引擎持有 Store、队列及 Worker。直接启动完整工作台时由桌面接管数据目录。
 
 [配置菜单](src/ui/session_view/config.rs) 根据 `session watch` 的 `config_revision` 按需调用 `session show`，只在宿主允许修改时通过 `session config` 回写。版本号在宿主进程内有效。重连时重新读取当前会话的选项，流式消息共用已读取的目录。
 
-[主聊天侧栏](src/ui/session_view/connected/sessions.rs) 通过 `session archive` 和 `session restore` 操作选中的会话。打开归档列表时才请求 `session list --archived`，按工作区和 `status` 分组。客户端检查本地草稿，宿主核对待办和队列。归档成功以回执中的会话 ID 为准。
+[引擎目录](crates/engine/src/cli/desktop.rs) 将 `catalog` 和 `session list --archived` 的结果映射为工作台使用的 `View` 和 `Library`。[工作台侧栏](src/ui/navigation.rs) 通过 `session archive` 和 `session restore` 操作选中的会话。客户端检查本地草稿，宿主核对待办和队列。归档成功以回执中的会话 ID 为准。
 
 [工作区后端](crates/engine/src/workspace.rs)在引擎包中管理工作目录和 Git 快照。桌面和独立宿主共用[工作区命令](crates/engine/src/workspace/commands.rs)、[脚本管理](crates/engine/src/workspace/scripts.rs)、[群成员规则](crates/engine/src/group_history/management.rs)及[调度管理](crates/engine/src/schedule_commands.rs)。桌面负责窗口、剪贴板、终端交互、供应商登录与安装确认。前端可通过 [catalog 和订阅协议](README.md#独立客户端和宿主能力)识别当前宿主支持的操作。
 
@@ -70,7 +70,7 @@
 
 桌面与 CLI 通过 `yi_engine::cli::Client` 按已配对主机的稳定 ID 或无冲突名称选定目标。电脑和手机凭 120 秒的一次性链接或二维码配对。主机与客户端通过 `Noise_IK_25519_ChaChaPoly_BLAKE2s` 建立端到端加密通道。主机按设备公钥执行角色、工作区与撤销检查。每个数据目录由在线的单写引擎持有 Store、队列和 Worker。[连接实现](crates/engine/src/cli/cloud.rs) · [操作步骤](README.md#多机同步)
 
-`yi-code --connect` 的侧栏跨主机归组项目。客户端按主机持久化有界快照，断线时先切换到只读，重连后通过订阅按游标补齐增量。消息、审批与队列沿用 `session watch`。断线前的写入不会自动重放，回执丢失时由调用方查询主机确认投递结果。[多主机侧栏](src/ui/session_view/connected/hosts.rs) · [快照缓存](crates/engine/src/cli/cloud/cache.rs) · [订阅协议](crates/session/src/watch.rs)
+标题栏按主机 ID 切换机器，原窗口只显示当前机器的项目和会话。切走时释放目录和会话订阅，每台电脑分别保留选中项和草稿。客户端按主机持久化有界快照，断线时先切换到只读，重连后通过订阅按游标补齐增量。消息、审批与队列沿用 `session watch`。回执丢失时由调用方查询主机确认投递结果，避免重复写入。[机器切换](src/ui/machines.rs) · [快照缓存](crates/engine/src/cli/cloud/cache.rs) · [订阅协议](crates/session/src/watch.rs)
 
 Node.js 24 单实例在内存中按主机公钥维护出站 WSS 注册，转发加密帧，并同源提供 NSH Web 静态文件。仅共享主机读取 `relay.json`，以部署令牌连接 `/v2/host` 和 `/v2/channel`。云端配置令牌摘要，电脑和手机使用 `/v2/client` 配对及连接，无需部署令牌。新旧协议互斥，升级后重新配对。[中继实现](cloud/server.mjs) · [部署说明](cloud/README.md)
 

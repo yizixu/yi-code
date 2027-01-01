@@ -826,6 +826,10 @@ impl Workspace {
     }
 
     fn open_settings(&mut self, page: Option<Page>, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(owner) = self.machine_owner() {
+            let _ = owner.update(cx, |root, cx| root.open_settings(page, w, cx));
+            return;
+        }
         if let Some(page) = page {
             self.settings.page = page;
         }
@@ -857,6 +861,10 @@ impl Workspace {
         self.open_settings(None, w, cx);
     }
 
+    pub(super) fn open_sync_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(Some(Page::Sync), w, cx);
+    }
+
     pub(super) fn open_providers_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(Some(Page::Providers), w, cx);
     }
@@ -882,6 +890,7 @@ impl Workspace {
         self.close_provider_terminal(true, None, cx);
         self.browser.open_overlays.clear();
         self.settings.open = false;
+        self.refresh_machines(w, cx);
         self.settings
             .previous_focus
             .take()
@@ -964,7 +973,7 @@ impl Workspace {
                     .gap(px(PANEL_GAP))
                     .child(
                         effects::glass_pane(
-                            col().w(px(204.)).flex_shrink_0(),
+                            col().w(rems(15.)).flex_shrink_0(),
                             "pane-frost-settings-nav",
                             surfaces.sidebar,
                             &surfaces,
@@ -1026,9 +1035,10 @@ impl Workspace {
                                     .child(
                                         row()
                                             .flex_1()
+                                            .min_w_0()
                                             .justify_between()
                                             .gap_2()
-                                            .child(div().flex_1().child(name))
+                                            .child(div().flex_1().min_w_0().truncate().child(name))
                                             .when(
                                                 (page == Page::About
                                                     && self.has_available_update())

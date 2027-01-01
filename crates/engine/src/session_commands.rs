@@ -40,6 +40,7 @@ fn workspace_value_with_key(
 ) -> Value {
     json!({"id": workspace.id, "name": workspace.name, "project": dunce::simplified(&project.dir),
         "project_name": project.name(), "project_key": project_key,
+        "selected_session_id": workspace.session().map(|task| &task.slug),
         "directory": dunce::simplified(workspace.directory(project)), "worktree": workspace.worktree.as_deref().map(dunce::simplified),
         "scratch": project.scratch, "sessions": workspace.sessions.len().saturating_sub(workspace.groups.iter().map(|group|group.members.len()).sum()),"groups":workspace.groups.len()})
 }
@@ -152,6 +153,7 @@ impl SessionInfo<'_> {
         let core = self.live.as_ref().map(|chat| chat.core);
         let mut result = json!({
             "id": task.slug, "name": task.name, "workspace_id": workspace,
+            "bot_id": task.bot_id,
             "helper_for": task.helper_for,
             "allow_delegation": task.allow_delegation,
             "side_chat": task.side_chat,
@@ -355,6 +357,9 @@ pub fn list_snapshot<'a>(
     let mut revision = DefaultHasher::new();
     if matches!(scope, ListScope::All) {
         Agent::ALL.map(provider_available).hash(&mut revision);
+        for bot in &library.global_bots {
+            (bot.id, &bot.name, bot.agent).hash(&mut revision);
+        }
     }
     let mut found = false;
     for project in &library.projects {
@@ -404,6 +409,7 @@ pub fn list_snapshot<'a>(
                         task.archived,
                         task.closed,
                         task.draft,
+                        task.bot_id,
                         task.side_chat,
                         task.allow_delegation,
                         !task.archived && row.unread,
@@ -814,15 +820,40 @@ pub fn workspace(library: &Library, id: &str) -> Result<Value> {
 }
 
 pub fn catalog(library: &Library, desktop: bool) -> Value {
-    let global_bot_count = library.global_bots.len();
+    let bots: Vec<_> = library
+        .global_bots
+        .iter()
+        .map(|bot| {
+            let mut item = json!({"id": bot.id, "name": bot.name, "agent": bot.agent});
+            if let Some(avatar) = &bot.avatar {
+                item["avatar"] = json!(avatar);
+            }
+            item
+        })
+        .collect();
+    // Projects without a workspace have no row in the flat workspace list.
+    let empty_projects: Vec<_> = library
+        .projects
+        .iter()
+        .enumerate()
+        .filter(|(_, project)| project.workspaces.is_empty())
+        .map(|(index, project)| {
+            json!({
+                "index": index, "name": project.name(), "path": dunce::simplified(&project.dir)
+            })
+        })
+        .collect();
     let current = json!({
+        "project_index": library.selected,
         "workspace_id": library.workspace().map(|w| &w.id),
         "session_id": library.session().map(|s| &s.slug),
         "group_id": library.active_group(),
     });
     json!({
         "current": current,
-        "global_bot_count": global_bot_count,
+        "global_bot_count": bots.len(),
+        "global_bots": bots,
+        "empty_projects": empty_projects,
         "workspaces": workspaces(library),
         "capabilities": {
             "session_watch": true,

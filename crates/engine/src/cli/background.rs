@@ -86,6 +86,7 @@ impl Command {
             | Self::Git { .. }
             | Self::Memory { .. }
             | Self::Schedule { .. }
+            | Self::Flow { .. }
             | Self::Provider {
                 action:
                     super::Provider::List

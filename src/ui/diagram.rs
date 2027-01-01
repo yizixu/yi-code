@@ -14,7 +14,7 @@ use gpui::{
 use mermaid_svg::{Diagram, Theme, parse as parse_mermaid, render_diagram_with};
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash as _, Hasher as _},
     path::{Path, PathBuf},
     sync::{
@@ -25,7 +25,6 @@ use std::{
 };
 use yi_session::i18n::t;
 
-const MAX_DIAGRAM_BYTES: usize = 32 * 1024;
 const MAX_CACHED_DIAGRAMS: usize = 256;
 const DIAGRAM_NODE_NAME: &str = "mermaid-diagram";
 
@@ -62,60 +61,7 @@ pub(super) fn prewarm_markdown(text: &str, dark: bool) {
 }
 
 pub(super) fn mermaid_blocks(text: &str) -> Vec<anyhow::Result<String>> {
-    let mut blocks = Vec::new();
-    let mut lines = text.lines();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim_start();
-        let fence_char = if trimmed.starts_with("```") {
-            '`'
-        } else if trimmed.starts_with("~~~") {
-            '~'
-        } else {
-            continue;
-        };
-        let fence_len = trimmed
-            .bytes()
-            .take_while(|&b| b == fence_char as u8)
-            .count();
-        let lang = trimmed[fence_len..].trim();
-        let lang_token = lang.split_whitespace().next().unwrap_or("");
-        let mut body = String::new();
-        let mut closed = false;
-        for body_line in lines.by_ref() {
-            let b_trim = body_line.trim_start();
-            if b_trim
-                .bytes()
-                .take_while(|&b| b == fence_char as u8)
-                .count()
-                >= fence_len
-                && b_trim[fence_len..].trim().is_empty()
-            {
-                closed = true;
-                break;
-            }
-            body.push_str(body_line);
-            body.push('\n');
-        }
-        if matches!(
-            lang_token.to_ascii_lowercase().as_str(),
-            "mermaid" | "flowchart" | "flow"
-        ) {
-            blocks.push(if closed {
-                normalize_diagram_source(lang_token, &body).ok_or_else(|| {
-                    anyhow::anyhow!(t(
-                        "Empty flowchart or larger than 32 KB. Generate one module at a time.",
-                        "流程图为空或超过 32 KB，请按模块生成"
-                    ))
-                })
-            } else {
-                Err(anyhow::anyhow!(t(
-                    "Incomplete flowchart. Regenerate by module.",
-                    "流程图被截断，请按模块重新生成"
-                )))
-            });
-        }
-    }
-    blocks
+    yi_engine::flowchart::mermaid_blocks(text)
 }
 
 struct DiagramSource {
@@ -320,149 +266,7 @@ fn diagram_has_content(diagram: &Diagram) -> bool {
 }
 
 fn normalize_diagram_source(lang: &str, raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_DIAGRAM_BYTES {
-        return None;
-    }
-    if lang.eq_ignore_ascii_case("mermaid") {
-        return Some(trimmed.to_owned());
-    }
-    if lang.eq_ignore_ascii_case("flowchart") || lang.eq_ignore_ascii_case("flow") {
-        if looks_like_mermaid_header(trimmed) {
-            return Some(trimmed.to_owned());
-        }
-        if let Some(converted) = flowchart_js_to_mermaid(trimmed) {
-            return Some(converted);
-        }
-        return Some(format!("flowchart TD\n{trimmed}"));
-    }
-    None
-}
-
-fn looks_like_mermaid_header(source: &str) -> bool {
-    for line in source.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with("%%") {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        return lower.starts_with("flowchart") || lower.starts_with("graph ") || lower == "graph";
-    }
-    false
-}
-
-/// Converts classic flowchart.js syntax (`st=>start: Start` / `st->op`) into Mermaid `flowchart TD`.
-fn flowchart_js_to_mermaid(source: &str) -> Option<String> {
-    let mut node_defs: Vec<(String, String, String)> = Vec::new();
-    let mut edges: Vec<(String, Option<String>, String)> = Vec::new();
-    let mut declared = HashSet::new();
-
-    for raw_line in source.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
-            continue;
-        }
-        if let Some((id_part, rest)) = line.split_once("=>") {
-            let id = sanitize_id(id_part.trim())?;
-            let (kind_raw, label_raw) = rest.split_once(':').unwrap_or((rest, ""));
-            let kind = kind_raw.trim().to_ascii_lowercase();
-            // Strip optional `:>` link and `|flowstate` suffix from flowchart.js labels.
-            let label = label_raw
-                .split(":>")
-                .next()
-                .unwrap_or(label_raw)
-                .split('|')
-                .next()
-                .unwrap_or(label_raw)
-                .trim()
-                .to_owned();
-            declared.insert(id.clone());
-            node_defs.push((id, kind, label));
-            continue;
-        }
-        if line.contains("->") {
-            let parts: Vec<&str> = line.split("->").collect();
-            for pair in parts.windows(2) {
-                let (from, label) = parse_flowjs_endpoint(pair[0])?;
-                let (to, _) = parse_flowjs_endpoint(pair[1])?;
-                edges.push((from, label, to));
-            }
-            continue;
-        }
-        return None;
-    }
-
-    if node_defs.is_empty() || edges.is_empty() {
-        return None;
-    }
-
-    let mut out = String::from("flowchart TD\n");
-    for (id, kind, label) in node_defs {
-        let text = if label.is_empty() {
-            id.clone()
-        } else {
-            escape_mermaid_label(&label)
-        };
-        let shape = match kind.as_str() {
-            "start" | "end" => format!("{id}([\"{text}\"])"),
-            "condition" => format!("{id}{{\"{text}\"}}"),
-            "subroutine" => format!("{id}[[\"{text}\"]]"),
-            "inputoutput" => format!("{id}[/\"{text}\"/]"),
-            "parallel" => format!("{id}{{{{\"{text}\"}}}}"),
-            _ => format!("{id}[\"{text}\"]"),
-        };
-        out.push_str("    ");
-        out.push_str(&shape);
-        out.push('\n');
-    }
-    for (from, label, to) in edges {
-        out.push_str("    ");
-        if let Some(label) = label {
-            let escaped = escape_mermaid_label(&label).replace('|', "/");
-            out.push_str(&format!("{from} -->|\"{escaped}\"| {to}\n"));
-        } else {
-            out.push_str(&format!("{from} --> {to}\n"));
-        }
-    }
-    Some(out)
-}
-
-fn parse_flowjs_endpoint(raw: &str) -> Option<(String, Option<String>)> {
-    let trimmed = raw.trim();
-    if let Some(open) = trimmed.find('(') {
-        let close = trimmed.rfind(')')?;
-        if close <= open {
-            return None;
-        }
-        let id = sanitize_id(trimmed[..open].trim())?;
-        let inner = trimmed[open + 1..close].trim();
-        let label = inner
-            .split(',')
-            .map(str::trim)
-            .find(|token| {
-                !token.is_empty()
-                    && !matches!(
-                        token.to_ascii_lowercase().as_str(),
-                        "left" | "right" | "top" | "bottom"
-                    )
-            })
-            .map(str::to_owned);
-        Some((id, label))
-    } else {
-        Some((sanitize_id(trimmed)?, None))
-    }
-}
-
-fn sanitize_id(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-        .collect();
-    (!cleaned.is_empty()).then_some(cleaned)
-}
-
-fn escape_mermaid_label(raw: &str) -> String {
-    raw.replace('"', "&quot;")
+    yi_engine::flowchart::normalize_diagram_source(lang, raw)
 }
 
 fn diagram_theme(dark: bool) -> Theme {

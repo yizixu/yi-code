@@ -1,6 +1,6 @@
 use super::{
-    Bot, Command, ConfigOptions, Group, GroupMember, Memory, Provider, ProviderName, Schedule,
-    ScheduleSaveArgs, Session, dispatch, fleet,
+    Bot, Command, ConfigOptions, Flow, Group, GroupMember, Memory, Provider, ProviderName,
+    Schedule, ScheduleSaveArgs, Session, dispatch, fleet,
 };
 use crate::i18n::t;
 use crate::skills;
@@ -228,6 +228,27 @@ struct ToggleSchedule {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct ReadFlow {
+    workspace: Option<String>,
+    page: Option<String>,
+    #[serde(default)]
+    changes_only: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WriteFlow {
+    mermaid: String,
+    name: Option<String>,
+    source: Option<String>,
+    workspace: Option<String>,
+    #[serde(default)]
+    replace: bool,
+    open: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ScheduleId {
     id: Uuid,
 }
@@ -258,7 +279,7 @@ impl Workbench {
         let mut tools = Self::tool_router();
         for tool in tools.list_all() {
             let group = match tool.name.split('_').nth(1) {
-                Some("catalog" | "status" | "provider") => "workspace",
+                Some("catalog" | "status" | "provider" | "flow") => "workspace",
                 Some(key) => key,
                 None => unreachable!(),
             };
@@ -454,6 +475,42 @@ impl Workbench {
     async fn yi_status(&self) -> CallToolResult {
         let result = self.request(Command::Status).await;
         response(result.map(|status| json!({"identity":super::identity(),"status":status})))
+    }
+
+    #[tool(
+        description = "Read the system flowchart from the right-side panel, including all pages, Mermaid source, current active page, and every user change (added/removed/modified/moved nodes, page renames, and unified diff). Includes live unsaved edits in the node inspector"
+    )]
+    async fn yi_flow_read(&self, Parameters(p): Parameters<ReadFlow>) -> CallToolResult {
+        response(
+            self.request(Command::Flow {
+                action: Flow::Read {
+                    workspace: p.workspace,
+                    page: p.page,
+                    changes_only: p.changes_only,
+                },
+            })
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Write one or more Mermaid flowcharts into the workspace's System Flow panel on the right and open the panel automatically. Accepts raw flowchart syntax or markdown with ```mermaid blocks"
+    )]
+    async fn yi_flow_write(&self, Parameters(p): Parameters<WriteFlow>) -> CallToolResult {
+        response(
+            self.request(Command::Flow {
+                action: Flow::Write {
+                    workspace: p.workspace,
+                    name: p.name,
+                    source: p.source,
+                    text: Some(p.mermaid),
+                    file: None,
+                    replace: p.replace,
+                    no_open: !p.open.unwrap_or(true),
+                },
+            })
+            .await,
+        )
     }
 
     #[tool(description = "List available model IDs, reasoning effort, and speed options")]

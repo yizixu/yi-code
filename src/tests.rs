@@ -48,6 +48,7 @@ fn bot_config_and_runs_persist_globally_across_workspaces() -> Result<()> {
             agent: Agent::CodexChat,
             prompt: " 列出需要补测的地方。 ".into(),
             defaults: Default::default(),
+            avatar: None,
         };
         store.save_global_bot(bot.clone())?;
         // Global Bot can run directly in any workspace
@@ -118,6 +119,7 @@ fn global_bot_persists_and_attaches_bot_id_to_runs() -> Result<()> {
             agent: Agent::CodexChat,
             prompt: "整理今天的待办事项与周报。".into(),
             defaults: Default::default(),
+            avatar: None,
         })?;
         assert!(
             store
@@ -127,6 +129,7 @@ fn global_bot_persists_and_attaches_bot_id_to_runs() -> Result<()> {
                     agent: Agent::AntigravityChat,
                     prompt: "重名检查".into(),
                     defaults: Default::default(),
+                    avatar: None,
                 })
                 .is_err()
         );
@@ -1441,6 +1444,7 @@ fn reorder_projects_workspaces_sessions_and_bots_persist() -> Result<()> {
             agent: Agent::CodexChat,
             prompt: "测试".into(),
             defaults: Default::default(),
+            avatar: None,
         })?;
     }
     store.reorder_global_bot(b3, b1)?;

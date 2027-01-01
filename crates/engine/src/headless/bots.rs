@@ -46,7 +46,11 @@ impl Host {
                 let previous = library.global_bot(id).cloned();
                 self.store.save_global_bot(bot)?;
                 self.sync_bot_extensions(id);
-                if previous.as_ref() != self.store.library.global_bot(id) {
+                if previous
+                    .as_ref()
+                    .zip(self.store.library.global_bot(id))
+                    .is_some_and(|(prev, next)| !prev.runtime_config_eq(next))
+                {
                     for task in self
                         .store
                         .library

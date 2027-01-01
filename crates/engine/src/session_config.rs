@@ -3,7 +3,7 @@ use crate::i18n::t;
 use crate::{
     agent::Agent,
     session_settings as settings,
-    store::{Bot, Conversation, Library, PermissionMode},
+    store::{Bot, Conversation, GroupMember, Library, PermissionMode},
 };
 use agent_client_protocol::v1::schema::{
     SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
@@ -69,7 +69,7 @@ impl SelectConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DefaultConfigStep {
     Model(String),
     ThoughtLevel(settings::DefaultThoughtLevel),
@@ -157,25 +157,45 @@ pub fn default_steps(
     bot: Option<&Bot>,
     has_saved_mode: bool,
 ) -> VecDeque<DefaultConfigStep> {
+    default_steps_for_member(agent, defaults, bot, None, has_saved_mode)
+}
+
+pub fn default_steps_for_member(
+    agent: Agent,
+    defaults: &settings::ChatDefaults,
+    bot: Option<&Bot>,
+    member: Option<&GroupMember>,
+    has_saved_mode: bool,
+) -> VecDeque<DefaultConfigStep> {
     let mut steps = VecDeque::new();
-    if let Some(model) = bot
-        .filter(|bot| bot.agent == agent)
-        .and_then(|b| b.defaults.model.as_deref())
+    let member_model = member
+        .and_then(|m| m.model.as_deref())
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    if let Some(model) = member_model
+        .or_else(|| {
+            bot.filter(|bot| bot.agent == agent)
+                .and_then(|b| b.defaults.model.as_deref())
+        })
         .or_else(|| defaults.default_model(agent))
     {
         steps.push_back(DefaultConfigStep::Model(model.to_owned()));
     }
-    let effort = bot
-        .map(|b| b.defaults.effort)
+    let effort = member
+        .map(|m| m.effort)
         .filter(|level| *level != settings::DefaultThoughtLevel::Auto)
+        .or_else(|| {
+            bot.map(|b| b.defaults.effort)
+                .filter(|level| *level != settings::DefaultThoughtLevel::Auto)
+        })
         .unwrap_or(defaults.default_thought_level);
     if effort != settings::DefaultThoughtLevel::Auto {
         steps.push_back(DefaultConfigStep::ThoughtLevel(effort));
     }
-    if let Some(fast) = bot
-        .filter(|b| b.agent == agent)
-        .and_then(|b| b.defaults.fast)
-    {
+    if let Some(fast) = member.and_then(|m| m.fast).or_else(|| {
+        bot.filter(|b| b.agent == agent)
+            .and_then(|b| b.defaults.fast)
+    }) {
         steps.push_back(DefaultConfigStep::Fast(fast));
     }
     if !has_saved_mode && (bot.is_some() || defaults.default_full_access) {
@@ -226,10 +246,17 @@ impl Config {
     pub fn revision_after(&self, previous: &Self, revision: u64) -> u64 {
         // A chat can be replaced between watch ticks, so revisions span connections.
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let visible = [&self.models, &self.thoughts, &self.speeds];
+        let visible = [&self.models, &self.thoughts, &self.speeds, &self.modes];
         if visible.iter().all(|slot| slot.is_none()) {
             0
-        } else if visible == [&previous.models, &previous.thoughts, &previous.speeds] {
+        } else if visible
+            == [
+                &previous.models,
+                &previous.thoughts,
+                &previous.speeds,
+                &previous.modes,
+            ]
+        {
             revision
         } else {
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -519,18 +546,11 @@ mod tests {
     fn watch_revision_tracks_current_values_and_choice_only_updates() {
         let empty = Config::default();
         assert_eq!(empty.revision_after(&empty, 0), 0);
-        let mode_only = Config::new(&[SessionConfigOption::select(
-            "mode",
-            "Mode",
-            "ask",
-            vec![SessionConfigSelectOption::new("ask", "Ask")],
-        )
-        .category(SessionConfigOptionCategory::Mode)]);
-        assert_eq!(mode_only.revision_after(&empty, 0), 0);
         for category in [
             SessionConfigOptionCategory::Model,
             SessionConfigOptionCategory::ThoughtLevel,
             SessionConfigOptionCategory::Speed,
+            SessionConfigOptionCategory::Mode,
         ] {
             let directory = |current: &str, label: &str| {
                 Config::new(&[SessionConfigOption::select(
@@ -558,5 +578,76 @@ mod tests {
             assert_eq!(empty.revision_after(&switched, third), 0);
             assert_ne!(initial.revision_after(&empty, 0), first);
         }
+    }
+
+    #[test]
+    fn default_steps_for_member_prioritizes_member_over_bot_and_global_defaults() {
+        use crate::store::{Bot, BotDefaults, DefaultThoughtLevel};
+        use uuid::Uuid;
+
+        let mut defaults = settings::ChatDefaults::default();
+        defaults.default_models.insert(
+            settings::provider_config_key(Agent::AntigravityChat).into(),
+            "global-model".into(),
+        );
+        defaults.default_thought_level = DefaultThoughtLevel::Low;
+
+        let bot = Bot {
+            id: Uuid::new_v4(),
+            name: "Reviewer".into(),
+            agent: Agent::AntigravityChat,
+            prompt: String::new(),
+            defaults: BotDefaults {
+                model: Some("bot-model".into()),
+                effort: DefaultThoughtLevel::Medium,
+                fast: Some(false),
+                extensions: Default::default(),
+            },
+            avatar: None,
+        };
+
+        let mut member = GroupMember::new("group-member-1".into(), "Reviewer".into());
+        member.model = Some("member-model".into());
+        member.effort = DefaultThoughtLevel::High;
+        member.fast = Some(true);
+
+        let steps: Vec<_> = default_steps_for_member(
+            Agent::AntigravityChat,
+            &defaults,
+            Some(&bot),
+            Some(&member),
+            false,
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            steps,
+            vec![
+                DefaultConfigStep::Model("member-model".into()),
+                DefaultConfigStep::ThoughtLevel(DefaultThoughtLevel::High),
+                DefaultConfigStep::Fast(true),
+                DefaultConfigStep::FullAccess,
+            ]
+        );
+
+        // Native agent member (no Bot) with partial override inherits global defaults for unset fields.
+        let mut native_member = GroupMember::new("group-member-2".into(), "Antigravity".into());
+        native_member.effort = DefaultThoughtLevel::XHigh;
+        let native_steps: Vec<_> = default_steps_for_member(
+            Agent::AntigravityChat,
+            &defaults,
+            None,
+            Some(&native_member),
+            true,
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            native_steps,
+            vec![
+                DefaultConfigStep::Model("global-model".into()),
+                DefaultConfigStep::ThoughtLevel(DefaultThoughtLevel::XHigh),
+            ]
+        );
     }
 }

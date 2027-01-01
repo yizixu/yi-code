@@ -276,6 +276,7 @@ mod tests {
             ReplyTiming {
                 completed_at_ms: 1,
                 elapsed: Default::default(),
+                avg_tokens_per_sec: None,
             },
         )
     }

@@ -745,11 +745,131 @@ impl Element for TerminalScrollbarOverlay {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalKeyAction {
+    Copy { clear_selection: bool },
+    Paste,
+    SelectAll,
+    ScrollPage { up: bool },
+    ForwardToPty,
+}
+
+fn classify_terminal_key(k: &Keystroke, has_selection: bool, cx: &App) -> TerminalKeyAction {
+    let is_explicit_copy =
+        (k.modifiers.platform && !k.modifiers.control && !k.modifiers.alt && k.key == "c")
+            || (k.modifiers.control
+                && k.modifiers.shift
+                && !k.modifiers.alt
+                && !k.modifiers.platform
+                && k.key == "c")
+            || (k.modifiers.control
+                && !k.modifiers.shift
+                && !k.modifiers.alt
+                && !k.modifiers.platform
+                && k.key == "insert");
+    if is_explicit_copy {
+        return TerminalKeyAction::Copy {
+            clear_selection: false,
+        };
+    }
+    if has_selection
+        && k.modifiers.control
+        && !k.modifiers.shift
+        && !k.modifiers.alt
+        && !k.modifiers.platform
+        && k.key == "c"
+    {
+        return TerminalKeyAction::Copy {
+            clear_selection: true,
+        };
+    }
+    if (k.modifiers.platform && !k.modifiers.control && !k.modifiers.alt && k.key == "a")
+        || (k.modifiers.control
+            && k.modifiers.shift
+            && !k.modifiers.alt
+            && !k.modifiers.platform
+            && k.key == "a")
+    {
+        return TerminalKeyAction::SelectAll;
+    }
+    if (k.modifiers.secondary(cx) && k.key == "v")
+        || (k.modifiers.control
+            && k.modifiers.shift
+            && !k.modifiers.alt
+            && !k.modifiers.platform
+            && k.key == "v")
+        || (k.modifiers.shift && !k.modifiers.control && !k.modifiers.alt && k.key == "insert")
+    {
+        return TerminalKeyAction::Paste;
+    }
+    if k.modifiers.shift
+        && !k.modifiers.control
+        && !k.modifiers.alt
+        && matches!(k.key.as_str(), "pageup" | "pagedown")
+    {
+        return TerminalKeyAction::ScrollPage {
+            up: k.key == "pageup",
+        };
+    }
+    TerminalKeyAction::ForwardToPty
+}
+
+#[derive(Default)]
+struct TerminalPointerInner {
+    cells_bounds: Bounds<Pixels>,
+    cell_w: f32,
+    cell_h: f32,
+    selecting: bool,
+}
+
+#[derive(Clone, Default)]
+pub(in crate::ui) struct TerminalPointerState(Rc<RefCell<TerminalPointerInner>>);
+
+impl TerminalPointerState {
+    pub(in crate::ui) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(in crate::ui) fn reset(&self) {
+        self.0.borrow_mut().selecting = false;
+    }
+
+    fn set_metrics(&self, bounds: Bounds<Pixels>, cell_w: f32, cell_h: f32) {
+        let mut inner = self.0.borrow_mut();
+        inner.cells_bounds = bounds;
+        inner.cell_w = cell_w;
+        inner.cell_h = cell_h;
+    }
+
+    fn set_selecting(&self, selecting: bool) {
+        self.0.borrow_mut().selecting = selecting;
+    }
+
+    fn is_selecting(&self) -> bool {
+        self.0.borrow().selecting
+    }
+
+    fn cell_coords(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
+        let inner = self.0.borrow();
+        if inner.cell_w <= 0.0
+            || inner.cell_h <= 0.0
+            || f32::from(inner.cells_bounds.size.width) <= 0.0
+            || f32::from(inner.cells_bounds.size.height) <= 0.0
+        {
+            return None;
+        }
+        let rel_x = f32::from(position.x - inner.cells_bounds.origin.x);
+        let rel_y = f32::from(position.y - inner.cells_bounds.origin.y);
+        Some((rel_x / inner.cell_w, rel_y / inner.cell_h))
+    }
+}
+
 pub(super) struct Pane {
     pub focus: FocusHandle,
     marked: Rc<RefCell<String>>,
     scroll_remainder: Cell<f32>,
     scrollbar: TerminalScrollbarHandle,
+    pointer: TerminalPointerState,
     channel: Option<Channel>,
     updates: TerminalUpdate,
     watcher: Option<Task<()>>,
@@ -773,6 +893,7 @@ impl Pane {
             marked: Default::default(),
             scroll_remainder: Cell::new(0.),
             scrollbar: TerminalScrollbarHandle::new(),
+            pointer: TerminalPointerState::new(),
             channel: None,
             updates: TerminalUpdate::default(),
             watcher: None,
@@ -795,6 +916,7 @@ impl Pane {
         self.marked.borrow_mut().clear();
         self.scroll_remainder.set(0.);
         self.scrollbar.reset();
+        self.pointer.reset();
     }
 
     fn is_session(&self, channel: &Channel) -> bool {
@@ -2299,6 +2421,118 @@ impl Workspace {
         }
     }
 
+    fn terminal_target_pointer(&self, target: TerminalTarget) -> &TerminalPointerState {
+        match target {
+            TerminalTarget::Side => &self.terminal.pointer,
+            TerminalTarget::Provider => &self.settings.provider_terminal.pointer,
+        }
+    }
+
+    fn terminal_target_screen(&self, target: TerminalTarget) -> Option<&crate::terminal::Screen> {
+        match target {
+            TerminalTarget::Side => self.terminal.updates.screen.as_deref(),
+            TerminalTarget::Provider => self.settings.provider_terminal.screen(),
+        }
+    }
+
+    fn show_terminal_grid_menu(
+        &mut self,
+        target: TerminalTarget,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let screen = self.terminal_target_screen(target);
+        let selected_text = screen.and_then(|g| g.selection.clone());
+        let screen_text = screen
+            .map(|g| g.text.trim_end_matches('\n').to_owned())
+            .filter(|s| !s.is_empty());
+        let channel = self.terminal_target_input(target).cloned();
+        let clipboard_text = cx.read_from_clipboard().and_then(|c| c.text());
+        let can_copy = selected_text.is_some();
+        let can_paste = channel.is_some() && clipboard_text.as_ref().is_some_and(|s| !s.is_empty());
+        let can_select_all = channel.is_some() && screen_text.is_some();
+        let copy_all_fallback = if channel.is_none() && selected_text.is_none() {
+            screen_text
+        } else {
+            None
+        };
+        let weak = cx.weak_entity();
+        self.show_menu_at(position, window, cx, move |menu| {
+            let ws_copy = weak.clone();
+            let ws_paste = weak.clone();
+            let ws_select = weak.clone();
+            let paste_channel = channel.clone();
+            let select_channel = channel.clone();
+            let menu = menu
+                .item(
+                    PopupMenuItem::new(t("Copy (Ctrl+C)", "复制（Ctrl+C）"))
+                        .icon(Asset::Copy)
+                        .disabled(!can_copy)
+                        .on_click(move |_, w, cx| {
+                            if let Some(text) = selected_text.as_ref() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            }
+                            let _ = ws_copy.update(cx, |s, cx| {
+                                s.terminal_target_focus(target).focus(w, cx);
+                                cx.notify();
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t("Paste (Ctrl+V)", "粘贴（Ctrl+V）"))
+                        .icon(Asset::FileText)
+                        .disabled(!can_paste)
+                        .on_click(move |_, w, cx| {
+                            if let (Some(ch), Some(text)) =
+                                (paste_channel.as_ref(), clipboard_text.as_deref())
+                            {
+                                let result =
+                                    TerminalInput::clipboard(text).and_then(|i| ch.send(i));
+                                let _ = ws_paste.update(cx, |s, cx| {
+                                    if let Err(error) = result {
+                                        s.error = Some(error.to_string());
+                                    }
+                                    s.terminal_target_focus(target).focus(w, cx);
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(t("Select All (Ctrl+Shift+A)", "全选（Ctrl+Shift+A）"))
+                        .icon(Asset::Layers)
+                        .disabled(!can_select_all)
+                        .on_click(move |_, w, cx| {
+                            if let Some(ch) = select_channel.as_ref() {
+                                let _ = ch.send(TerminalInput::SelectAll);
+                            }
+                            let _ = ws_select.update(cx, |s, cx| {
+                                s.terminal_target_focus(target).focus(w, cx);
+                                cx.notify();
+                            });
+                        }),
+                );
+            if let Some(all_text) = copy_all_fallback {
+                let ws_all = weak.clone();
+                menu.item(
+                    PopupMenuItem::new(t("Copy Screen Output", "复制屏幕内容"))
+                        .icon(Asset::ScrollText)
+                        .on_click(move |_, w, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(all_text.clone()));
+                            let _ = ws_all.update(cx, |s, cx| {
+                                s.terminal_target_focus(target).focus(w, cx);
+                                cx.notify();
+                            });
+                        }),
+                )
+            } else {
+                menu
+            }
+        });
+    }
+
     fn terminal_grid(
         &self,
         session: &Session,
@@ -2352,6 +2586,36 @@ impl Workspace {
             })
             .track_focus(focus)
             .key_context("YiTerminal")
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, event: &MouseDownEvent, w, cx| {
+                    s.terminal_target_focus(target).focus(w, cx);
+                    let pointer = s.terminal_target_pointer(target).clone();
+                    if let Some(channel) = s.terminal_target_input(target)
+                        && let Some((x, y)) = pointer.cell_coords(event.position)
+                    {
+                        pointer.set_selecting(true);
+                        let _ = channel.send(TerminalInput::SelectPress {
+                            x,
+                            y,
+                            click_count: event.click_count,
+                            shift: event.modifiers.shift,
+                            alt: event.modifiers.alt,
+                        });
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, event: &MouseDownEvent, w, cx| {
+                    s.terminal_target_focus(target).focus(w, cx);
+                    cx.stop_propagation();
+                    s.show_terminal_grid_menu(target, event.position, w, cx);
+                }),
+            )
             .on_click(cx.listener(move |s, _, w, cx| {
                 s.terminal_target_focus(target).focus(w, cx);
                 cx.notify();
@@ -2360,37 +2624,51 @@ impl Workspace {
                 if !s.terminal_target_focus(target).is_focused(w) {
                     return;
                 }
+                let k = &event.keystroke;
+                let screen = s.terminal_target_screen(target);
+                let has_selection = screen.is_some_and(|g| g.has_selection);
+                let selected_text = screen.and_then(|g| g.selection.clone());
+                let action = classify_terminal_key(k, has_selection, cx);
+                if let TerminalKeyAction::Copy { clear_selection } = action {
+                    if let Some(text) = selected_text {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    if clear_selection && let Some(channel) = s.terminal_target_input(target) {
+                        let _ = channel.send(TerminalInput::ClearSelection);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+
                 let Some(channel) = s.terminal_target_input(target) else {
                     return;
                 };
-                let k = &event.keystroke;
-                let result = if (k.modifiers.secondary(cx) && k.key == "v")
-                    || (k.modifiers.shift && k.key == "insert")
-                {
-                    cx.read_from_clipboard()
+                let result = match action {
+                    TerminalKeyAction::Copy { .. } => unreachable!(),
+                    TerminalKeyAction::SelectAll => channel.send(TerminalInput::SelectAll),
+                    TerminalKeyAction::Paste => cx
+                        .read_from_clipboard()
                         .and_then(|c| c.text())
                         .map_or(Ok(()), |text| {
                             TerminalInput::clipboard(&text).and_then(|input| channel.send(input))
+                        }),
+                    TerminalKeyAction::ScrollPage { up } => {
+                        let page = s
+                            .terminal_target_scroll_state(target)
+                            .len
+                            .saturating_sub(1)
+                            .max(1) as i32;
+                        let delta = if up { -page } else { page };
+                        s.terminal_target_scrollbar(target).clear_optimistic();
+                        channel.send(TerminalInput::Scroll(delta))
+                    }
+                    TerminalKeyAction::ForwardToPty => {
+                        s.terminal_target_scrollbar(target).clear_optimistic();
+                        channel.send(TerminalInput::Key {
+                            keystroke: k.clone(),
+                            repeat: event.is_held,
                         })
-                } else if k.modifiers.shift
-                    && !k.modifiers.control
-                    && !k.modifiers.alt
-                    && matches!(k.key.as_str(), "pageup" | "pagedown")
-                {
-                    let page = s
-                        .terminal_target_scroll_state(target)
-                        .len
-                        .saturating_sub(1)
-                        .max(1) as i32;
-                    let delta = if k.key == "pageup" { -page } else { page };
-                    s.terminal_target_scrollbar(target).clear_optimistic();
-                    channel.send(TerminalInput::Scroll(delta))
-                } else {
-                    s.terminal_target_scrollbar(target).clear_optimistic();
-                    channel.send(TerminalInput::Key {
-                        keystroke: k.clone(),
-                        repeat: event.is_held,
-                    })
+                    }
                 };
                 if let Err(error) = result {
                     s.error = Some(error.to_string());
@@ -2470,7 +2748,7 @@ impl Workspace {
         &self,
         target: TerminalTarget,
         updates: &TerminalUpdate,
-        size_tx: tokio::sync::watch::Sender<(u16, u16)>,
+        size_tx: tokio::sync::watch::Sender<Option<(u16, u16)>>,
         caret: Point<Pixels>,
         grid: Option<&crate::terminal::Screen>,
         message: &str,
@@ -2483,6 +2761,9 @@ impl Workspace {
     ) -> Div {
         let focus = self.terminal_target_focus(target).clone();
         let marked = self.terminal_target_marked(target).clone();
+        let pointer = self.terminal_target_pointer(target).clone();
+        let prepaint_pointer = pointer.clone();
+        let scrollbar = self.terminal_target_scrollbar(target).clone();
         let input_channel = self.terminal_target_input(target).cloned();
         div()
             .relative()
@@ -2494,12 +2775,13 @@ impl Workspace {
                     .inset_0()
                     .on_children_prepainted(move |bounds, _, _| {
                         if let Some(b) = bounds.first() {
+                            prepaint_pointer.set_metrics(*b, cell_w, cell_h);
                             let w: f32 = b.size.width.into();
                             let h: f32 = b.size.height.into();
-                            let next = (
+                            let next = Some((
                                 (w / cell_w).floor().clamp(2., 500.) as u16,
                                 (h / cell_h).floor().clamp(2., 250.) as u16,
-                            );
+                            ));
                             size_tx.send_if_modified(|s| {
                                 if *s == next {
                                     return false;
@@ -2535,6 +2817,46 @@ impl Workspace {
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, w, cx| {
+                            let drag_pointer = pointer.clone();
+                            let drag_channel = channel.clone();
+                            let drag_scrollbar = scrollbar.clone();
+                            let drag_ws = workspace.clone();
+                            w.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Bubble || !drag_pointer.is_selecting() {
+                                    return;
+                                }
+                                if event.pressed_button != Some(MouseButton::Left) {
+                                    drag_pointer.set_selecting(false);
+                                    let coords = drag_pointer.cell_coords(event.position);
+                                    let _ =
+                                        drag_channel.send(TerminalInput::SelectRelease { coords });
+                                    let _ = drag_ws.update(cx, |_, cx| cx.notify());
+                                    return;
+                                }
+                                if let Some((x, y)) = drag_pointer.cell_coords(event.position) {
+                                    drag_scrollbar.clear_optimistic();
+                                    let _ = drag_channel.send(TerminalInput::SelectDrag {
+                                        x,
+                                        y,
+                                        alt: event.modifiers.alt,
+                                    });
+                                }
+                            });
+                            let up_pointer = pointer.clone();
+                            let up_channel = channel.clone();
+                            let up_ws = workspace.clone();
+                            w.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Bubble
+                                    || event.button != MouseButton::Left
+                                    || !up_pointer.is_selecting()
+                                {
+                                    return;
+                                }
+                                up_pointer.set_selecting(false);
+                                let coords = up_pointer.cell_coords(event.position);
+                                let _ = up_channel.send(TerminalInput::SelectRelease { coords });
+                                let _ = up_ws.update(cx, |_, cx| cx.notify());
+                            });
                             w.handle_input(
                                 &focus,
                                 GridIme {
@@ -3146,5 +3468,253 @@ pub(super) mod tests {
             matches!(after_click.last(), Some(TerminalInput::ScrollToBottom)),
             "clicking bottom of track should send ScrollToBottom"
         );
+    }
+
+    #[gpui::test]
+    fn terminal_mouse_drag_and_ctrl_c_copy_selection_without_sigint(cx: &mut gpui::TestAppContext) {
+        use super::{TerminalKeyAction, TerminalPointerState, classify_terminal_key};
+        use crate::stream::{Channel, Input as TerminalInput};
+        use gpui::{
+            ClipboardItem, Context, DispatchPhase, FocusHandle, InteractiveElement as _,
+            IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+            MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, Styled as _, Window, canvas,
+            div, point, px,
+        };
+
+        struct SelectionHarness {
+            focus: FocusHandle,
+            pointer: TerminalPointerState,
+            channel: Channel,
+            selected: Option<String>,
+        }
+
+        impl Render for SelectionHarness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let pointer = self.pointer.clone();
+                let prepaint_pointer = pointer.clone();
+                let channel = self.channel.clone();
+                div()
+                    .id("test-selectable-terminal")
+                    .track_focus(&self.focus)
+                    .w(px(300.))
+                    .h(px(200.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, w, cx| {
+                            this.focus.focus(w, cx);
+                            if let Some((x, y)) = this.pointer.cell_coords(event.position) {
+                                this.pointer.set_selecting(true);
+                                let _ = this.channel.send(TerminalInput::SelectPress {
+                                    x,
+                                    y,
+                                    click_count: event.click_count,
+                                    shift: event.modifiers.shift,
+                                    alt: event.modifiers.alt,
+                                });
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        let has_sel = this.selected.is_some();
+                        match classify_terminal_key(&event.keystroke, has_sel, cx) {
+                            TerminalKeyAction::Copy { clear_selection } => {
+                                if let Some(text) = this.selected.clone() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                }
+                                if clear_selection {
+                                    this.selected = None;
+                                    let _ = this.channel.send(TerminalInput::ClearSelection);
+                                }
+                            }
+                            TerminalKeyAction::SelectAll => {
+                                let _ = this.channel.send(TerminalInput::SelectAll);
+                            }
+                            _ => {
+                                let _ = this.channel.send(TerminalInput::Key {
+                                    keystroke: event.keystroke.clone(),
+                                    repeat: false,
+                                });
+                            }
+                        }
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .on_children_prepainted(move |bounds, _, _| {
+                                if let Some(b) = bounds.first() {
+                                    prepaint_pointer.set_metrics(*b, 10., 20.);
+                                }
+                            })
+                            .child(div().size_full())
+                            .child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |_, _, w, _| {
+                                        let drag_ptr = pointer.clone();
+                                        let drag_ch = channel.clone();
+                                        w.on_mouse_event(move |e: &MouseMoveEvent, phase, _, _| {
+                                            if phase != DispatchPhase::Bubble
+                                                || !drag_ptr.is_selecting()
+                                            {
+                                                return;
+                                            }
+                                            if let Some((x, y)) = drag_ptr.cell_coords(e.position) {
+                                                let _ = drag_ch.send(TerminalInput::SelectDrag {
+                                                    x,
+                                                    y,
+                                                    alt: e.modifiers.alt,
+                                                });
+                                            }
+                                        });
+                                        let up_ptr = pointer.clone();
+                                        let up_ch = channel.clone();
+                                        w.on_mouse_event(move |e: &MouseUpEvent, phase, _, _| {
+                                            if phase != DispatchPhase::Bubble
+                                                || e.button != MouseButton::Left
+                                                || !up_ptr.is_selecting()
+                                            {
+                                                return;
+                                            }
+                                            up_ptr.set_selecting(false);
+                                            let coords = up_ptr.cell_coords(e.position);
+                                            let _ =
+                                                up_ch.send(TerminalInput::SelectRelease { coords });
+                                        });
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
+                            ),
+                    )
+            }
+        }
+
+        let (channel, mut rx) = Channel::test_channel();
+        let pointer = TerminalPointerState::new();
+        let (view, cx) = cx.add_window_view({
+            let pointer = pointer.clone();
+            move |_, cx| SelectionHarness {
+                focus: cx.focus_handle(),
+                pointer,
+                channel,
+                selected: None,
+            }
+        });
+
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw(cx);
+
+        // Press inside grid, drag OUTSIDE the bottom-right bounds, and release outside.
+        cx.simulate_event(MouseDownEvent {
+            position: point(px(25.), px(10.)),
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseMoveEvent {
+            position: point(px(340.), px(240.)),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: point(px(340.), px(240.)),
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        draw(cx);
+
+        assert!(!pointer.is_selecting());
+        let mut events = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            events.push(msg);
+        }
+        assert!(matches!(
+            events.first(),
+            Some(TerminalInput::SelectPress { .. })
+        ));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TerminalInput::SelectDrag { .. }))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(TerminalInput::SelectRelease { .. })
+        ));
+
+        // Simulate active selection: first Ctrl+C copies to clipboard & clears selection (NO SIGINT);
+        // second Ctrl+C (with no active selection) forwards key to PTY.
+        view.update(cx, |this, cx| {
+            this.selected = Some("copied from terminal".into());
+            cx.notify();
+        });
+        draw(cx);
+
+        let ctrl_c = Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            key: "c".into(),
+            key_char: None,
+        };
+        cx.simulate_event(KeyDownEvent {
+            keystroke: ctrl_c.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        draw(cx);
+
+        let clip = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert_eq!(clip.as_deref(), Some("copied from terminal"));
+        assert!(matches!(rx.try_recv(), Ok(TerminalInput::ClearSelection)));
+
+        // Second Ctrl+C without selection forwards to PTY instead of being swallowed.
+        cx.simulate_event(KeyDownEvent {
+            keystroke: ctrl_c,
+            is_held: false,
+            prefer_character_input: false,
+        });
+        draw(cx);
+        assert!(matches!(rx.try_recv(), Ok(TerminalInput::Key { .. })));
+
+        // Plain Ctrl+A still forwards to shell, whereas Ctrl+Shift+A triggers SelectAll.
+        cx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                key: "a".into(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    control: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                key: "a".into(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        });
+        draw(cx);
+        assert!(matches!(rx.try_recv(), Ok(TerminalInput::Key { .. })));
+        assert!(matches!(rx.try_recv(), Ok(TerminalInput::SelectAll)));
     }
 }

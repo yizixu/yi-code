@@ -1,14 +1,17 @@
 use crate::{agent::Agent, antigravity, codex_chat, command};
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant, SystemTime},
 };
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use yi_session::{i18n::t, tf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +270,100 @@ impl Status {
         }
     }
 
+    fn read_agy_usage_markdown(&mut self, markdown: &str) -> bool {
+        let mut in_quota = false;
+        let mut current_group: Option<String> = None;
+        let mut current_windows: Vec<Quota> = Vec::new();
+        let flush_group = |groups: &mut Vec<QuotaGroup>,
+                           group: &mut Option<String>,
+                           windows: &mut Vec<Quota>| {
+            if let Some(raw_name) = group.take()
+                && !windows.is_empty()
+            {
+                windows.sort_by_key(|quota| quota.label == t("Weekly", "每周"));
+                let name = match raw_name.as_str() {
+                    "Gemini Models" => "Gemini",
+                    "Claude and GPT models" => "Claude / GPT",
+                    other => other,
+                };
+                groups.push(QuotaGroup {
+                    name: name.into(),
+                    windows: std::mem::take(windows),
+                });
+            } else {
+                windows.clear();
+            }
+        };
+
+        for raw_line in markdown.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(heading) = trimmed.strip_prefix("### ") {
+                if in_quota {
+                    break;
+                }
+                in_quota = heading.trim().eq_ignore_ascii_case("Quota");
+                continue;
+            }
+            if !in_quota {
+                continue;
+            }
+            let is_indented = raw_line.starts_with("  ") || raw_line.starts_with('\t');
+            let Some(bullet) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .map(str::trim)
+            else {
+                continue;
+            };
+            if !is_indented
+                && let Some(inner) = bullet
+                    .strip_prefix("**")
+                    .and_then(|s| s.strip_suffix("**"))
+                    .map(str::trim)
+                && !inner.is_empty()
+            {
+                flush_group(&mut self.groups, &mut current_group, &mut current_windows);
+                current_group = Some(inner.to_owned());
+                continue;
+            }
+            if current_group.is_none() {
+                continue;
+            }
+            let Some((raw_label, rest)) = bullet.split_once(':') else {
+                continue;
+            };
+            let Some((pct_part, tail)) = rest.trim().split_once('%') else {
+                continue;
+            };
+            let Ok(pct) = pct_part.trim().parse::<f32>() else {
+                continue;
+            };
+            let raw_label = raw_label.trim();
+            let lower_label = raw_label.to_ascii_lowercase();
+            let label = if lower_label.contains("five hour")
+                || lower_label.contains("5-hour")
+                || lower_label == "5h"
+            {
+                t("5h", "5 小时")
+            } else if lower_label.contains("weekly") {
+                t("Weekly", "每周")
+            } else {
+                raw_label
+            };
+            let resets_at = parse_agy_markdown_reset_time(tail);
+            current_windows.push(Quota {
+                label: label.into(),
+                remaining: pct.clamp(0., 100.),
+                resets_at,
+            });
+        }
+        flush_group(&mut self.groups, &mut current_group, &mut current_windows);
+        !self.groups.is_empty()
+    }
+
     fn read_opencode_go_usage(&mut self, result: &Value) -> bool {
         let Some(usage) = result.get("usage").and_then(Value::as_object) else {
             return false;
@@ -421,6 +518,222 @@ pub fn check_latest_version(agent: Agent) -> Result<String> {
     }
 }
 
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(120);
+const VERSION_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+
+static VERSION_CACHE: LazyLock<Mutex<HashMap<Agent, (Option<String>, Instant)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct AgyAuthCache {
+    email: String,
+    version: Option<String>,
+    marker: Option<SystemTime>,
+    cached_at: Instant,
+}
+
+static AGY_AUTH_CACHE: LazyLock<Mutex<Option<AgyAuthCache>>> = LazyLock::new(|| Mutex::new(None));
+
+struct OpenCodeCredCache {
+    creds: Vec<OpenCodeCredential>,
+    stored_provider_count: usize,
+    auth_file_mtime: Option<SystemTime>,
+    cached_at: Instant,
+}
+
+static OPENCODE_CRED_CACHE: LazyLock<Mutex<Option<OpenCodeCredCache>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn invalidate_probe_cache(agent: Agent) {
+    VERSION_CACHE.lock().unwrap().remove(&agent);
+    match agent {
+        Agent::AntigravityChat => *AGY_AUTH_CACHE.lock().unwrap() = None,
+        Agent::OpenCodeChat => *OPENCODE_CRED_CACHE.lock().unwrap() = None,
+        _ => {}
+    }
+}
+
+fn parse_agy_markdown_reset_time(tail: &str) -> Option<DateTime<Utc>> {
+    let lower = tail.to_ascii_lowercase();
+    let idx = lower.find("resets ")?;
+    let after = &tail[idx + "resets ".len()..];
+    let raw = after.split(')').next()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = raw.parse::<DateTime<Utc>>() {
+        return Some(parsed);
+    }
+    let mut parts = raw.split_whitespace();
+    let date = parts.next()?;
+    let time_part = parts.next()?;
+    let tz_token = parts.next().unwrap_or("");
+    let dt_str = format!("{date} {time_part}");
+    let naive = NaiveDateTime::parse_from_str(&dt_str, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(&dt_str, "%Y-%m-%d %H:%M"))
+        .ok()?;
+    if tz_token.eq_ignore_ascii_case("UTC") || tz_token.eq_ignore_ascii_case("GMT") {
+        return Some(naive.and_utc());
+    }
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&naive).latest())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn agy_session_marker_mtime() -> Option<SystemTime> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)?;
+    std::fs::metadata(home.join(".gemini").join("antigravity-unified-session"))
+        .ok()
+        .and_then(|m| m.modified().ok())
+}
+
+async fn probe_agy_usage_via_mux(data_dir: &Path) -> Option<(Option<String>, String)> {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let stream = yi_engine::acp::mux::connect_kind(
+            data_dir,
+            None,
+            yi_engine::acp::mux::MuxKind::Antigravity {
+                skip_permissions: false,
+            },
+        )
+        .await
+        .ok()?;
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+
+        async fn send_req(
+            w: &mut (impl tokio::io::AsyncWrite + Unpin),
+            id: u64,
+            method: &str,
+            params: Value,
+        ) -> Option<()> {
+            let mut s = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            })
+            .to_string();
+            s.push('\n');
+            w.write_all(s.as_bytes()).await.ok()?;
+            w.flush().await.ok()
+        }
+
+        async fn recv_until_id<R: tokio::io::AsyncRead + Unpin>(
+            reader: &mut BufReader<R>,
+            target_id: u64,
+            mut on_notif: impl FnMut(&Value),
+        ) -> Option<Value> {
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                let n = reader.read_until(b'\n', &mut buf).await.ok()?;
+                if n == 0 {
+                    return None;
+                }
+                let Ok(msg) = serde_json::from_slice::<Value>(&buf) else {
+                    continue;
+                };
+                if msg.get("id").and_then(Value::as_u64) == Some(target_id) {
+                    return Some(msg);
+                }
+                if msg.get("method").is_some() && msg.get("id").is_none() {
+                    on_notif(&msg);
+                }
+            }
+        }
+
+        send_req(
+            &mut write_half,
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientInfo": { "name": "yi-code", "version": yi_engine::VERSION },
+                "clientCapabilities": {},
+            }),
+        )
+        .await?;
+        let init_resp = recv_until_id(&mut reader, 1, |_| {}).await?;
+        if init_resp.get("error").is_some() {
+            return None;
+        }
+        let version = init_resp
+            .pointer("/result/agentInfo/version")
+            .and_then(Value::as_str)
+            .and_then(extract_semver);
+
+        let cwd_str = data_dir.to_string_lossy().into_owned();
+        send_req(
+            &mut write_half,
+            2,
+            "session/new",
+            json!({ "cwd": cwd_str, "mcpServers": [] }),
+        )
+        .await?;
+        let new_resp = recv_until_id(&mut reader, 2, |_| {}).await?;
+        let sid = new_resp
+            .pointer("/result/sessionId")
+            .and_then(Value::as_str)?
+            .to_owned();
+
+        let mut markdown = String::new();
+        send_req(
+            &mut write_half,
+            3,
+            "session/prompt",
+            json!({
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "/usage" }],
+            }),
+        )
+        .await?;
+        let prompt_resp = recv_until_id(&mut reader, 3, |notif| {
+            if notif.pointer("/params/sessionId").and_then(Value::as_str) == Some(sid.as_str())
+                && notif
+                    .pointer("/params/update/sessionUpdate")
+                    .and_then(Value::as_str)
+                    == Some("agent_message_chunk")
+                && let Some(text) = notif
+                    .pointer("/params/update/content/text")
+                    .and_then(Value::as_str)
+            {
+                markdown.push_str(text);
+            }
+        })
+        .await;
+
+        let _ = send_req(&mut write_half, 4, "session/close", json!({ "sessionId": sid })).await;
+        let _ = recv_until_id(&mut reader, 4, |_| {}).await;
+        let _ = write_half.shutdown().await;
+
+        if prompt_resp.as_ref().is_none_or(|r| r.get("error").is_some()) || markdown.is_empty() {
+            return None;
+        }
+        Some((version, markdown))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn cached_local_version(agent: Agent) -> Option<String> {
+    if let Some((ver, at)) = VERSION_CACHE.lock().unwrap().get(&agent).cloned()
+        && at.elapsed() < VERSION_CACHE_TTL
+    {
+        return ver;
+    }
+    let ver = local_version(agent);
+    VERSION_CACHE
+        .lock()
+        .unwrap()
+        .insert(agent, (ver.clone(), Instant::now()));
+    ver
+}
+
 pub fn status(agent: Agent) -> Status {
     match agent {
         Agent::CodexChat => {
@@ -432,8 +745,13 @@ pub fn status(agent: Agent) -> Status {
                 return Status::new(Installation::Missing);
             };
             let mut status = Status::new(installation);
-            status.version = local_version(Agent::CodexChat);
-            if let Ok((account, limits)) = codex_chat::probe_account() {
+            let (ver, probed) = std::thread::scope(|s| {
+                let v = s.spawn(|| cached_local_version(Agent::CodexChat));
+                let p = codex_chat::probe_account();
+                (v.join().ok().flatten(), p)
+            });
+            status.version = ver;
+            if let Ok((account, limits)) = probed {
                 status.read_codex(&account, limits.as_ref());
             }
             status
@@ -453,38 +771,93 @@ pub fn status(agent: Agent) -> Status {
             else {
                 return status;
             };
-            let output = |args: &[&str]| {
-                let mut cmd = tokio::process::Command::from(command::command(&installed.path));
-                cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
-                runtime.block_on(async {
+            let data_dir = yi_engine::cli::default_data_dir();
+            let marker = agy_session_marker_mtime();
+            let cached_auth = AGY_AUTH_CACHE.lock().unwrap().as_ref().and_then(|c| {
+                (c.cached_at.elapsed() < PROBE_CACHE_TTL && c.marker == marker)
+                    .then(|| (c.email.clone(), c.version.clone()))
+            });
+
+            if let Some((email, cached_ver)) = cached_auth
+                && let Some((mux_ver, markdown)) =
+                    runtime.block_on(probe_agy_usage_via_mux(&data_dir))
+                && status.read_agy_usage_markdown(&markdown)
+            {
+                status.version = mux_ver.or(cached_ver);
+                status.signed_in = Some(true);
+                status.identity = Some(Identity::Email(email));
+                return status;
+            }
+
+            let exe_path = installed.path.clone();
+            let run_cli = |args: &'static [&'static str]| {
+                let path = exe_path.clone();
+                async move {
+                    let mut cmd = tokio::process::Command::from(command::command(&path));
+                    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
                     tokio::time::timeout(Duration::from_secs(12), cmd.output())
                         .await
                         .ok()?
                         .ok()
-                })
+                }
             };
-            if let Some(version_out) = output(&["--version"])
-                && version_out.status.success()
-            {
-                status.version = extract_semver(&String::from_utf8_lossy(&version_out.stdout));
+
+            let (login_out, mux_probe) = runtime.block_on(async {
+                tokio::join!(run_cli(&["login", "--status"]), probe_agy_usage_via_mux(&data_dir))
+            });
+
+            let mut mux_ver = None;
+            let mut mux_md = None;
+            if let Some((ver, md)) = mux_probe {
+                mux_ver = ver;
+                mux_md = Some(md);
             }
-            if let Some(login) = output(&["login", "--status"]) {
+
+            status.version = mux_ver.or_else(|| {
+                runtime
+                    .block_on(run_cli(&["--version"]))
+                    .filter(|out| out.status.success())
+                    .and_then(|out| extract_semver(&String::from_utf8_lossy(&out.stdout)))
+            });
+            if let Some(ref ver) = status.version {
+                VERSION_CACHE.lock().unwrap().insert(
+                    Agent::AntigravityChat,
+                    (Some(ver.clone()), Instant::now()),
+                );
+            }
+
+            if let Some(login) = login_out {
                 status.signed_in = match login.status.code() {
                     Some(0) => Some(true),
                     Some(1) => Some(false),
                     _ => None,
                 };
                 if login.status.success() {
-                    status.identity = String::from_utf8_lossy(&login.stdout)
+                    let email = String::from_utf8_lossy(&login.stdout)
                         .split_whitespace()
                         .find(|word| word.contains('@'))
-                        .map(|email| Identity::Email(email.to_owned()));
-                    if let Some(usage) = output(&["usage", "--json"])
+                        .map(str::to_owned);
+                    if let Some(ref addr) = email {
+                        *AGY_AUTH_CACHE.lock().unwrap() = Some(AgyAuthCache {
+                            email: addr.clone(),
+                            version: status.version.clone(),
+                            marker: agy_session_marker_mtime(),
+                            cached_at: Instant::now(),
+                        });
+                    }
+                    status.identity = email.map(Identity::Email);
+                    let parsed_from_mux = mux_md
+                        .as_deref()
+                        .is_some_and(|md| status.read_agy_usage_markdown(md));
+                    if !parsed_from_mux
+                        && let Some(usage) = runtime.block_on(run_cli(&["usage", "--json"]))
                         && usage.status.success()
                         && let Ok(result) = serde_json::from_slice(&usage.stdout)
                     {
                         status.read_agy_usage(&result);
                     }
+                } else {
+                    *AGY_AUTH_CACHE.lock().unwrap() = None;
                 }
             }
             status
@@ -496,6 +869,7 @@ pub fn status(agent: Agent) -> Status {
 }
 
 pub fn perform(agent: Agent, action: Action) -> Result<()> {
+    invalidate_probe_cache(agent);
     if matches!(
         action,
         Action::Update | Action::Uninstall | Action::Login | Action::Logout
@@ -1096,27 +1470,33 @@ fn push_unique_opencode_cred(creds: &mut Vec<OpenCodeCredential>, cred: OpenCode
     }
 }
 
-fn probe_opencode() -> Status {
-    let installation = if command::external_executable("opencode.exe").is_ok() {
-        Installation::External
-    } else if command::opencode_command().is_ok() {
-        Installation::Managed
-    } else {
-        return Status::new(Installation::Missing);
-    };
-    let mut status = Status::new(installation);
-    status.version = local_version(Agent::OpenCodeChat);
+fn opencode_auth_file_mtime() -> Option<SystemTime> {
+    for dir in opencode_data_dirs() {
+        if let Ok(meta) = std::fs::metadata(dir.join("auth.json"))
+            && let Ok(mtime) = meta.modified()
+        {
+            return Some(mtime);
+        }
+    }
+    None
+}
+
+fn load_opencode_stored_credentials(allow_cache: bool) -> (Vec<OpenCodeCredential>, usize, bool) {
+    let mtime = opencode_auth_file_mtime();
+    if allow_cache
+        && let Some(cached) = OPENCODE_CRED_CACHE.lock().unwrap().as_ref()
+        && cached.cached_at.elapsed() < PROBE_CACHE_TTL
+        && cached.auth_file_mtime == mtime
+    {
+        return (
+            cached.creds.clone(),
+            cached.stored_provider_count,
+            true,
+        );
+    }
 
     let mut opencode_creds: Vec<OpenCodeCredential> = Vec::new();
     let mut stored_provider_count = 0usize;
-
-    if let Some(exported) = run_opencode_cli_json(&["auth", "export"], 8) {
-        let (creds, count) = parse_opencode_auth_export(&exported);
-        stored_provider_count = stored_provider_count.max(count);
-        for cred in creds {
-            push_unique_opencode_cred(&mut opencode_creds, cred);
-        }
-    }
 
     for dir in opencode_data_dirs() {
         if let Ok(json) = command::read_json::<Value>(&dir.join("auth.json")) {
@@ -1129,65 +1509,121 @@ fn probe_opencode() -> Status {
         }
     }
 
-    for env_key in ["OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"] {
-        if let Ok(val) = std::env::var(env_key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                push_unique_opencode_cred(
-                    &mut opencode_creds,
-                    OpenCodeCredential {
-                        token: trimmed.to_owned(),
-                        identity: Some(Identity::ApiKey),
-                        is_go_specific: false,
-                        active: false,
-                    },
-                );
-            }
+    if let Some(exported) = run_opencode_cli_json(&["auth", "export"], 8) {
+        let (creds, count) = parse_opencode_auth_export(&exported);
+        stored_provider_count = stored_provider_count.max(count);
+        // Prefer 2.x CLI exported credentials ahead of legacy auth.json entries.
+        let mut merged = Vec::new();
+        for cred in creds {
+            push_unique_opencode_cred(&mut merged, cred);
         }
+        for cred in opencode_creds {
+            push_unique_opencode_cred(&mut merged, cred);
+        }
+        opencode_creds = merged;
     }
 
+    *OPENCODE_CRED_CACHE.lock().unwrap() = Some(OpenCodeCredCache {
+        creds: opencode_creds.clone(),
+        stored_provider_count,
+        auth_file_mtime: mtime,
+        cached_at: Instant::now(),
+    });
+    (opencode_creds, stored_provider_count, false)
+}
+
+fn probe_opencode() -> Status {
+    let installation = if command::external_executable("opencode.exe").is_ok() {
+        Installation::External
+    } else if command::opencode_command().is_ok() {
+        Installation::Managed
+    } else {
+        return Status::new(Installation::Missing);
+    };
+    let mut status = Status::new(installation);
+    let (ver, (mut opencode_creds, mut stored_provider_count, used_cache)) =
+        std::thread::scope(|s| {
+            let v = s.spawn(|| cached_local_version(Agent::OpenCodeChat));
+            let c = load_opencode_stored_credentials(true);
+            (v.join().ok().flatten(), c)
+        });
+    status.version = ver;
+
+    let append_env_creds = |creds: &mut Vec<OpenCodeCredential>| {
+        for env_key in ["OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"] {
+            if let Ok(val) = std::env::var(env_key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    push_unique_opencode_cred(
+                        creds,
+                        OpenCodeCredential {
+                            token: trimmed.to_owned(),
+                            identity: Some(Identity::ApiKey),
+                            is_go_specific: false,
+                            active: false,
+                        },
+                    );
+                }
+            }
+        }
+    };
+    append_env_creds(&mut opencode_creds);
+
     if !opencode_creds.is_empty() {
-        status.signed_in = Some(true);
-        status.identity = opencode_creds
-            .iter()
-            .find_map(|cred| cred.identity.clone())
-            .or_else(|| Some(Identity::Label("OpenCode".into())));
+        for attempt in 0..2 {
+            status.signed_in = Some(true);
+            status.identity = opencode_creds
+                .iter()
+                .find_map(|cred| cred.identity.clone())
+                .or_else(|| Some(Identity::Label("OpenCode".into())));
 
-        let mut saw_no_subscription = false;
-        let mut saw_unauthorized = false;
-        let mut saw_transient = false;
+            let mut saw_no_subscription = false;
+            let mut saw_unauthorized = false;
+            let mut saw_transient = false;
 
-        for cred in &opencode_creds {
-            match fetch_opencode_go_usage(&cred.token) {
-                OpenCodeGoUsageOutcome::Loaded(usage) => {
-                    if status.read_opencode_go_usage(&usage) {
-                        if let Some(identity) = &cred.identity {
-                            status.identity = Some(identity.clone());
+            for cred in &opencode_creds {
+                match fetch_opencode_go_usage(&cred.token) {
+                    OpenCodeGoUsageOutcome::Loaded(usage) => {
+                        if status.read_opencode_go_usage(&usage) {
+                            if let Some(identity) = &cred.identity {
+                                status.identity = Some(identity.clone());
+                            }
+                            return status;
                         }
-                        return status;
+                        saw_transient = true;
                     }
-                    saw_transient = true;
-                }
-                OpenCodeGoUsageOutcome::NoSubscription => {
-                    saw_no_subscription = true;
-                }
-                OpenCodeGoUsageOutcome::Unauthorized => {
-                    saw_unauthorized = true;
-                }
-                OpenCodeGoUsageOutcome::TransientFailure => {
-                    saw_transient = true;
+                    OpenCodeGoUsageOutcome::NoSubscription => {
+                        saw_no_subscription = true;
+                    }
+                    OpenCodeGoUsageOutcome::Unauthorized => {
+                        saw_unauthorized = true;
+                    }
+                    OpenCodeGoUsageOutcome::TransientFailure => {
+                        saw_transient = true;
+                    }
                 }
             }
-        }
 
-        if !saw_transient {
-            if saw_no_subscription {
-                status.quota_note = Some(opencode_no_go_subscription_hint().into());
-            } else if saw_unauthorized {
-                status.quota_note = Some(opencode_unauthenticated_hint().into());
+            if attempt == 0 && used_cache && saw_unauthorized {
+                let (fresh_creds, fresh_count, _) = load_opencode_stored_credentials(false);
+                stored_provider_count = fresh_count;
+                opencode_creds = fresh_creds;
+                append_env_creds(&mut opencode_creds);
+                if !opencode_creds.is_empty() {
+                    continue;
+                }
+                break;
             }
+
+            if !saw_transient {
+                if saw_no_subscription {
+                    status.quota_note = Some(opencode_no_go_subscription_hint().into());
+                } else if saw_unauthorized {
+                    status.quota_note = Some(opencode_unauthenticated_hint().into());
+                }
+            }
+            return status;
         }
-        return status;
     }
 
     if stored_provider_count > 0 {
@@ -1353,7 +1789,7 @@ fn probe_codebuddy() -> Status {
         return Status::new(Installation::Missing);
     };
     let mut status = Status::new(installation);
-    status.version = local_version(Agent::CodeBuddyChat);
+    status.version = cached_local_version(Agent::CodeBuddyChat);
     if ["CODEBUDDY_API_KEY", "CODEBUDDY_AUTH_TOKEN"]
         .iter()
         .any(|key| std::env::var(key).is_ok_and(|val| !val.trim().is_empty()))
@@ -1426,7 +1862,7 @@ fn probe_pi() -> Status {
         return Status::new(Installation::Missing);
     };
     let mut status = Status::new(installation);
-    status.version = local_version(Agent::PiChat);
+    status.version = cached_local_version(Agent::PiChat);
     let dir = pi_agent_dir();
     let auth_count = dir
         .as_ref()
@@ -2086,5 +2522,48 @@ mod tests {
             classify_opencode_go_usage_response(503, ""),
             OpenCodeGoUsageOutcome::TransientFailure
         );
+    }
+
+    #[test]
+    fn agy_markdown_usage_parses_groups_orders_windows_and_handles_resets() {
+        let md = "\
+### Session
+- Context: 0 / 1048576 tokens (0%)
+- Total tokens: 0
+
+### Quota
+- **Gemini Models**
+  - Weekly Limit Remaining: 26% (resets 2027-01-03 01:06 UTC)
+  - Five Hour Limit Remaining: 43% (resets 2027-01-01T08:41:24Z)
+- **Claude and GPT models**
+  - Weekly Limit Remaining: 100%
+  - Five Hour Limit Remaining: 100%
+";
+        let mut status = Status::new(Installation::Managed);
+        assert!(status.read_agy_usage_markdown(md));
+        assert_eq!(status.groups.len(), 2);
+        assert_eq!(status.groups[0].name, "Gemini");
+        let gemini = &status.groups[0].windows;
+        assert_eq!(gemini.len(), 2);
+        assert_eq!(gemini[0].label, "5h");
+        assert_eq!(gemini[0].remaining, 43.);
+        assert_eq!(
+            gemini[0].resets_at.unwrap().to_rfc3339(),
+            "2027-01-01T08:41:24+00:00"
+        );
+        assert_eq!(gemini[1].label, "Weekly");
+        assert_eq!(gemini[1].remaining, 26.);
+        assert_eq!(
+            gemini[1].resets_at.unwrap().to_rfc3339(),
+            "2027-01-03T01:06:00+00:00"
+        );
+
+        assert_eq!(status.groups[1].name, "Claude / GPT");
+        assert_eq!(status.groups[1].windows.len(), 2);
+        assert_eq!(status.groups[1].windows[0].remaining, 100.);
+        assert!(status.groups[1].windows[0].resets_at.is_none());
+
+        let mut empty = Status::new(Installation::Managed);
+        assert!(!empty.read_agy_usage_markdown("### Session\n- Total tokens: 0\n"));
     }
 }

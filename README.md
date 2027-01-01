@@ -37,7 +37,7 @@
 
 <img src="assets/readme/feat-terminal.svg" alt="" align="absmiddle">&nbsp;**开发工具**&emsp;内置 Ghostty VT 终端。在对话中用 `@` 引用文件、Git 变更、会话、消息、模型和记忆。
 
-<img src="assets/readme/feat-mobile.svg" alt="" align="absmiddle">&nbsp;**多机同步**&emsp;配对多台电脑和手机，在同一侧栏查看各台主机的项目，实时同步回复、待发队列和未读状态。
+<img src="assets/readme/feat-mobile.svg" alt="" align="absmiddle">&nbsp;**多机同步**&emsp;在工作台标题栏切换本机与已配对的电脑，实时同步回复、待发队列和未读状态。
 
 <img src="assets/readme/feat-schedule.svg" alt="" align="absmiddle">&nbsp;**任务调度**&emsp;支持 Cron 定时任务、全局 / 项目 / Bot 三级记忆、`SKILL.md` 技能及本地和远程 MCP 服务。
 
@@ -113,7 +113,9 @@ yi --cloud office session list --json
 
 `--cloud` 接受稳定主机 ID 或无冲突的主机名。主机上的 `yi host devices` 列出已授权设备，`yi host revoke <id>` 撤销该设备。客户端可用 `yi host forget <id>` 删除本机配对记录和快照。
 
-`yi-code --connect` 在同一侧栏按项目归组展示多台主机的工作区。断线时可只读查看本地保存的有界快照，重连后订阅按游标补齐增量，断线前的写入不会自动重放。项目和工作树路径指向主机，`--file` 和 `--attach` 从发起命令的电脑读取。
+配对成功后，点击标题栏右侧的**电脑名称**即可在原窗口切换机器。侧栏显示当前机器的项目和会话。切回来时，工作台会恢复这台机器上次选中的会话、已打开的标签和未发送的草稿。
+
+`yi-code --connect` 使用同一套工作台界面。断线时可只读查看本地保存的快照，重连后订阅按游标补齐增量。项目和工作树路径指向主机，`--file` 和 `--attach` 从发起命令的电脑读取。终端、文件浏览和 Git 操作需要在主机上打开。
 
 ### 跨机派单
 

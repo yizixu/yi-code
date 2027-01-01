@@ -31,7 +31,7 @@ use yi_session::{agent, attachment, i18n, question, schedule, tf};
 #[derive(Parser)]
 #[command(name = "yi-code", group(clap::ArgGroup::new("client").args(["connect", "watch_session"])))]
 struct Arguments {
-    /// Open the main chat connected to a running engine
+    /// Open the workbench connected to a running engine
     #[arg(long, value_name = "SESSION_ID", value_parser = session_id)]
     connect: Option<Option<String>>,
     /// Observe a session in a standalone window
@@ -86,7 +86,9 @@ fn main() {
         if let Some(id) = args.watch_session {
             ui::session_view::run(dir, client, id);
         } else {
-            ui::session_view::run_connected(dir, client, args.connect.flatten());
+            run_workbench(dir, move |dir, window, cx| {
+                ui::Workspace::connected(dir, client, args.connect.flatten(), window, cx)
+            });
         }
         return;
     }

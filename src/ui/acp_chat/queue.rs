@@ -28,16 +28,27 @@ impl Workspace {
             .map_or(Agent::AntigravityChat, |s| s.agent);
         let generation = chat.generation;
         let list_id = drag_sort::SortListId::QueuedMessages(generation);
-        let can_reorder = !disabled && queue.len() > 1;
+        let can_reorder = self.connection.is_none() && !disabled && queue.len() > 1;
         let ids: Vec<Uuid> = queue.iter().map(|m| m.id).collect();
         let frosted = self.settings.appearance.frosted_glass;
         let mut rows = Vec::with_capacity(queue.len());
         for (index, message) in queue.iter().enumerate() {
             let msg_id = message.id;
             let id = SharedString::from(format!("queued-message-{msg_id}"));
-            let count = message.attachments.images.len()
-                + message.attachments.files.len()
-                + message.attachments.contexts.len();
+            let count = match self.connected_chat() {
+                Some(view) => view
+                    .read(cx)
+                    .snapshot
+                    .queue
+                    .get(index)
+                    .filter(|item| item.id == msg_id)
+                    .map_or(0, |item| item.attachment_count),
+                None => {
+                    message.attachments.images.len()
+                        + message.attachments.files.len()
+                        + message.attachments.contexts.len()
+                }
+            };
             let text = if message.notification {
                 t(
                     "Collaboration result · pending summary",
@@ -118,6 +129,7 @@ impl Workspace {
                     chat,
                     message,
                     index,
+                    count,
                     disabled,
                     provider_available,
                     cx,
@@ -227,6 +239,7 @@ impl Workspace {
         chat: &Chat,
         message: &QueuedMessage,
         index: usize,
+        attachment_count: usize,
         disabled: bool,
         provider_available: bool,
         cx: &Context<Self>,
@@ -242,10 +255,15 @@ impl Workspace {
         let workspace = cx.weak_entity();
         let target_slug = slug.to_owned();
         let can_edit = !message.notification
+            && (self.connection.is_none() || attachment_count == 0)
             && chat.core.phase.accepts_input()
             && self.chat_surface_input(surface).read(cx).value().is_empty()
             && chat.draft_attachments.is_empty()
             && chat.attachment_import.is_none();
+        let can_scratch = self.connection.is_none()
+            && !message.notification
+            && attachment_count == 0
+            && !message.text.trim().is_empty();
         let actions = [
             (
                 t("Steer current turn", "插入当前轮"),
@@ -266,6 +284,13 @@ impl Workspace {
                 IconName::Pencil,
                 QueuedAction::Edit,
                 can_edit,
+                false,
+            ),
+            (
+                t("Move to scratchpad", "转为随手记"),
+                IconName::FilePenLine,
+                QueuedAction::MoveToScratchpad,
+                can_scratch,
                 false,
             ),
             (

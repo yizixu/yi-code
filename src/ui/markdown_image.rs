@@ -56,6 +56,26 @@ impl ImageTarget {
         resolve_target(raw, base_dir, user_home_dir().as_deref(), cfg!(windows))
     }
 
+    fn for_message(raw: &str, base_dir: Option<&Path>, remote: bool) -> Result<Self, String> {
+        if !remote {
+            return Self::resolve(raw, base_dir);
+        }
+        // A host path may also exist on this computer. Never probe it on the client.
+        let uri = raw.trim();
+        if uri
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        {
+            return Ok(Self::DataUrl(uri.to_owned()));
+        }
+        if let Ok(url) = Url::parse(uri)
+            && matches!(url.scheme(), "http" | "https")
+        {
+            return Ok(Self::Remote(url.to_string()));
+        }
+        Err(t("Image is on the host computer", "图片保存在主机上").to_owned())
+    }
+
     fn display_label(&self) -> String {
         match self {
             Self::Local(path) => path
@@ -137,7 +157,7 @@ pub(super) fn register(extensions: MarkdownExtensions) -> MarkdownExtensions {
     extensions
         .block_parser(parse_image_block)
         .block_renderer(IMAGE_BLOCK_NODE_NAME, |node, window, cx| {
-            render_image_block(node, None, None, window, cx)
+            render_image_block(node, None, false, None, window, cx)
         })
 }
 
@@ -146,15 +166,42 @@ pub(super) fn attach_text_view(
     base_dir: Option<PathBuf>,
     on_preview: Option<PreviewCallback>,
 ) -> TextView {
+    attach_images(view, base_dir, false, on_preview)
+}
+
+pub(super) fn attach_remote_text_view(
+    view: TextView,
+    on_preview: Option<PreviewCallback>,
+) -> TextView {
+    let view = view.link(|link, _| {
+        let url = Url::parse(&link.url).ok()?;
+        matches!(url.scheme(), "http" | "https").then(|| link.clone())
+    });
+    attach_images(view, None, true, on_preview)
+}
+
+fn attach_images(
+    view: TextView,
+    base_dir: Option<PathBuf>,
+    remote: bool,
+    on_preview: Option<PreviewCallback>,
+) -> TextView {
     let block_base = base_dir.clone();
     let inline_base = base_dir.clone();
     let diagram_base = base_dir;
     let diagram_preview = on_preview.clone();
     super::diagram::attach_text_view(
         view.markdown_block_renderer(IMAGE_BLOCK_NODE_NAME, move |node, window, cx| {
-            render_image_block(node, block_base.as_deref(), on_preview.clone(), window, cx)
+            render_image_block(
+                node,
+                block_base.as_deref(),
+                remote,
+                on_preview.clone(),
+                window,
+                cx,
+            )
         })
-        .image_source(move |uri| inline_image_source(uri, inline_base.as_deref())),
+        .image_source(move |uri| inline_image_source(uri, inline_base.as_deref(), remote)),
         diagram_base,
         diagram_preview,
     )
@@ -197,8 +244,8 @@ fn parse_image_block(node: &Node, cx: &MarkdownParseContext<'_>) -> Option<Markd
     )
 }
 
-fn inline_image_source(uri: &SharedUri, base_dir: Option<&Path>) -> ImageSource {
-    let target = match ImageTarget::resolve(uri.as_ref(), base_dir) {
+fn inline_image_source(uri: &SharedUri, base_dir: Option<&Path>, remote: bool) -> ImageSource {
+    let target = match ImageTarget::for_message(uri.as_ref(), base_dir, remote) {
         Ok(target) => target,
         Err(reason) => {
             let reason = Arc::new(anyhow::anyhow!(reason));
@@ -313,6 +360,7 @@ fn lookup_or_schedule(target: &ImageTarget, cx: &mut App) -> LookupState {
 fn render_image_block(
     node: &MarkdownNode,
     base_dir: Option<&Path>,
+    remote: bool,
     on_preview: Option<PreviewCallback>,
     window: &mut Window,
     cx: &mut App,
@@ -345,7 +393,7 @@ fn render_image_block(
             )
         };
 
-    let target = match ImageTarget::resolve(&block.url, base_dir) {
+    let target = match ImageTarget::for_message(&block.url, base_dir, remote) {
         Ok(target) => target,
         Err(reason) => {
             let label = non_empty_label(&block.alt, block.title.as_deref(), &block.url);
@@ -1139,6 +1187,23 @@ mod tests {
 
     #[test]
     fn resolves_remote_and_data_urls_and_rejects_unsafe_schemes() {
+        for path in [
+            "file:///D:/shot.png",
+            "D:/shot.png",
+            "/tmp/shot.png",
+            "~/shot.png",
+            "./shot.png",
+        ] {
+            assert!(ImageTarget::for_message(path, Some(Path::new(".")), true).is_err());
+        }
+        assert!(matches!(
+            ImageTarget::for_message("https://example.com/image.png", None, true),
+            Ok(ImageTarget::Remote(_))
+        ));
+        assert!(matches!(
+            ImageTarget::for_message("data:image/png;base64,aA==", None, true),
+            Ok(ImageTarget::DataUrl(_))
+        ));
         assert_eq!(
             resolve_target("https://example.com/a.png?v=1", None, None, true),
             Ok(ImageTarget::Remote(

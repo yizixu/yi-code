@@ -10,7 +10,10 @@ use gpui::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{OnceCell, RefCell},
+    rc::Rc,
+};
 
 pub(super) mod search;
 pub(super) mod subagents;
@@ -120,6 +123,7 @@ pub(in crate::ui) struct Transcript {
     pub(in crate::ui) list: ListState,
     rows: Vec<TranscriptRow>,
     pending_cards: HashMap<Uuid, usize>,
+    codex_outcomes: OnceCell<subagents::CodexOutcomes>,
     plan_row: Option<usize>,
     plan_revision: u64,
     indexed_entries: usize,
@@ -156,6 +160,7 @@ impl Default for Transcript {
             list,
             rows: Vec::new(),
             pending_cards: HashMap::new(),
+            codex_outcomes: OnceCell::new(),
             plan_row: None,
             plan_revision: 0,
             indexed_entries: 0,
@@ -236,6 +241,10 @@ impl Transcript {
 
     pub(super) fn indexed_entries(&self) -> usize {
         self.indexed_entries
+    }
+
+    pub(super) fn invalidate_codex_outcomes(&mut self) {
+        self.codex_outcomes.take();
     }
 
     /// Records `range` as appended just now so their rows can animate in.
@@ -584,6 +593,7 @@ pub(super) struct MessageDetails {
     pub(super) notification: Option<Uuid>,
     pub(super) ended_at: Option<chrono::DateTime<chrono::Local>>,
     pub(super) elapsed: Option<Duration>,
+    pub(super) avg_tokens_per_sec: Option<f32>,
     pub(super) steer: Option<SteerStatus>,
     pub(super) suppressed: bool,
     pub(super) images: Vec<Arc<RenderImage>>,
@@ -596,6 +606,7 @@ impl From<ReplyTiming> for MessageDetails {
             ended_at: chrono::DateTime::from_timestamp_millis(timing.completed_at_ms)
                 .map(|time| time.with_timezone(&chrono::Local)),
             elapsed: Some(timing.elapsed),
+            avg_tokens_per_sec: timing.avg_tokens_per_sec,
             steer: None,
             ..Self::default()
         }
@@ -1400,6 +1411,15 @@ impl Chat {
     }
 
     pub(super) fn tool_update(&mut self, update: ToolCallUpdate) {
+        if self.transcript.codex_outcomes.get().is_some()
+            && (update.fields.name.as_deref() == Some("codex/subagent")
+                || self
+                    .tools
+                    .get(&update.tool_call_id)
+                    .is_some_and(|tool| tool.canonical_tool_name() == Some("codex/subagent")))
+        {
+            self.transcript.invalidate_codex_outcomes();
+        }
         if self.transcript.search_valid_rows.is_some() {
             // New calls merge into the last tool group or append a fresh entry.
             let index = if self.tools.contains_key(&update.tool_call_id) {
@@ -1462,19 +1482,27 @@ impl Workspace {
         } else if let Some(TranscriptRow::Entries(range)) = current {
             let first = range.start;
             if let Entry::Message(role, _, text, timing) = &chat.entries[first] {
-                content.child(self.chat_message(
-                    slug,
-                    row_index,
-                    first,
-                    *role,
-                    text,
-                    timing.as_ref(),
-                    chat,
-                    search_match,
-                    transcript_width,
-                    window,
-                    cx,
-                ))
+                let truncated = self
+                    .connected_chat()
+                    .and_then(|view| view.read(cx).snapshot.messages.get(first))
+                    .is_some_and(|message| message.truncated);
+                content
+                    .when(truncated, |column| {
+                        column.child(hint(t("Showing end of message only", "仅显示消息末尾"), cx))
+                    })
+                    .child(self.chat_message(
+                        slug,
+                        row_index,
+                        first,
+                        *role,
+                        text,
+                        timing.as_ref(),
+                        chat,
+                        search_match,
+                        transcript_width,
+                        window,
+                        cx,
+                    ))
             } else {
                 content.child(self.chat_activity(
                     slug,
@@ -1909,37 +1937,29 @@ impl Workspace {
         } else {
             col().min_w_0().py_2().gap_1p5().w_full()
         };
-        let bot_sender_name = (!is_user && is_turn_first_agent_message(&chat.entries, index))
+        let bot_sender = (!is_user && is_turn_first_agent_message(&chat.entries, index))
             .then(|| {
                 self.view
                     .library
                     .session_workspace(slug)
                     .and_then(|(_, _, task)| task.bot_id)
                     .and_then(|id| self.view.library.global_bot(id))
-                    .map(|bot| bot.name.clone())
+                    .map(|bot| (bot.name.clone(), bot.resolved_avatar()))
             })
             .flatten();
         let message = message
-            .when_some(bot_sender_name, |d, bot_name| {
+            .when_some(bot_sender, |d, (bot_name, bot_avatar)| {
                 let theme = cx.theme();
                 d.child(
                     row()
                         .items_center()
                         .gap_1p5()
                         .pb_0p5()
-                        .child(
-                            row()
-                                .size(px(18.))
-                                .flex_shrink_0()
-                                .justify_center()
-                                .rounded(px(6.))
-                                .bg(theme.primary.opacity(0.14))
-                                .child(
-                                    Icon::new(gpui::assets::IconName::Bot)
-                                        .with_size(px(11.))
-                                        .text_color(theme.primary),
-                                ),
-                        )
+                        .child(crate::ui::bots::bot_pixel_avatar(
+                            bot_avatar,
+                            px(18.),
+                            px(6.),
+                        ))
                         .child(
                             div()
                                 .text_xs()
@@ -2180,20 +2200,34 @@ impl Workspace {
                         })
                         .min_w_0()
                         .child(crate::ui::appearance::markdown_accent(
-                            crate::ui::markdown_image::attach_text_view(
-                                message_view(
-                                    &md_state,
-                                    streaming,
-                                    is_user,
-                                    transcript_width,
-                                    &surfaces,
-                                    window,
-                                    cx,
-                                )
-                                .on_link_click(Self::chat_link_handler(cx)),
-                                self.session_work_dir(slug),
-                                Some(self.image_preview_callback(cx)),
-                            ),
+                            message_view(
+                                &md_state,
+                                streaming,
+                                is_user,
+                                transcript_width,
+                                &surfaces,
+                                window,
+                                cx,
+                            )
+                            .on_link_click(Self::chat_link_handler(cx))
+                            .map(|view| {
+                                let preview = Some(self.image_preview_callback(cx));
+                                if self
+                                    .connection
+                                    .as_ref()
+                                    .is_some_and(|host| host.client.cloud_id().is_some())
+                                {
+                                    crate::ui::markdown_image::attach_remote_text_view(
+                                        view, preview,
+                                    )
+                                } else {
+                                    crate::ui::markdown_image::attach_text_view(
+                                        view,
+                                        self.session_work_dir(slug),
+                                        preview,
+                                    )
+                                }
+                            }),
                             cx,
                         ))
                         .when_some(pending_fallback, |d, fallback| {
@@ -2282,7 +2316,12 @@ impl Workspace {
         } else {
             turn_agent_parts(&chat.entries, row_end).next().is_some()
         };
-        let has_time_meta = timing.is_some_and(|t| t.elapsed.is_some() || t.ended_at.is_some());
+        let avg_speed_label = (!is_user)
+            .then(|| turn_average_tokens_per_sec(&chat.entries, row_end, timing))
+            .flatten()
+            .and_then(super::token_speed::format_avg_tokens_per_sec);
+        let has_time_meta = timing.is_some_and(|t| t.elapsed.is_some() || t.ended_at.is_some())
+            || avg_speed_label.is_some();
         let actions = row()
             .items_center()
             .gap_1p5()
@@ -2319,7 +2358,7 @@ impl Workspace {
                         .accessibility_label(t("Copy message", "复制消息")),
                 )
             })
-            .when(can_regenerate, |r| {
+            .when(can_regenerate && self.connection.is_none(), |r| {
                 r.child(
                     Button::new(("regenerate-message", anchor_index))
                         .ghost()
@@ -2350,35 +2389,37 @@ impl Workspace {
                         })),
                 )
             })
-            .child(
-                Button::new(("fork-message", anchor_index))
-                    .ghost()
-                    .xsmall()
-                    .size(px(22.))
-                    .rounded(px(6.))
-                    .icon(Icon::new(gpui::assets::IconName::GitBranch).with_size(px(13.)))
-                    .disabled(busy)
-                    .tooltip(if is_user {
-                        t(
-                            "Fork new session from this prompt",
-                            "从此条提问分叉出新会话",
-                        )
-                    } else {
-                        t("Fork new session from here", "从这里分叉出新会话")
-                    })
-                    .accessibility_label(t("Fork new session from here", "从这里分叉出新会话"))
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        s.click(
-                            Click::Chat(ChatAction::ForkFrom(
-                                fork_slug.clone(),
-                                generation,
-                                anchor_index,
-                            )),
-                            w,
-                            cx,
-                        );
-                    })),
-            )
+            .when(self.connection.is_none(), |r| {
+                r.child(
+                    Button::new(("fork-message", anchor_index))
+                        .ghost()
+                        .xsmall()
+                        .size(px(22.))
+                        .rounded(px(6.))
+                        .icon(Icon::new(gpui::assets::IconName::GitBranch).with_size(px(13.)))
+                        .disabled(busy)
+                        .tooltip(if is_user {
+                            t(
+                                "Fork new session from this prompt",
+                                "从此条提问分叉出新会话",
+                            )
+                        } else {
+                            t("Fork new session from here", "从这里分叉出新会话")
+                        })
+                        .accessibility_label(t("Fork new session from here", "从这里分叉出新会话"))
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.click(
+                                Click::Chat(ChatAction::ForkFrom(
+                                    fork_slug.clone(),
+                                    generation,
+                                    anchor_index,
+                                )),
+                                w,
+                                cx,
+                            );
+                        })),
+                )
+            })
             .when(has_time_meta, |d| {
                 d.child(div().w(px(1.)).h(px(12.)).mx_0p5().bg(surfaces.line))
                     .child(
@@ -2404,7 +2445,8 @@ impl Workspace {
                         .map(|ended_at| format!("{prefix} {}", ended_at.format("%H:%M:%S")))
                 }),
                 |d, label| d.child(hint(label, cx)),
-            );
+            )
+            .when_some(avg_speed_label, |d, label| d.child(hint(label, cx)));
 
         let footer = row()
             .id(("message-footer", anchor_index))
@@ -2413,7 +2455,18 @@ impl Workspace {
             .h(MESSAGE_FOOTER_HEIGHT)
             .items_center()
             .gap_1p5()
-            .map(|row| if is_user { row.self_end() } else { row });
+            .map(|row| {
+                if is_user {
+                    row.self_end()
+                } else if can_copy {
+                    // Cancel `Clipboard`'s `Size::XSmall` ghost button inset (`(1.25rem - 0.75rem) / 2`)
+                    // so the leading icon aligns flush with the transcript left edge and activity icons.
+                    row.ml(rems(-0.25))
+                } else {
+                    // Leading `22px` ghost button with `13px` icon has a `4.5px` horizontal inset.
+                    row.ml(px(-4.5))
+                }
+            });
 
         if let Some(steer) = steer_status {
             let hover_actions = actions
@@ -2466,7 +2519,7 @@ impl Workspace {
             .active_turn
             .as_ref()
             .is_some_and(|turn| first >= turn.first_entry);
-        let mut subagents = subagents::Activity::default();
+        let mut subagents = subagents::Activity::new(chat, first + entries.len(), in_active_turn);
         let mut helpers = Vec::new();
         for entry in entries {
             match entry {
@@ -2475,7 +2528,7 @@ impl Workspace {
                     tools += ids.len();
                     for id in ids {
                         let tool = &chat.tools[id];
-                        subagents.record(id, tool, &chat.subagent_states);
+                        subagents.record(id, tool);
                         if let Some(receipt) = tool.helper_receipt(slug)
                             && !helpers.contains(&receipt)
                         {
@@ -3216,6 +3269,7 @@ impl Transcript {
         text: &str,
         user: bool,
         streaming: bool,
+        remote: bool,
         transcript_width: f32,
         window: &Window,
         cx: &mut Context<V>,
@@ -3261,7 +3315,10 @@ impl Transcript {
                         &surfaces,
                         window,
                         cx,
-                    ),
+                    )
+                    .when(remote, |view| {
+                        crate::ui::markdown_image::attach_remote_text_view(view, None)
+                    }),
                     cx,
                 )),
         )
@@ -3992,6 +4049,42 @@ pub(super) fn turn_timing_key(entries: &[Entry], prompt_index: usize) -> Option<
     target
 }
 
+fn turn_average_tokens_per_sec(
+    entries: &[Entry],
+    row_end: usize,
+    timing: Option<&MessageDetails>,
+) -> Option<f32> {
+    if let Some(rate) = timing.and_then(|t| t.avg_tokens_per_sec)
+        && rate.is_finite()
+        && rate >= 1.0
+    {
+        return Some(rate);
+    }
+    let elapsed = timing.and_then(|t| t.elapsed)?;
+    let elapsed_secs = elapsed.as_secs_f64();
+    if elapsed_secs <= 0.0 {
+        return None;
+    }
+    let end = row_end.min(entries.len());
+    let start = turn_prompt_index(entries, end).map_or(0, |user_index| user_index + 1);
+    let mut est_tokens = 0.0_f64;
+    for entry in &entries[start..end] {
+        match entry {
+            Entry::Tools { .. } => return None,
+            Entry::Message(RoleInChat::Agent, _, text, _)
+            | Entry::Thought { text, .. } => {
+                est_tokens += super::token_speed::estimate_chunk_tokens(text);
+            }
+            _ => {}
+        }
+    }
+    if est_tokens < 1.0 {
+        return None;
+    }
+    let rate = (est_tokens / elapsed_secs.max(0.25)) as f32;
+    (rate.is_finite() && rate >= 1.0).then_some(rate)
+}
+
 fn turn_interrupted(entries: &[Entry], tools: &HashMap<ToolCallId, Tool>, row_end: usize) -> bool {
     let end = row_end.min(entries.len());
     let start = turn_prompt_index(entries, end).map_or(0, |user_index| user_index + 1);
@@ -4070,13 +4163,20 @@ fn render_steer_status(
 fn render_thinking_footer(chat: &Chat, turn: &ActiveTurn, cx: &App) -> Stateful<Div> {
     let surfaces = Surfaces::new(cx);
     let elapsed = compact_elapsed_label(turn.started_at.elapsed());
+    let speed = super::token_speed::format_tokens_per_sec(chat.live_tokens_per_sec(Instant::now()));
     row()
         .id("chat-thinking")
         .h(MESSAGE_FOOTER_HEIGHT)
         .items_center()
         .gap_2()
         .text_sm()
-        .child(loading_bars(cx.theme().ring, 0.5))
+        .child(
+            row()
+                .w(px(15.))
+                .justify_center()
+                .flex_shrink_0()
+                .child(loading_bars(cx.theme().ring, 0.5)),
+        )
         .child(
             row()
                 .items_center()
@@ -4093,7 +4193,14 @@ fn render_thinking_footer(chat: &Chat, turn: &ActiveTurn, cx: &App) -> Stateful<
                 .child(
                     label("chat-thinking-elapsed", elapsed)
                         .text_color(surfaces.mut_fg.opacity(0.85)),
-                ),
+                )
+                .when_some(speed, |d, rate| {
+                    d.child(div().text_color(surfaces.mut_fg.opacity(0.65)).child("·"))
+                        .child(
+                            label("chat-thinking-speed", rate)
+                                .text_color(surfaces.mut_fg.opacity(0.85)),
+                        )
+                }),
         )
 }
 
@@ -5141,6 +5248,7 @@ mod tests {
                 ReplyTiming {
                     completed_at_ms: 1_700_000_000_000 + elapsed * 1000,
                     elapsed: Duration::from_secs(elapsed as u64),
+                    avg_tokens_per_sec: None,
                 },
             )?;
             chat.entries.extend([prompt, reply]);
@@ -5628,10 +5736,12 @@ mod tests {
         let timing_with_text = ReplyTiming {
             completed_at_ms: 1_760_000_000_000,
             elapsed: Duration::from_secs(2730),
+            avg_tokens_per_sec: None,
         };
         let timing_activity_only = ReplyTiming {
             completed_at_ms: 1_760_000_120_000,
             elapsed: Duration::from_secs(45),
+            avg_tokens_per_sec: None,
         };
 
         // Turn 1: text message followed by trailing thought (interrupted while thinking).
@@ -5725,6 +5835,66 @@ mod tests {
             Some(Duration::from_secs(45))
         );
         Ok(())
+    }
+
+    #[test]
+    fn turn_average_tokens_per_sec_prefers_saved_and_falls_back_for_pure_text_turns() {
+        let entries = vec![
+            Entry::Message(RoleInChat::User, None, "测试".into(), None),
+            Entry::Thought {
+                id: None,
+                text: "先思考一下".into(),
+                expanded: false,
+            },
+            Entry::Message(
+                RoleInChat::Agent,
+                None,
+                "a".repeat(320),
+                Some(super::MessageDetails {
+                    elapsed: Some(Duration::from_secs(4)),
+                    avg_tokens_per_sec: Some(55.5),
+                    ..super::MessageDetails::default()
+                }),
+            ),
+        ];
+        // Saved active-generation average takes precedence over total-elapsed fallback.
+        let saved = super::turn_average_tokens_per_sec(
+            &entries,
+            entries.len(),
+            match &entries[2] {
+                Entry::Message(_, _, _, details) => details.as_ref(),
+                _ => None,
+            },
+        );
+        assert_eq!(saved, Some(55.5));
+
+        // Legacy timing without saved avg_tokens_per_sec estimates from turn text / elapsed.
+        let legacy_details = super::MessageDetails {
+            elapsed: Some(Duration::from_secs(4)),
+            ..super::MessageDetails::default()
+        };
+        let fallback =
+            super::turn_average_tokens_per_sec(&entries, entries.len(), Some(&legacy_details))
+                .expect("fallback rate");
+        assert!(
+            (fallback - 20.875).abs() < 0.2,
+            "expected ~(80 + 3.5) / 4 = 20.875 tok/s, got {fallback}"
+        );
+
+        // Legacy turns that included tool calls skip fallback (elapsed includes tool wait).
+        let with_tools = vec![
+            Entry::Message(RoleInChat::User, None, "测试".into(), None),
+            Entry::Tools { ids: vec![] },
+            Entry::Message(RoleInChat::Agent, None, "a".repeat(320), None),
+        ];
+        assert_eq!(
+            super::turn_average_tokens_per_sec(
+                &with_tools,
+                with_tools.len(),
+                Some(&legacy_details)
+            ),
+            None
+        );
     }
 
     #[test]

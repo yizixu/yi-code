@@ -2421,6 +2421,115 @@ impl Workspace {
                         }))
                 })
             })
+            .when(self.connection.is_none() && self.view.file.is_some(), |d| {
+                let file_path = self.view.file.as_ref().map(|f| f.path.clone()).unwrap_or_default();
+                let weak_rev = cx.weak_entity();
+                d.child(
+                    Button::new("review-ask-ai-file")
+                        .ghost()
+                        .small()
+                        .h(px(26.))
+                        .px_1p5()
+                        .rounded(px(7.))
+                        .icon(
+                            Icon::new(Asset::BotMessageSquare)
+                                .with_size(px(14.))
+                                .text_color(cx.theme().ring),
+                        )
+                        .tooltip(t(
+                            "Ask current thread or a Bot to review this file",
+                            "请当前对话/群聊或指定 Bot 复核此文件",
+                        ))
+                        .accessibility_label(t("Ask AI to review", "请 AI 复核"))
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
+                            let w_cur = weak_rev.clone();
+                            let path_cur = file_path.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(t(
+                                    "Insert into current chat / group",
+                                    "发送到当前对话 / 群聊",
+                                ))
+                                .icon(Asset::MessageSquare)
+                                .on_click(move |_, w, cx| {
+                                    let prompt = tf!(
+                                        "Please review @{path_cur} for edge cases and regression risks.",
+                                        "请复核 @{path_cur} 的变更边界与潜在风险。"
+                                    );
+                                    let _ = w_cur.update(cx, |s, cx| {
+                                        if let Some(gid) = s.view.library.active_group() {
+                                            s.groups.input.update(cx, |input, cx| {
+                                                input.set_value(prompt.clone(), w, cx);
+                                                input.focus(w, cx);
+                                            });
+                                            s.ui_state.group_drafts.insert(gid, prompt);
+                                        } else if let Some(slug) =
+                                            s.view.library.session().map(|t| t.slug.clone())
+                                        {
+                                            s.chats.input.update(cx, |input, cx| {
+                                                input.set_value(prompt.clone(), w, cx);
+                                                input.focus(w, cx);
+                                            });
+                                            s.ui_state.set_draft(&slug, &prompt);
+                                        }
+                                        s.schedule_ui_state_save(cx);
+                                        cx.notify();
+                                    });
+                                }),
+                            );
+                            let bots: Vec<(Uuid, String)> = weak_rev
+                                .read_with(cx, |s, _| {
+                                    s.view
+                                        .library
+                                        .global_bots
+                                        .iter()
+                                        .map(|b| (b.id, b.name.clone()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if !bots.is_empty() {
+                                menu = menu
+                                    .separator()
+                                    .label(t("Consult Bot in Side Panel", "在右侧唤起 Bot 复核"));
+                                for (bid, bname) in bots {
+                                    let w_bot = weak_rev.clone();
+                                    let path_bot = file_path.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(tf!("Ask @{bname}", "请 @{bname} 复核"))
+                                            .icon(Asset::Bot)
+                                            .on_click(move |_, w, cx| {
+                                                let question = tf!(
+                                                    "Please review @{path_bot} for edge cases and regression risks.",
+                                                    "请复核 @{path_bot} 的变更边界与潜在风险。"
+                                                );
+                                                let _ = w_bot.update(cx, |s, cx| {
+                                                    if let Some(slug) = s
+                                                        .view
+                                                        .library
+                                                        .session()
+                                                        .map(|t| t.slug.clone())
+                                                    {
+                                                        s.start_bot_consult(
+                                                            &slug, bid, question, w, cx,
+                                                        );
+                                                    } else if let Some(ws_id) = s
+                                                        .view
+                                                        .library
+                                                        .workspace()
+                                                        .map(|ws| ws.id.clone())
+                                                    {
+                                                        s.start_bot_chat_in_workspace(
+                                                            bid, ws_id, cx,
+                                                        );
+                                                    }
+                                                });
+                                            }),
+                                    );
+                                }
+                            }
+                            menu
+                        }),
+                )
+            })
             .child(
                 Button::new("toggle-diff-wide")
                     .ghost()

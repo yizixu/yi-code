@@ -179,6 +179,7 @@ pub(super) fn reveal_horizontal_tab(handle: &ScrollHandle, index: usize) -> Opti
 /// container prepaints its children whenever the container width changes, so
 /// the active tab tracks sidebar animations and resizes smoothly in the same
 /// frame without 1-frame clipping lag or post-animation jumps.
+#[cfg(test)]
 pub(super) fn sync_horizontal_tab_for_viewport(
     handle: &ScrollHandle,
     index: usize,
@@ -229,6 +230,7 @@ pub(super) fn sync_horizontal_tab_for_viewport(
 /// Transparent layout pass-through element that updates a horizontal tab
 /// strip's `ScrollHandle` before its scrollable child prepaints, eliminating
 /// 1-frame clipping and post-animation snap during container resize/animation.
+#[cfg(test)]
 pub(super) struct HorizontalTabRevealGuard {
     child: AnyElement,
     handle: ScrollHandle,
@@ -237,6 +239,7 @@ pub(super) struct HorizontalTabRevealGuard {
     enabled: bool,
 }
 
+#[cfg(test)]
 impl HorizontalTabRevealGuard {
     pub(super) fn new(
         child: impl IntoElement,
@@ -255,6 +258,7 @@ impl HorizontalTabRevealGuard {
     }
 }
 
+#[cfg(test)]
 impl Element for HorizontalTabRevealGuard {
     type RequestLayoutState = ();
     type PrepaintState = ();

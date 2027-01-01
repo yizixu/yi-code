@@ -86,6 +86,8 @@ struct CachedMessageDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     elapsed: Option<Duration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    avg_tokens_per_sec: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     steer: Option<CachedSteerStatus>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     suppressed: bool,
@@ -97,6 +99,7 @@ impl From<&MessageDetails> for CachedMessageDetails {
             notification: details.notification.map(|id| id.to_string()),
             ended_at_ms: details.ended_at.map(|t| t.timestamp_millis()),
             elapsed: details.elapsed,
+            avg_tokens_per_sec: details.avg_tokens_per_sec,
             steer: details.steer.map(Into::into),
             suppressed: details.suppressed,
         }
@@ -112,6 +115,7 @@ impl From<CachedMessageDetails> for MessageDetails {
                 .and_then(chrono::DateTime::from_timestamp_millis)
                 .map(|time| time.with_timezone(&chrono::Local)),
             elapsed: details.elapsed,
+            avg_tokens_per_sec: details.avg_tokens_per_sec,
             steer: details.steer.map(Into::into),
             suppressed: details.suppressed,
             images: Vec::new(),
@@ -286,29 +290,66 @@ impl CachedTool {
     fn compact(tool: &Tool) -> Self {
         // Keep small input/output (e.g., subagent description, helper receipts) and merge
         // diff paths into locations so details/touched-files stay accurate.
-        let input = tool
-            .input
-            .as_ref()
-            .filter(|v| estimate_value_bytes(v) <= SMALL_TOOL_FIELD_BYTES)
-            .cloned();
-        let output = tool
-            .output
-            .as_ref()
-            .filter(|v| estimate_value_bytes(v) <= SMALL_TOOL_FIELD_BYTES)
-            .cloned();
+        let compact_field = |field: &Option<Value>, summary: fn(&Value) -> Option<Value>| {
+            let value = field.as_ref()?;
+            if estimate_value_bytes(value) <= SMALL_TOOL_FIELD_BYTES {
+                Some(value.clone())
+            } else if tool.name.as_deref() == Some("codex/subagent") {
+                summary(value)
+            } else {
+                None
+            }
+        };
         Self {
             title: tool.title.clone(),
             kind: tool.kind,
             name: tool.name.clone(),
             status: tool.status,
             interrupted: tool.interrupted.map(str::to_owned),
-            input,
+            input: compact_field(&tool.input, codex_identity),
             locations: tool.paths(),
             content: Vec::new(),
-            output,
+            output: compact_field(&tool.output, codex_states),
             edit_stats: tool.edit_stats,
         }
     }
+}
+
+// A long prompt or reply must not erase the link between a launch and its completion.
+fn codex_identity(input: &Value) -> Option<Value> {
+    let mut fields = serde_json::Map::new();
+    let mut remaining = SMALL_TOOL_FIELD_BYTES - 2;
+    for key in ["agentThreadId", "kind", "agentPath", "model"] {
+        if let Some(value) = input.get(key) {
+            let cost = key.len() + 4 + estimate_value_bytes(value);
+            if cost <= remaining {
+                remaining -= cost;
+                fields.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    (!fields.is_empty()).then_some(Value::Object(fields))
+}
+
+fn codex_states(output: &Value) -> Option<Value> {
+    let mut states = serde_json::Map::new();
+    let mut remaining = SMALL_TOOL_FIELD_BYTES - 2;
+    for (id, state) in output.as_object()? {
+        let Some(status) = state.get("status").and_then(Value::as_str) else {
+            continue;
+        };
+        if status.len() > remaining {
+            continue;
+        }
+        let summary = serde_json::json!({"status": status});
+        let cost = id.len() + 4 + estimate_value_bytes(&summary);
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        states.insert(id.clone(), summary);
+    }
+    (!states.is_empty()).then_some(Value::Object(states))
 }
 
 fn value_bytes_capped(value: &Value, cap: usize) -> usize {
@@ -835,6 +876,11 @@ fn same_tool(a: &Tool, b: &Tool) -> bool {
         && a.status == b.status
         && a.interrupted == b.interrupted
         && a.edit_stats == b.edit_stats
+        && (a.name.as_deref() != Some("codex/subagent")
+            || (a.input.as_ref().and_then(codex_identity)
+                == b.input.as_ref().and_then(codex_identity)
+                && a.output.as_ref().and_then(codex_states)
+                    == b.output.as_ref().and_then(codex_states)))
 }
 
 fn details_ended_ms(details: Option<&MessageDetails>) -> Option<i64> {
@@ -845,6 +891,13 @@ fn details_ended_ms(details: Option<&MessageDetails>) -> Option<i64> {
 
 fn details_elapsed(details: Option<&MessageDetails>) -> Option<Duration> {
     details.and_then(|d| d.elapsed)
+}
+
+fn details_avg_tps_bits(details: Option<&MessageDetails>) -> Option<u32> {
+    details
+        .and_then(|d| d.avg_tokens_per_sec)
+        .filter(|v| v.is_finite())
+        .map(f32::to_bits)
 }
 
 fn details_steer(details: Option<&MessageDetails>) -> Option<SteerStatus> {
@@ -1014,12 +1067,16 @@ pub(super) fn patch_matching_prefix(
                     *id_a = id_b.clone();
                     meaningful_change = true;
                 }
-                let live_has_timing = det_b
-                    .as_ref()
-                    .is_some_and(|d| d.ended_at.is_some() || d.elapsed.is_some());
+                let live_has_timing = det_b.as_ref().is_some_and(|d| {
+                    d.ended_at.is_some()
+                        || d.elapsed.is_some()
+                        || d.avg_tokens_per_sec.is_some()
+                });
                 if live_has_timing
                     && (details_ended_ms(det_a.as_ref()) != details_ended_ms(det_b.as_ref())
-                        || details_elapsed(det_a.as_ref()) != details_elapsed(det_b.as_ref()))
+                        || details_elapsed(det_a.as_ref()) != details_elapsed(det_b.as_ref())
+                        || details_avg_tps_bits(det_a.as_ref())
+                            != details_avg_tps_bits(det_b.as_ref()))
                 {
                     let live_det = det_b.as_ref().unwrap();
                     let target = det_a.get_or_insert_with(MessageDetails::default);
@@ -1028,6 +1085,9 @@ pub(super) fn patch_matching_prefix(
                     }
                     if live_det.elapsed.is_some() {
                         target.elapsed = live_det.elapsed;
+                    }
+                    if live_det.avg_tokens_per_sec.is_some() {
+                        target.avg_tokens_per_sec = live_det.avg_tokens_per_sec;
                     }
                     meaningful_change = true;
                 }
@@ -1604,6 +1664,42 @@ mod tests {
         writer.remove_async("slug-async".into());
         writer.flush(Duration::from_secs(2));
         assert!(load(dir.path(), "slug-async", &session).is_none());
+    }
+
+    #[test]
+    fn compact_codex_tools_keep_identity_and_notice_only_state_changes() {
+        let mut live = Tool {
+            name: Some("codex/subagent".into()),
+            status: ToolCallStatus::Completed,
+            input: Some(json!({
+                "agentThreadId": "child", "kind": "started", "agentPath": "/review",
+                "model": "small", "prompt": "p".repeat(SMALL_TOOL_FIELD_BYTES)
+            })),
+            output: Some(json!({
+                "child": {"status": "running", "message": "r".repeat(SMALL_TOOL_FIELD_BYTES)},
+                "peer": {"status": "completed"}
+            })),
+            ..Tool::default()
+        };
+        let cached: Tool = CachedTool::compact(&live).into();
+        assert_eq!(
+            cached.input,
+            Some(json!({
+                "agentThreadId": "child", "kind": "started", "agentPath": "/review", "model": "small"
+            }))
+        );
+        assert_eq!(
+            cached.output,
+            Some(json!({
+                "child": {"status": "running"}, "peer": {"status": "completed"}
+            }))
+        );
+        assert!(same_tool(&cached, &live));
+        live.output.as_mut().unwrap()["child"]["status"] = json!("completed");
+        assert!(!same_tool(&cached, &live));
+        let completed: Tool = CachedTool::compact(&live).into();
+        live.input.as_mut().unwrap()["agentThreadId"] = json!("other");
+        assert!(!same_tool(&completed, &live));
     }
 
     #[test]

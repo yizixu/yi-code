@@ -1364,7 +1364,7 @@ impl Workspace {
                                 cx.listener({
                                     let slug = slug.clone();
                                     move |s, event, w, cx| {
-                                        s.show_session_menu(&slug, false, event, w, cx)
+                                        s.show_session_menu(&slug, event, w, cx)
                                     }
                                 }),
                             )
@@ -2769,6 +2769,7 @@ mod tests {
                 fast: Some(true),
                 ..Default::default()
             },
+            avatar: None,
         };
         store.save_global_bot(bot.clone())?;
         store.run_global_bot(

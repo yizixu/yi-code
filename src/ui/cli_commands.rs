@@ -157,6 +157,26 @@ impl Workspace {
         });
     }
 
+    #[cfg(test)]
+    pub(super) fn dispatch_cli_for_test(
+        &mut self,
+        command: cli::Command,
+        reply: Reply,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_cli(
+            cli::Invocation {
+                command,
+                sender: None,
+                reply,
+                watch: None,
+            },
+            w,
+            cx,
+        );
+    }
+
     fn dispatch_cli(
         &mut self,
         invocation: cli::Invocation,
@@ -382,6 +402,7 @@ impl Workspace {
                 ));
             }
             Request::Memory { action } => return self.handle_cli_memory(action, sender, cx),
+            Request::Flow { action } => return self.handle_cli_flow(action, sender, w, cx),
             Request::Script { action } => return self.handle_cli_script(action, sender, w, cx),
             Request::Git { action } => return self.handle_cli_git(action, sender, cx),
             Request::File { action } => return self.handle_cli_file(action, sender, w, cx),

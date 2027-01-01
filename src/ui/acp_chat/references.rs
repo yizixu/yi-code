@@ -147,8 +147,13 @@ const CATEGORIES: &[Category] = &[
     PLAN, COMMAND,
 ];
 
-pub(super) fn categories() -> Rc<[Row]> {
-    CATEGORIES
+pub(super) fn categories(ws: &Workspace) -> Rc<[Row]> {
+    let visible = if ws.connection.is_some() {
+        &[SESSION, MODEL, AGENT, BOT, PROJECT, WORKSPACE, MESSAGE][..]
+    } else {
+        CATEGORIES
+    };
+    visible
         .iter()
         .map(|&category| {
             let name = category.name();
@@ -321,6 +326,7 @@ impl Reference {
     }
 }
 
+#[derive(Clone)]
 pub(super) enum Row {
     Ready(PopupItem),
     Chat {
@@ -830,7 +836,7 @@ impl Catalog {
 
     fn search(&self, ws: &Workspace, query: &str) -> Rc<[Row]> {
         if query.is_empty() {
-            return categories();
+            return categories(ws);
         }
         let query = Query::parse(query);
         let Query {
@@ -962,7 +968,9 @@ impl Catalog {
                     model(&models.current.0, &models.current.0);
                 }
             }
-            if let Some(id) = ws.settings.chat_defaults.default_model(agent) {
+            if ws.connection.is_none()
+                && let Some(id) = ws.settings.chat_defaults.default_model(agent)
+            {
                 model(id, id);
             }
             if provider.is_some() && !term.is_empty() && !seen.contains(term) {
@@ -1019,6 +1027,10 @@ impl Workspace {
         let memories = query.includes(MEMORY);
         if self.chats.popup.references.is_none() {
             self.chats.popup.references = Some(Catalog::collect(self));
+        }
+        if self.connection.is_some() {
+            self.refresh_references();
+            return;
         }
         if files {
             self.ensure_workspace_file_index(cx);

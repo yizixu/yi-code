@@ -152,6 +152,7 @@ impl Workspace {
                 self.chat_event(slug, generation, delivery, w, cx);
                 return;
             }
+            let is_previous = delivery.previous;
             let effect = chat.apply_delivery(&delivery);
             let previous_revision = chat.config_revision;
             match delivery.record {
@@ -163,7 +164,12 @@ impl Workspace {
                     }
                 }
                 Record::Event(acp::Event::ConfigSet(Ok(config))) => chat.apply_config(config),
-                Record::Event(acp::Event::Update(update)) => chat.update(*update),
+                Record::Event(acp::Event::Update(update)) => {
+                    if !is_previous {
+                        chat.record_stream_chunk(&update, Instant::now());
+                    }
+                    chat.update(*update);
+                }
                 Record::Event(acp::Event::Usage(usage)) => chat.usage.merge(usage),
                 Record::Event(acp::Event::InjectedPrompt(text)) => {
                     chat.injected_prompt = Some(text)
@@ -177,9 +183,14 @@ impl Workspace {
                     }
                 }
                 Record::Posted(post) => chat.restore_post(post, true),
-                Record::Finished(_, timing) => {
+                Record::Finished(_, mut timing) => {
                     chat.notification_turn = None;
+                    if !is_previous && timing.avg_tokens_per_sec.is_none() {
+                        timing.avg_tokens_per_sec =
+                            chat.token_speed.average_tokens_per_sec(timing.elapsed);
+                    }
                     if chat.active_turn.take().is_some() {
+                        chat.token_speed.reset();
                         let Effect::Finished(outcome) = effect else {
                             return;
                         };

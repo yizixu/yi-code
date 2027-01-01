@@ -86,10 +86,89 @@ pub(in crate::ui::acp_chat) struct InvokeQuery {
     pub inline_log_path: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy)]
+enum CodexOutcome {
+    Completed,
+    Failed,
+    Interrupted,
+    Closed,
+    NotFound,
+}
+
+impl CodexOutcome {
+    fn parse(status: &str) -> Option<Self> {
+        match status {
+            "completed" => Some(Self::Completed),
+            "errored" | "failed" => Some(Self::Failed),
+            "interrupted" => Some(Self::Interrupted),
+            "shutdown" => Some(Self::Closed),
+            "notFound" => Some(Self::NotFound),
+            _ => None,
+        }
+    }
+
+    fn display(self) -> (&'static str, StatusTone) {
+        match self {
+            Self::Completed => (t("Completed", "已完成"), StatusTone::Positive),
+            Self::Failed => (t("Failed", "失败"), StatusTone::Negative),
+            Self::Interrupted => (t("Interrupted", "已中断"), StatusTone::Negative),
+            Self::Closed => (t("Closed", "已关闭"), StatusTone::Muted),
+            Self::NotFound => (t("Not found", "未找到"), StatusTone::Negative),
+        }
+    }
+}
+
+// A reply splits tool calls into separate cards, but does not end a child task.
+// The same thread may later receive another task, so keep outcomes in transcript order.
 #[derive(Default)]
+pub(super) struct CodexOutcomes {
+    threads: HashMap<String, Vec<(usize, CodexOutcome)>>,
+}
+
+impl CodexOutcomes {
+    fn collect(chat: &Chat) -> Self {
+        let mut outcomes = Self::default();
+        for (index, entry) in chat.entries.iter().enumerate() {
+            let Entry::Tools { ids } = entry else {
+                continue;
+            };
+            for id in ids {
+                let Some(tool) = chat.tools.get(id) else {
+                    continue;
+                };
+                if tool.canonical_tool_name() != Some("codex/subagent") {
+                    continue;
+                }
+                tool.codex_agents(|thread, state| {
+                    if let Some(thread) = thread
+                        && let Some(outcome) =
+                            tool.codex_status(state).and_then(CodexOutcome::parse)
+                    {
+                        outcomes
+                            .threads
+                            .entry(thread.to_owned())
+                            .or_default()
+                            .push((index, outcome));
+                    }
+                });
+            }
+        }
+        outcomes
+    }
+
+    fn after_card(&self, thread: &str, end: usize) -> Option<CodexOutcome> {
+        let outcomes = self.threads.get(thread)?;
+        let next = outcomes.partition_point(|(index, _)| *index < end);
+        outcomes.get(next).map(|(_, outcome)| *outcome)
+    }
+}
+
 pub(super) struct Activity<'a> {
     pub(super) actions: usize,
     agents: Vec<AgentRow<'a>>,
+    chat: &'a Chat,
+    end: usize,
+    in_active_turn: bool,
 }
 
 struct AgentRow<'a> {
@@ -107,6 +186,24 @@ struct AgentRow<'a> {
 }
 
 impl Tool {
+    fn codex_agents<'a>(&'a self, mut visit: impl FnMut(Option<&'a str>, &'a Value)) {
+        if let Some(states) = self.output.as_ref().and_then(Value::as_object)
+            && !states.is_empty()
+        {
+            for (id, state) in states {
+                visit(Some(id), state);
+            }
+        } else {
+            visit(self.subagent_input("agentThreadId"), &Value::Null);
+        }
+    }
+
+    fn codex_status<'a>(&'a self, state: &'a Value) -> Option<&'a str> {
+        state["status"]
+            .as_str()
+            .or_else(|| self.subagent_input("kind"))
+    }
+
     pub(in crate::ui::acp_chat) fn subagent_input(&self, key: &str) -> Option<&str> {
         self.input
             .as_ref()?
@@ -196,35 +293,32 @@ impl Tool {
 }
 
 impl<'a> Activity<'a> {
-    pub(super) fn record(
-        &mut self,
-        tool_id: &'a ToolCallId,
-        tool: &'a Tool,
-        tracked_states: &'a HashMap<ToolCallId, AntigravitySubagentState>,
-    ) {
+    pub(super) fn new(chat: &'a Chat, end: usize, in_active_turn: bool) -> Self {
+        Self {
+            actions: 0,
+            agents: Vec::new(),
+            chat,
+            end,
+            in_active_turn,
+        }
+    }
+
+    pub(super) fn record(&mut self, tool_id: &'a ToolCallId, tool: &'a Tool) {
         let Some(action) = tool.subagent_action() else {
             return;
         };
         self.actions += 1;
         match tool.canonical_tool_name() {
             Some("codex/subagent") => {
-                if let Some(states) = tool.output.as_ref().and_then(Value::as_object)
-                    && !states.is_empty()
-                {
-                    for (id, state) in states {
-                        self.update_codex(tool, action, Some(id), state);
-                    }
-                } else {
-                    self.update_codex(
-                        tool,
-                        action,
-                        tool.subagent_input("agentThreadId"),
-                        &Value::Null,
-                    );
-                }
+                tool.codex_agents(|id, state| self.update_codex(tool, action, id, state));
             }
             Some("invoke_subagent") => {
-                self.record_antigravity_invoke(tool_id, tool, action, tracked_states.get(tool_id));
+                self.record_antigravity_invoke(
+                    tool_id,
+                    tool,
+                    action,
+                    self.chat.subagent_states.get(tool_id),
+                );
             }
             Some("send_message") => {
                 let recipient = tool.subagent_input_any(&["Recipient", "recipient"]);
@@ -422,6 +516,54 @@ impl<'a> Activity<'a> {
         });
     }
 
+    fn codex_display(
+        &self,
+        tool: &Tool,
+        id: Option<&str>,
+        state: &Value,
+    ) -> (&'static str, StatusTone) {
+        let raw = tool.codex_status(state);
+        if let Some(outcome) = raw.and_then(CodexOutcome::parse) {
+            return outcome.display();
+        }
+        if let Some(reason) = tool.interrupted {
+            return (reason, StatusTone::Negative);
+        }
+        if tool.status == ToolCallStatus::Failed {
+            return CodexOutcome::Failed.display();
+        }
+        let Some(status @ ("pendingInit" | "running" | "started" | "interacted")) = raw else {
+            return (tool_status(tool.status), tone_for_tool(tool));
+        };
+        if let Some(thread) = id
+            && tool.canonical_tool_name() == Some("codex/subagent")
+            && let Some(outcome) = self
+                .chat
+                .transcript
+                .codex_outcomes
+                .get_or_init(|| CodexOutcomes::collect(self.chat))
+                .after_card(thread, self.end)
+        {
+            return outcome.display();
+        }
+        // Without a final report, history can confirm the action only. An old send
+        // is not evidence that the recipient is still working or that it succeeded.
+        if !self.in_active_turn {
+            let label = match status {
+                "interacted" => t("Sent", "已发送"),
+                "started" => t("Started", "已启动"),
+                "pendingInit" => t("Dispatched", "已派发"),
+                _ => t("Status unknown", "状态未知"),
+            };
+            return (label, StatusTone::Muted);
+        }
+        if status == "pendingInit" {
+            (t("Dispatched", "已派发"), StatusTone::Active)
+        } else {
+            (t("Running", "运行中"), StatusTone::Active)
+        }
+    }
+
     fn update_codex(
         &mut self,
         tool: &'a Tool,
@@ -429,29 +571,8 @@ impl<'a> Activity<'a> {
         id: Option<&'a str>,
         state: &'a Value,
     ) {
-        let raw_status = state["status"]
-            .as_str()
-            .or_else(|| tool.subagent_input("kind"));
-        let (status, tone) = match raw_status {
-            Some("pendingInit") => (t("Dispatched", "已派发"), StatusTone::Active),
-            Some("running" | "started" | "interacted") => {
-                (t("Running", "运行中"), StatusTone::Active)
-            }
-            Some("completed") => (t("Completed", "已完成"), StatusTone::Positive),
-            Some("errored") => (t("Failed", "失败"), StatusTone::Negative),
-            Some("interrupted") => (t("Interrupted", "已中断"), StatusTone::Negative),
-            Some("shutdown") => (t("Closed", "已关闭"), StatusTone::Muted),
-            Some("notFound") => (t("Not found", "未找到"), StatusTone::Negative),
-            _ => (
-                tool.interrupted.unwrap_or_else(|| tool_status(tool.status)),
-                tone_for_tool(tool),
-            ),
-        };
-        let active = tool.interrupted.is_none()
-            && matches!(
-                raw_status,
-                Some("pendingInit" | "running" | "started" | "interacted")
-            );
+        let (status, tone) = self.codex_display(tool, id, state);
+        let active = self.in_active_turn && tone == StatusTone::Active;
         let result = state["message"].as_str().filter(|s| !s.is_empty());
         if id.is_some()
             && let Some(agent) = self.agents.iter_mut().find(|a| a.id == id)
@@ -1187,12 +1308,109 @@ fn parse_system_message(text: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Activity, AntigravitySubagentStatus, Tool, ToolCallId, ToolCallStatus, ToolKind,
-        resolve_antigravity_subagents_in, transcript_path_for,
+        Activity, AntigravitySubagentStatus, Chat, Entry, RoleInChat, Tool, ToolCallId,
+        ToolCallStatus, ToolKind, resolve_antigravity_subagents_in, transcript_path_for,
+    };
+    use agent_client_protocol::v1::schema::{
+        SessionId, ToolCall, ToolCallUpdate, ToolCallUpdateFields,
     };
     use serde_json::json;
-    use std::collections::HashMap;
     use url::Url;
+
+    fn card(chat: &Chat, index: usize, live: bool) -> Activity<'_> {
+        let Entry::Tools { ids } = &chat.entries[index] else {
+            panic!("expected tools")
+        };
+        let mut activity = Activity::new(chat, index + 1, live);
+        for id in ids {
+            activity.record(id, &chat.tools[id]);
+        }
+        activity
+    }
+
+    fn event(id: &str, thread: &str, kind: &str) -> ToolCallUpdate {
+        ToolCall::new(id.to_owned(), kind.to_owned())
+            .name("codex/subagent")
+            .status(ToolCallStatus::Completed)
+            .raw_input(json!({"agentThreadId":thread, "agentPath":"/review", "kind":kind}))
+            .into()
+    }
+
+    fn reply(chat: &mut Chat) {
+        chat.entries.push(Entry::Message(
+            RoleInChat::Agent,
+            None,
+            "progress".into(),
+            None,
+        ));
+    }
+
+    #[test]
+    fn codex_completion_reaches_earlier_cards_and_survives_cache_restore() {
+        let mut chat = Chat::default();
+        chat.tool_update(event("start", "a", "started"));
+        chat.tool_update(event("same-path", "b", "started"));
+        reply(&mut chat);
+        chat.tool_update(event("send", "a", "interacted"));
+        assert!(card(&chat, 0, true).agents[0].active);
+        assert!(card(&chat, 2, true).agents[0].active);
+        reply(&mut chat);
+        chat.tool_update(event("end", "a", "completed"));
+        for index in [0, 2] {
+            let activity = card(&chat, index, true);
+            assert_eq!(activity.agents[0].status, "Completed");
+            assert!(!activity.agents[0].active);
+        }
+        assert!(card(&chat, 0, true).agents[1].active);
+        reply(&mut chat);
+        chat.tool_update(event("follow-up", "a", "interacted"));
+        assert!(card(&chat, 6, true).agents[0].active);
+        assert_eq!(card(&chat, 0, true).agents[0].status, "Completed");
+
+        let cache = super::cache::CachedSession::from_chat(SessionId::new("test"), &chat).unwrap();
+        let mut restored = Chat::default();
+        cache.apply_to(&mut restored, None, "test");
+        assert_eq!(card(&restored, 0, false).agents[0].status, "Completed");
+        assert_eq!(card(&restored, 0, false).agents[1].status, "Started");
+        assert_eq!(card(&restored, 6, false).agents[0].status, "Sent");
+        for index in [0, 2, 4, 6] {
+            assert!(
+                !card(&restored, index, false)
+                    .agents
+                    .iter()
+                    .any(|a| a.active)
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wait_updates_each_thread_without_overwriting_earlier_outcomes() {
+        let mut chat = Chat::default();
+        chat.tool_update(
+            ToolCall::new("spawn", "Start")
+                .name("codex/subagent")
+                .status(ToolCallStatus::Completed)
+                .raw_output(json!({"a":{"status":"pendingInit"},"b":{"status":"running"}}))
+                .into(),
+        );
+        reply(&mut chat);
+        chat.tool_update(ToolCall::new("wait", "Wait").name("codex/subagent").into());
+        assert!(card(&chat, 0, true).agents.iter().all(|agent| agent.active));
+        chat.tool_update(ToolCallUpdate::new(
+            ToolCallId::new("wait"),
+            ToolCallUpdateFields::new()
+                .status(ToolCallStatus::Completed)
+                .raw_output(json!({"a":{"status":"errored"}, "b":{"status":"interrupted"}})),
+        ));
+        reply(&mut chat);
+        chat.tool_update(event("resume", "a", "interacted"));
+        reply(&mut chat);
+        chat.tool_update(event("finish", "a", "completed"));
+        let first = card(&chat, 0, true);
+        assert_eq!(first.agents[0].status, "Failed");
+        assert_eq!(first.agents[1].status, "Interrupted");
+        assert_eq!(card(&chat, 4, true).agents[0].status, "Completed");
+    }
 
     #[test]
     fn agent_state_is_separate_from_the_status_of_the_spawn_call() {
@@ -1212,11 +1430,11 @@ mod tests {
             ),
             ..Default::default()
         };
-        let tracked = HashMap::new();
-        let mut activity = Activity::default();
-        activity.record(&spawn_id, &spawn, &tracked);
+        let chat = Chat::default();
+        let mut activity = Activity::new(&chat, 0, true);
+        activity.record(&spawn_id, &spawn);
         assert_eq!(activity.agents[0].status, "Dispatched");
-        activity.record(&wait_id, &wait, &tracked);
+        activity.record(&wait_id, &wait);
         assert_eq!(activity.agents.len(), 2);
         assert_eq!(activity.agents[0].task, "检查依赖");
         assert_eq!(activity.agents[0].model, Some("test-model"));
@@ -1312,8 +1530,13 @@ mod tests {
         assert_eq!(st.status, AntigravitySubagentStatus::Completed);
         assert_eq!(st.result.as_deref(), Some("Package: yi-code (36 deps)"));
 
-        let mut activity = Activity::default();
-        activity.record(&call_id, &tool, &states);
+        let chat = Chat {
+            subagent_states: states,
+            ..Chat::default()
+        };
+        let st = &chat.subagent_states[&call_id];
+        let mut activity = Activity::new(&chat, 0, true);
+        activity.record(&call_id, &tool);
         assert_eq!(activity.agents.len(), 1);
         assert_eq!(activity.agents[0].task, "Quick Manifest Inspector");
         assert_eq!(activity.agents[0].badge, Some("research"));

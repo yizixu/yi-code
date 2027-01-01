@@ -1,4 +1,4 @@
-use super::{Conversation, Library, Project, Store, WorkArea};
+use super::{Conversation, DefaultThoughtLevel, Library, Project, Store, WorkArea};
 use crate::{agent::Agent, i18n::t};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -21,13 +21,47 @@ pub struct Group {
     pub host: Option<String>,
 }
 
+fn is_auto_thought(level: &DefaultThoughtLevel) -> bool {
+    *level == DefaultThoughtLevel::Auto
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GroupMember {
     pub slug: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "is_auto_thought")]
+    pub effort: DefaultThoughtLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
 }
 
 impl GroupMember {
+    pub fn new(slug: String, name: String) -> Self {
+        Self {
+            slug,
+            name,
+            model: None,
+            effort: DefaultThoughtLevel::Auto,
+            fast: None,
+        }
+    }
+
+    pub fn has_config_override(&self) -> bool {
+        self.model.as_deref().is_some_and(|m| !m.trim().is_empty())
+            || self.effort != DefaultThoughtLevel::Auto
+            || self.fast.is_some()
+    }
+
+    pub fn config_tuple(&self) -> (Option<&str>, DefaultThoughtLevel, Option<bool>) {
+        (
+            self.model.as_deref().map(str::trim).filter(|m| !m.is_empty()),
+            self.effort,
+            self.fast,
+        )
+    }
+
     pub fn new_slug() -> String {
         format!("{MEMBER_SLUG_PREFIX}{}", Uuid::new_v4().simple())
     }
@@ -104,6 +138,12 @@ impl Group {
                 )
             );
             member.name = name.to_owned();
+            member.model = member
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned);
         }
         Ok(())
     }
@@ -199,6 +239,13 @@ impl Library {
         self.workspaces()
             .flat_map(|(_, workspace)| &workspace.groups)
             .find(|group| group.has_member(slug))
+    }
+
+    pub fn group_member(&self, slug: &str) -> Option<&GroupMember> {
+        self.workspaces()
+            .flat_map(|(_, workspace)| &workspace.groups)
+            .flat_map(|group| &group.members)
+            .find(|member| member.slug == slug)
     }
 
     pub(super) fn group_uses_bot(&self, id: Uuid) -> bool {
@@ -503,10 +550,7 @@ mod tests {
         let slug = format!("{MEMBER_SLUG_PREFIX}{}", Uuid::new_v4().simple());
         let session =
             Conversation::group_member(slug.clone(), name.into(), Agent::CodexChat, bot_id);
-        let member = GroupMember {
-            slug,
-            name: name.into(),
-        };
+        let member = GroupMember::new(slug, name.into());
         (member, session)
     }
 
@@ -765,6 +809,7 @@ mod tests {
             agent: Agent::CodexChat,
             prompt: "整理待办。".into(),
             defaults: Default::default(),
+            avatar: None,
         })?;
         session.agent = Agent::AntigravityChat;
         assert!(

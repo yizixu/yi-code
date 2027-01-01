@@ -18,6 +18,8 @@ use uuid::Uuid;
 pub struct ReplyTiming {
     pub completed_at_ms: i64,
     pub elapsed: Duration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_tokens_per_sec: Option<f32>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -260,6 +262,7 @@ impl Worker {
             let timing = ReplyTiming {
                 completed_at_ms: chrono::Utc::now().timestamp_millis(),
                 elapsed: started.elapsed(),
+                avg_tokens_per_sec: None,
             };
             return self.record(&Record::Finished(event, timing));
         }

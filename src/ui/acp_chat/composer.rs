@@ -1237,11 +1237,7 @@ mod tests {
         let group = Group {
             id: Uuid::new_v4(),
             name: "协作".into(),
-            members: [GroupMember {
-                slug: GroupMember::new_slug(),
-                name: "秘书".into(),
-            }]
-            .into(),
+            members: [GroupMember::new(GroupMember::new_slug(), "秘书".into())].into(),
             host: None,
         };
         let mut store = Store::open(root.path().join("library")).unwrap();

@@ -108,11 +108,10 @@ def deploy(bucket, packages, manifests, site, public_key):
         blob.content_disposition = f'attachment; filename="{path.name}"'
         blob.upload_from_filename(str(path), if_generation_match=0)
 
-    if 'update.json' in manifests:
-        for path in assets:
-            blob = bucket.blob(path.name)
-            blob.cache_control = 'no-cache'
-            blob.upload_from_filename(str(path))
+    for path in assets:
+        blob = bucket.blob(path.name)
+        blob.cache_control = 'no-cache'
+        blob.upload_from_filename(str(path))
     for name, data, generation in pending:
         blob = bucket.blob(name)
         blob.cache_control = 'no-store'

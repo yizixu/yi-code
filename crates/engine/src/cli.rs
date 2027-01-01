@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 pub mod background;
 pub mod cloud;
+pub mod desktop;
 pub mod fleet;
 pub mod ipc;
 use ipc::ServerStream;
@@ -159,6 +160,12 @@ pub enum Command {
     Panel {
         #[command(subcommand)]
         action: Panel,
+    },
+    /// Read, write, or control system flowcharts in the right-side panel
+    #[command(visible_alias = "flowchart")]
+    Flow {
+        #[command(subcommand)]
+        action: Flow,
     },
     /// List available editors or open a workspace in an editor
     Editor {
@@ -1433,6 +1440,79 @@ pub enum Editor {
     Open { workspace: String, name: String },
 }
 
+#[derive(Subcommand, Serialize, Deserialize)]
+pub enum Flow {
+    /// Read system flowchart pages, Mermaid source, and user edits
+    #[command(visible_aliases = ["show", "get"])]
+    Read {
+        /// Target project workspace ID (defaults to caller or selected workspace)
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Filter to a single page by exact name or 1-based index
+        #[arg(long)]
+        page: Option<String>,
+        /// Return only pages with changes relative to the baseline
+        #[arg(long)]
+        changes_only: bool,
+    },
+    /// Write one or more Mermaid flowcharts and open the right-side System Flow panel
+    #[command(visible_aliases = ["save", "set"])]
+    Write {
+        /// Target project workspace ID (defaults to caller or selected workspace)
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Chart title when writing a single flowchart without a %% title line
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional source location hint (e.g. src/main.rs:10)
+        #[arg(long)]
+        source: Option<String>,
+        /// Mermaid flowchart text or markdown containing ```mermaid blocks
+        #[arg(long, required_unless_present = "file", conflicts_with = "file")]
+        text: Option<String>,
+        /// Read UTF-8 Mermaid flowchart input from a file, or - for stdin
+        #[arg(long)]
+        #[serde(skip)]
+        file: Option<PathBuf>,
+        /// Replace all existing flowchart pages instead of merging by page name
+        #[arg(long)]
+        replace: bool,
+        /// Do not automatically open the right-side System Flow panel
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Switch the active flowchart page and open the right-side System Flow panel
+    #[command(visible_alias = "open")]
+    Select {
+        /// Target project workspace ID (defaults to caller or selected workspace)
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Page name or 1-based index (omit to just open the System Flow panel)
+        #[arg(long)]
+        page: Option<String>,
+    },
+    /// Delete a flowchart page or clear all flowchart pages for the workspace
+    #[command(visible_alias = "remove")]
+    Delete {
+        /// Target project workspace ID (defaults to caller or selected workspace)
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Page name or 1-based index (defaults to the active page)
+        #[arg(long, conflicts_with = "all")]
+        page: Option<String>,
+        /// Delete all saved flowchart pages for the workspace
+        #[arg(long)]
+        all: bool,
+    },
+    /// Accept the current flowchart state as the new baseline for change tracking
+    #[command(visible_alias = "accept")]
+    Baseline {
+        /// Target project workspace ID (defaults to caller or selected workspace)
+        #[arg(long)]
+        workspace: Option<String>,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum, Serialize, Deserialize)]
 pub enum PanelName {
     Files,
@@ -1440,6 +1520,8 @@ pub enum PanelName {
     Terminal,
     SideChat,
     Browser,
+    #[value(alias = "flow", alias = "flowchart")]
+    SystemFlow,
 }
 
 pub const DATA_DIR: &str = "YI_CODE_DATA_DIR";
@@ -1451,8 +1533,8 @@ pub(crate) const SKILLS_ENV: &str = "YI_CODE_SKILLS";
 pub(crate) const TOOLS_ENV: &str = "YI_CODE_TOOLS";
 const SKILLS: &str = SKILLS_ENV;
 const TOOLS: &str = TOOLS_ENV;
-const INSTRUCTIONS_EN: &str = "This session is managed by yi-code. Use enabled workbench tools as authorized by the user and leave approvals to the user. See `& $env:YI_CODE_CLI --help` for CLI help.";
-const INSTRUCTIONS_ZH: &str = "本会话由 yi-code 托管。按用户授权使用已启用的工作台工具，审批交给用户。CLI 帮助见 `& $env:YI_CODE_CLI --help`。";
+const INSTRUCTIONS_EN: &str = "This session is managed by yi-code. Use enabled workbench tools as authorized by the user and leave approvals to the user. See `& $env:YI_CODE_CLI --help` for CLI help. System flowcharts in the right panel can be written, opened, and read with `& $env:YI_CODE_CLI flow --help`.";
+const INSTRUCTIONS_ZH: &str = "本会话由 yi-code 托管。按用户授权使用已启用的工作台工具，审批交给用户。CLI 帮助见 `& $env:YI_CODE_CLI --help`。右侧系统流程图可通过 `& $env:YI_CODE_CLI flow --help` 写入展示并读取用户变更。";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HostContext {
@@ -2277,6 +2359,25 @@ fn prepare_inputs(command: &mut Command) -> Result<Vec<PathBuf>> {
         } => {
             if let Some(path) = args.file.take() {
                 args.text = Some(read_task_file(&path)?);
+            }
+        }
+        Command::Flow {
+            action: Flow::Write { text, file, .. },
+        } => {
+            if let Some(path) = file.take() {
+                let raw = if path == Path::new("-") {
+                    const LIMIT: u64 = 1024 * 1024;
+                    let mut buf = String::new();
+                    std::io::stdin().take(LIMIT + 1).read_to_string(&mut buf)?;
+                    ensure!(
+                        buf.len() as u64 <= LIMIT,
+                        t("Flowchart input exceeds 1 MiB", "流程图输入超过 1 MiB")
+                    );
+                    buf.strip_prefix('\u{feff}').unwrap_or(&buf).to_owned()
+                } else {
+                    read_task_file(&path)?
+                };
+                *text = Some(raw);
             }
         }
         _ => {}
@@ -3202,6 +3303,106 @@ mod tests {
                 }
             }
         ));
+
+        let flow_panel = Arguments::try_parse_from(["yi", "panel", "open", "system-flow"]).unwrap();
+        assert!(matches!(
+            flow_panel.command,
+            Command::Panel {
+                action: Panel::Open {
+                    panel: PanelName::SystemFlow
+                }
+            }
+        ));
+        let flow_alias = Arguments::try_parse_from(["yi", "panel", "open", "flow"]).unwrap();
+        assert!(matches!(
+            flow_alias.command,
+            Command::Panel {
+                action: Panel::Open {
+                    panel: PanelName::SystemFlow
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_flow_subcommands_and_background_capability() {
+        let write = Arguments::try_parse_from([
+            "yi",
+            "--json",
+            "flow",
+            "write",
+            "--name",
+            "登录",
+            "--source",
+            "src/auth.rs:10",
+            "--text",
+            "A([开始]) --> B[完成]",
+            "--replace",
+            "--no-open",
+        ])
+        .unwrap();
+        assert!(write.command.background_capable());
+        assert!(matches!(
+            write.command,
+            Command::Flow {
+                action: Flow::Write {
+                    name: Some(ref n),
+                    source: Some(ref s),
+                    replace: true,
+                    no_open: true,
+                    ..
+                }
+            } if n == "登录" && s == "src/auth.rs:10"
+        ));
+
+        let read =
+            Arguments::try_parse_from(["yi", "flowchart", "read", "--changes-only", "--page", "1"])
+                .unwrap();
+        assert!(read.command.background_capable());
+        assert!(matches!(
+            read.command,
+            Command::Flow {
+                action: Flow::Read {
+                    page: Some(ref p),
+                    changes_only: true,
+                    ..
+                }
+            } if p == "1"
+        ));
+
+        let select = Arguments::try_parse_from(["yi", "flow", "select", "--page", "总览"]).unwrap();
+        assert!(matches!(
+            select.command,
+            Command::Flow {
+                action: Flow::Select {
+                    page: Some(ref p),
+                    ..
+                }
+            } if p == "总览"
+        ));
+
+        let delete = Arguments::try_parse_from(["yi", "flow", "delete", "--all"]).unwrap();
+        assert!(matches!(
+            delete.command,
+            Command::Flow {
+                action: Flow::Delete { all: true, .. }
+            }
+        ));
+
+        let baseline = Arguments::try_parse_from(["yi", "flow", "baseline"]).unwrap();
+        assert!(matches!(
+            baseline.command,
+            Command::Flow {
+                action: Flow::Baseline { .. }
+            }
+        ));
+
+        assert!(
+            Arguments::try_parse_from([
+                "yi", "flow", "write", "--text", "A-->B", "--file", "a.mmd"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

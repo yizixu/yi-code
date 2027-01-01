@@ -6,14 +6,8 @@ use crate::{
 };
 use gpui::{
     assets::IconName as Asset,
-    base::{
-        Tab as BaseTab, Tabs as BaseTabs,
-        motion::{Easing, Transition, transition},
-    },
-    component::{
-        popover::{Popover, PopoverState},
-        scroll::ScrollableMask,
-    },
+    base::motion::{Easing, Transition, transition},
+    component::popover::{Popover, PopoverState},
 };
 
 const SIDEBAR_INSET: Pixels = px(12.);
@@ -23,23 +17,112 @@ const CONVERSATION_ROW_HEIGHT: Pixels = px(36.);
 const SESSION_ICON_SIZE: Pixels = px(15.);
 const ARCHIVED_SESSIONS_PAGE_SIZE: usize = 20;
 const ARCHIVED_SESSIONS_LOAD_THRESHOLD: f32 = 96.0;
+const SECTION_HEADER_HEIGHT: f32 = 28.0;
+const SECTION_HEADER_GAP: f32 = 4.0;
+const SECTION_HEADER_OVERHEAD: f32 = SECTION_HEADER_HEIGHT + SECTION_HEADER_GAP;
+const SECTION_DIVIDER_MARGIN_Y: f32 = 8.0;
+const SECTION_DIVIDER_TOTAL_HEIGHT: f32 = SECTION_DIVIDER_MARGIN_Y * 2.0 + 1.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SidebarSectionSpec {
+    pub collapsed: bool,
+    pub header_height: f32,
+    pub natural_height: f32,
+}
+
+/// Computes the maximum allowed total height (header + body) for each present sidebar section
+/// within `available_height` (after inter-section dividers are subtracted).
+///
+/// - Collapsed sections take `header_height` and do not participate in sharing remaining height.
+/// - Expanded sections share remaining height equally (`1/3` when 3 expanded, `1/2` when 2
+///   expanded, `1/1` when 1 expanded).
+/// - When an expanded section's `natural_height` is less than its equal share, it takes only
+///   `natural_height` and redistributes its unused height equally to the other expanded sections
+///   (iterative water-filling).
+/// - If all expanded sections fit with slack left over (`remaining > 0`), the slack is divided
+///   equally across expanded sections' max-height caps so natural content renders unclipped
+///   while same-frame tree expansions stay bounded.
+pub(super) fn allocate_sidebar_section_heights(
+    sections: &[SidebarSectionSpec],
+    available_height: f32,
+) -> Vec<f32> {
+    if sections.is_empty() {
+        return Vec::new();
+    }
+    let mut result = vec![0.0; sections.len()];
+    let mut active: Vec<usize> = Vec::with_capacity(sections.len());
+    let mut expanded_indices: Vec<usize> = Vec::with_capacity(sections.len());
+    let mut remaining = available_height.max(0.0);
+
+    for (idx, sec) in sections.iter().enumerate() {
+        let min_h = sec.header_height.max(0.0);
+        if sec.collapsed {
+            result[idx] = min_h;
+            remaining = (remaining - min_h).max(0.0);
+        } else {
+            expanded_indices.push(idx);
+            if sec.natural_height <= min_h {
+                result[idx] = min_h;
+                remaining = (remaining - min_h).max(0.0);
+            } else {
+                active.push(idx);
+            }
+        }
+    }
+
+    let mut all_fit = true;
+    while !active.is_empty() {
+        let share = remaining / active.len() as f32;
+        let mut froze_any = false;
+        let mut next_active = Vec::with_capacity(active.len());
+        for &idx in &active {
+            let natural = sections[idx].natural_height.max(sections[idx].header_height);
+            if natural <= share + 0.01 {
+                result[idx] = natural;
+                remaining = (remaining - natural).max(0.0);
+                froze_any = true;
+            } else {
+                next_active.push(idx);
+            }
+        }
+        if !froze_any {
+            all_fit = false;
+            for &idx in &next_active {
+                let min_h = sections[idx].header_height.max(0.0);
+                result[idx] = share.max(min_h);
+            }
+            remaining = 0.0;
+            break;
+        }
+        active = next_active;
+    }
+
+    if all_fit && remaining > 0.0 && !expanded_indices.is_empty() {
+        let bonus = remaining / expanded_indices.len() as f32;
+        for idx in expanded_indices {
+            result[idx] += bonus;
+        }
+    }
+
+    result
+}
 
 pub(super) struct NavigationView {
     workspace: WeakEntity<Workspace>,
     width: f32,
-    tabs: bool,
+    header: bool,
 }
 
 impl NavigationView {
     fn mount(
         width: f32,
-        tabs: bool,
+        header: bool,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Entity<Self> {
         let workspace = cx.entity();
-        let key = if tabs {
-            "navigation-tabs"
+        let key = if header {
+            "navigation-header"
         } else {
             "navigation-sidebar"
         };
@@ -48,7 +131,7 @@ impl NavigationView {
             Self {
                 workspace: workspace.downgrade(),
                 width,
-                tabs,
+                header,
             }
         });
         view.update(cx, |view, _| view.width = width);
@@ -75,7 +158,11 @@ impl NavigationView {
         .into_any_element()
     }
 
-    pub(super) fn tabs(width: f32, window: &mut Window, cx: &mut Context<Workspace>) -> AnyElement {
+    pub(super) fn header(
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> AnyElement {
         let view = Self::mount(width, true, window, cx);
         if window.is_a11y_active() {
             return view.into_any_element();
@@ -94,11 +181,8 @@ impl Render for NavigationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.workspace
             .update(cx, |workspace, cx| {
-                if self.tabs {
-                    let Some(area) = workspace.view.library.workspace() else {
-                        return div();
-                    };
-                    workspace.session_tabs(area, self.width, window, cx)
+                if self.header {
+                    workspace.center_header(self.width, window, cx)
                 } else {
                     workspace.sidebar(self.width, window, cx).h_full()
                 }
@@ -324,12 +408,58 @@ pub(super) fn shows_session_status_icon(status: SessionStatus) -> bool {
     )
 }
 
-fn compute_tab_max_width(strip_width: f32) -> f32 {
-    if strip_width > 1.0 {
-        strip_width.clamp(80.0, 196.0)
-    } else {
-        196.0
+const WORKSPACE_THREADS_DEFAULT_LIMIT: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkspaceThreadMeta {
+    is_pinned: bool,
+    is_legacy_closed: bool,
+    /// Higher value = higher priority: 2 = attention (approval/question/failed),
+    /// 1 = running/queued, 0 = normal/unread/idle.
+    attention_rank: u8,
+    activity: Option<chrono::DateTime<chrono::Local>>,
+    /// Higher value = newer creation order.
+    order_rank: usize,
+    is_active: bool,
+}
+
+fn thread_attention_rank(status: Option<SessionStatus>) -> u8 {
+    match status {
+        Some(SessionStatus::Approval | SessionStatus::Question | SessionStatus::Failed) => 2,
+        Some(SessionStatus::Running | SessionStatus::Queued) => 1,
+        _ => 0,
     }
+}
+
+fn plan_workspace_threads(
+    items: &[WorkspaceThreadMeta],
+    expanded: bool,
+    searching: bool,
+    limit: usize,
+) -> (Vec<usize>, usize) {
+    let mut indices: Vec<usize> = (0..items.len()).collect();
+    indices.sort_by(|&a, &b| {
+        let ia = items[a];
+        let ib = items[b];
+        ia.is_legacy_closed
+            .cmp(&ib.is_legacy_closed)
+            .then_with(|| ib.is_pinned.cmp(&ia.is_pinned))
+            .then_with(|| ib.attention_rank.cmp(&ia.attention_rank))
+            .then_with(|| ib.activity.cmp(&ia.activity))
+            .then_with(|| ib.order_rank.cmp(&ia.order_rank))
+    });
+    if searching || expanded || limit == 0 || indices.len() <= limit {
+        return (indices, 0);
+    }
+    let total = indices.len();
+    let active_pos = indices.iter().position(|&idx| items[idx].is_active);
+    let mut visible = indices[..limit].to_vec();
+    if let Some(pos) = active_pos
+        && pos >= limit
+    {
+        visible[limit - 1] = indices[pos];
+    }
+    (visible, total - limit)
 }
 
 fn pending_queue_button_style(
@@ -506,13 +636,62 @@ fn matches_query(haystack: &str, query: &str) -> bool {
 }
 
 impl Workspace {
+    pub(super) fn group_sidebar_status(
+        &self,
+        _workspace: &WorkArea,
+        group: &crate::store::Group,
+        selected: bool,
+    ) -> Option<SessionStatus> {
+        let mut failed = false;
+        let mut running = false;
+        let mut queued = false;
+        let mut unread = !selected && self.ui_state.unread_group_mentions.contains(&group.id);
+        for member in &group.members {
+            let (approval, question, member_failed, unread_done) =
+                self.chats.member_status_flags(&member.slug);
+            if approval {
+                return Some(SessionStatus::Approval);
+            }
+            if question {
+                return Some(SessionStatus::Question);
+            }
+            if member_failed {
+                failed = true;
+            }
+            if !selected && unread_done {
+                unread = true;
+            }
+            match self.groups.pending(group.id, &member.slug).map(|r| r.state) {
+                Some(yi_session::TaskState::Running) => running = true,
+                Some(yi_session::TaskState::Queued) => queued = true,
+                _ => {}
+            }
+        }
+        if failed {
+            Some(SessionStatus::Failed)
+        } else if running {
+            Some(SessionStatus::Running)
+        } else if queued {
+            Some(SessionStatus::Queued)
+        } else if unread {
+            Some(SessionStatus::Unread)
+        } else {
+            None
+        }
+    }
+
     fn select_nav_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
+        let same = if section.is_spaces() {
+            self.ui_state.active_nav.is_spaces()
+        } else {
+            self.ui_state.active_nav == section
+        };
         if self.is_right_sidebar_expanded() {
             self.panels.expanded = false;
             self.ui_state.active_nav = section;
             self.left_sidebar_open = true;
             self.schedule_ui_state_save(cx);
-        } else if self.ui_state.active_nav == section {
+        } else if same {
             self.left_sidebar_open = !self.left_sidebar_open;
         } else {
             self.ui_state.active_nav = section;
@@ -526,16 +705,20 @@ impl Workspace {
         let library = &self.view.library;
         let mut best = None;
         match section {
-            NavSection::Projects => {
-                return projects_nav_status(library, |session| self.chats.session_status(session));
-            }
-            NavSection::Conversations => {
+            NavSection::Projects | NavSection::Conversations | NavSection::BotsAndGroups => {
+                best = merge_status_group(
+                    best,
+                    projects_nav_status(library, |session| self.chats.session_status(session)),
+                );
+                if best == Some(WorkspaceStatusGroup::Pending) {
+                    return best;
+                }
                 if let Some(workspace) = library.scratch_workspace() {
-                    for session in workspace.sessions.iter().filter(|s| {
-                        !s.archived
-                            && s.is_regular()
-                            && s.bot_id.is_none_or(|id| library.global_bot(id).is_none())
-                    }) {
+                    for session in workspace
+                        .sessions
+                        .iter()
+                        .filter(|s| !s.archived && s.is_regular())
+                    {
                         best = merge_status_group(
                             best,
                             status_group(self.chats.session_status(session)),
@@ -545,8 +728,6 @@ impl Workspace {
                         }
                     }
                 }
-            }
-            NavSection::BotsAndGroups => {
                 for bot in &library.global_bots {
                     for (session, _, _) in self.bot_topics(bot.id) {
                         best = merge_status_group(
@@ -559,20 +740,12 @@ impl Workspace {
                     }
                 }
                 for (_, workspace, group) in library.ordered_groups() {
-                    if self.ui_state.unread_group_mentions.contains(&group.id) {
-                        best = merge_status_group(best, Some(WorkspaceStatusGroup::Unread));
-                    }
-                    for member in &group.members {
-                        if let Some(session) =
-                            workspace.sessions.iter().find(|s| s.slug == member.slug)
-                        {
-                            best = merge_status_group(
-                                best,
-                                status_group(self.chats.session_status(session)),
-                            );
-                            if best == Some(WorkspaceStatusGroup::Pending) {
-                                return best;
-                            }
+                    let selected = !self.in_schedule_view()
+                        && self.view.library.selected_group() == Some(group.id);
+                    if let Some(status) = self.group_sidebar_status(workspace, group, selected) {
+                        best = merge_status_group(best, status_group(status));
+                        if best == Some(WorkspaceStatusGroup::Pending) {
+                            return best;
                         }
                     }
                 }
@@ -606,16 +779,30 @@ impl Workspace {
         let active_nav = self.ui_state.active_nav;
         let sidebar_open = self.left_sidebar_open;
         let busy = self.is_processing();
-        let ready = self.tx.is_some();
+        let connected = self.connection.is_some();
+        let ready = self.tx.is_some() || connected;
 
         let nav_button = |id: &'static str,
                           section: NavSection,
                           icon: Asset,
                           label: &'static str,
                           cx: &mut Context<Self>| {
-            let active = active_nav == section;
+            let available = !connected
+                || match section {
+                    NavSection::Schedules => false,
+                    NavSection::BotsAndGroups => !self.view.library.global_bots.is_empty(),
+                    _ => true,
+                };
+            let active = available
+                && if section.is_spaces() {
+                    active_nav.is_spaces()
+                } else {
+                    active_nav == section
+                };
             let open_active = active && sidebar_open;
-            let status = self.nav_section_status(section);
+            let status = available
+                .then(|| self.nav_section_status(section))
+                .flatten();
             let dot_color = status.filter(|_| !open_active).map(|group| match group {
                 WorkspaceStatusGroup::Pending => surfaces.warning,
                 WorkspaceStatusGroup::Running => cx.theme().ring,
@@ -631,9 +818,12 @@ impl Workspace {
                 Some(WorkspaceStatusGroup::Unread) => {
                     tf!("{label} · Unread responses", "{label} · 有已完成未读")
                 }
+                None if !available => tf!("{label} · Open on the host", "{label} · 请在主机上打开"),
                 None => label.to_owned(),
             };
-            let icon_color = if open_active {
+            let icon_color = if !available {
+                surfaces.sub.opacity(0.45)
+            } else if open_active {
                 cx.theme().ring
             } else if active {
                 cx.theme().foreground
@@ -652,7 +842,8 @@ impl Workspace {
                         .size(px(34.))
                         .px_0()
                         .rounded(px(10.))
-                        .cursor_pointer()
+                        .disabled(!available)
+                        .when(available, |b| b.cursor_pointer())
                         .border_1()
                         .border_color(if open_active {
                             surfaces.accent_edge
@@ -700,8 +891,8 @@ impl Workspace {
             .size(px(34.))
             .px_0()
             .rounded(px(10.))
-            .disabled(busy || !ready)
-            .when(!busy && ready, |b| b.cursor_pointer())
+            .disabled(busy || !ready || connected)
+            .when(!busy && ready && !connected, |b| b.cursor_pointer())
             .border_1()
             .border_color(if memory_active {
                 surfaces.accent_edge
@@ -710,13 +901,22 @@ impl Workspace {
             })
             .when(memory_active, |b| b.bg(surfaces.tint))
             .accessibility_label(t("Memory Center", "记忆中心"))
-            .tooltip(t("Memory Center", "记忆中心"))
+            .tooltip(if connected {
+                t(
+                    "Memory Center · Open on the host",
+                    "记忆中心 · 请在主机上打开",
+                )
+            } else {
+                t("Memory Center", "记忆中心")
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(if memory_active {
+                    .text_color(if connected {
+                        surfaces.sub.opacity(0.45)
+                    } else if memory_active {
                         cx.theme().ring
                     } else {
                         surfaces.soft
@@ -856,22 +1056,8 @@ impl Workspace {
                     .child(nav_button(
                         "activity-nav-projects",
                         NavSection::Projects,
-                        Asset::Folder,
-                        t("Projects", "项目"),
-                        cx,
-                    ))
-                    .child(nav_button(
-                        "activity-nav-conversations",
-                        NavSection::Conversations,
-                        Asset::MessageSquare,
-                        t("Chats", "对话"),
-                        cx,
-                    ))
-                    .child(nav_button(
-                        "activity-nav-bots-groups",
-                        NavSection::BotsAndGroups,
-                        Asset::BotMessageSquare,
-                        t("Bots & Groups", "Bot 与群聊"),
+                        Asset::Layers,
+                        t("Spaces", "工作台"),
                         cx,
                     ))
                     .child(nav_button(
@@ -899,36 +1085,31 @@ impl Workspace {
     }
 
     pub(super) fn sidebar(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let avail_h_state = window.use_keyed_state("sidebar-spaces-avail-h", cx, |_, _| 0.0f32);
+        let proj_body_h_state = window.use_keyed_state("sidebar-projects-body-h", cx, |_, _| 0.0f32);
         let library = &self.view.library;
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let raw_query = self.sidebar_search.read(cx).value().trim().to_lowercase();
         let searching = !raw_query.is_empty();
         let active_nav = self.ui_state.active_nav;
+        let connected = self.connection.is_some();
+        let local_directory = self
+            .connection
+            .as_ref()
+            .is_none_or(|c| c.client.cloud_id().is_none());
         let has_projects = library.projects.iter().any(|project| !project.scratch);
         let mut project_slots: Vec<usize> = Vec::new();
         let mut project_els: Vec<Div> = Vec::new();
-        let mut conversations = None;
+        let mut scratch_info: Option<(usize, usize)> = None;
+        let in_spaces = searching || active_nav.is_spaces();
         for (index, project) in library.projects.iter().enumerate() {
             if project.scratch {
-                if searching || active_nav == NavSection::Conversations {
-                    conversations =
-                        project
-                            .workspace()
-                            .zip(project.selected)
-                            .and_then(|(workspace, slot)| {
-                                self.sidebar_conversations(
-                                    Click::NewSession(index, slot),
-                                    workspace,
-                                    &raw_query,
-                                    &surfaces,
-                                    window,
-                                    cx,
-                                )
-                            });
+                if in_spaces {
+                    scratch_info = project.selected.map(|slot| (index, slot));
                 }
                 continue;
             }
-            if searching || active_nav == NavSection::Projects {
+            if in_spaces {
                 let slot = project_slots.len();
                 if let Some(el) =
                     self.sidebar_project(index, slot, &raw_query, &surfaces, window, cx)
@@ -939,7 +1120,8 @@ impl Workspace {
             }
         }
         let matched_projects = project_els.len();
-        let can_reorder_projects = !searching && !self.is_processing() && matched_projects > 1;
+        let can_reorder_projects =
+            !connected && !searching && !self.is_processing() && matched_projects > 1;
         let projects = col()
             .gap_1()
             .on_children_prepainted(|bounds, _, cx| {
@@ -1037,131 +1219,7 @@ impl Workspace {
                 }
             });
 
-        let projects_section = if !searching || matched_projects > 0 {
-            Some(
-                col()
-                    .flex_shrink_0()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        row()
-                            .group("sidebar-section-projects")
-                            .flex_shrink_0()
-                            .h(px(30.))
-                            .justify_between()
-                            .pl_2()
-                            .pr(px(7.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(surfaces.sub)
-                                    .child(t("Projects", "项目")),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .opacity(0.6)
-                                    .group_hover("sidebar-section-projects", |s| s.opacity(1.))
-                                    .child(
-                                        self.toolbar_button(
-                                            "add",
-                                            t("Add project (Ctrl+O)", "添加项目（Ctrl+O）"),
-                                            Asset::FolderPlus,
-                                            Click::Form(Form::Project),
-                                            cx,
-                                        )
-                                        .small()
-                                        .size(px(24.))
-                                        .rounded(px(7.)),
-                                    ),
-                            ),
-                    )
-                    .child(projects)
-                    .when(!has_projects && !searching, |d| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .child(hint(t("No projects added yet", "尚未添加项目"), cx)),
-                        )
-                    }),
-            )
-        } else {
-            None
-        };
-
-        let mut sections: Vec<Div> = Vec::new();
-        if searching {
-            if let Some(section) = self.sidebar_schedules(&raw_query, &surfaces, window, cx) {
-                sections.push(section.flex_shrink_0());
-            }
-            if let Some(section) = self.sidebar_bots(&raw_query, &surfaces, window, cx) {
-                sections.push(section.flex_shrink_0());
-            }
-            if let Some(section) = self.group_sidebar(&raw_query, window, cx) {
-                sections.push(section.flex_shrink_0());
-            }
-            if let Some(section) = conversations {
-                sections.push(section.flex_shrink_0());
-            }
-            if let Some(section) = projects_section {
-                sections.push(section.flex_shrink_0());
-            }
-        } else {
-            match active_nav {
-                NavSection::Projects => {
-                    if let Some(section) = projects_section {
-                        sections.push(section.flex_shrink_0());
-                    }
-                }
-                NavSection::Conversations => {
-                    if let Some(section) = conversations {
-                        sections.push(section.flex_shrink_0());
-                    }
-                }
-                NavSection::BotsAndGroups => {
-                    if let Some(section) = self.sidebar_bots(&raw_query, &surfaces, window, cx) {
-                        sections.push(section.flex_shrink_0());
-                    }
-                    if let Some(section) = self.group_sidebar(&raw_query, window, cx) {
-                        sections.push(section.flex_shrink_0());
-                    }
-                }
-                NavSection::Schedules => {
-                    if let Some(section) = self.sidebar_schedules(&raw_query, &surfaces, window, cx)
-                    {
-                        sections.push(section.flex_shrink_0());
-                    }
-                }
-            }
-        }
-
-        let mut list = col().id("sidebar-scroll").min_w_0();
-        if sections.is_empty() && searching {
-            list = list.child(
-                div()
-                    .px_2()
-                    .py_2()
-                    .child(hint(t("No matching results", "没有找到匹配的结果"), cx)),
-            );
-        } else {
-            for (idx, section) in sections.into_iter().enumerate() {
-                if idx > 0 {
-                    list = list.child(
-                        div()
-                            .flex_shrink_0()
-                            .h(px(1.))
-                            .mx_2()
-                            .my_3()
-                            .bg(surfaces.line),
-                    );
-                }
-                list = list.child(section);
-            }
-        }
-
-        effects::glass_pane(
+        let pane = effects::glass_pane(
             col().w(px(width)).min_h_0().flex_shrink_0(),
             "pane-frost-left",
             surfaces.sidebar,
@@ -1170,13 +1228,392 @@ impl Workspace {
             cx,
         )
         .p(SIDEBAR_INSET)
-        .child(search_bar)
-        .child(
-            scroll_edges::VerticalScroll::new(list)
-                .track_scroll(&self.left_sidebar_scroll)
-                .flex_1(),
-        )
-        .child(effects::pane_glass_rim(cx))
+        .child(search_bar);
+
+        if in_spaces {
+            let show_projects = (!searching && active_nav.is_spaces()) || matched_projects > 0;
+            let projects_collapsed = !searching && self.ui_state.projects_collapsed;
+            let bot_spec = self.bot_roster_spec(&raw_query);
+            let scratch_spec = scratch_info
+                .and_then(|(p_idx, _)| self.view.library.projects[p_idx].workspace())
+                .and_then(|ws| self.scratch_space_spec(ws, &raw_query));
+            let measured_proj_body = *proj_body_h_state.read(cx);
+            let proj_body_natural = if measured_proj_body > 0.5 {
+                measured_proj_body
+            } else {
+                self.estimate_projects_body_height(&project_slots, has_projects, searching)
+            };
+            let proj_spec = show_projects.then_some(SidebarSectionSpec {
+                collapsed: projects_collapsed,
+                header_height: SECTION_HEADER_HEIGHT,
+                natural_height: if projects_collapsed {
+                    SECTION_HEADER_HEIGHT
+                } else {
+                    SECTION_HEADER_OVERHEAD + proj_body_natural
+                },
+            });
+
+            let stored_avail = *avail_h_state.read(cx);
+            let available_body_h = if stored_avail > 1.0 {
+                stored_avail
+            } else {
+                (f32::from(window.viewport_size().height) - 122.0).max(180.0)
+            };
+
+            let mut present_specs: Vec<SidebarSectionSpec> = Vec::with_capacity(3);
+            let bot_slot = bot_spec.map(|spec| {
+                let idx = present_specs.len();
+                present_specs.push(spec);
+                idx
+            });
+            let scratch_slot = scratch_spec.map(|spec| {
+                let idx = present_specs.len();
+                present_specs.push(spec);
+                idx
+            });
+            let proj_slot = proj_spec.map(|spec| {
+                let idx = present_specs.len();
+                present_specs.push(spec);
+                idx
+            });
+            let dividers_h =
+                present_specs.len().saturating_sub(1) as f32 * SECTION_DIVIDER_TOTAL_HEIGHT;
+            let caps =
+                allocate_sidebar_section_heights(&present_specs, (available_body_h - dividers_h).max(0.0));
+
+            let bot_max_body_h = bot_slot.zip(bot_spec).and_then(|(idx, spec)| {
+                let cap = caps[idx];
+                (!spec.collapsed && spec.natural_height > cap + 0.5)
+                    .then_some((cap - SECTION_HEADER_OVERHEAD).max(0.0))
+            });
+            let scratch_max_body_h = scratch_slot.zip(scratch_spec).and_then(|(idx, spec)| {
+                let cap = caps[idx];
+                (!spec.collapsed && spec.natural_height > cap + 0.5)
+                    .then_some((cap - SECTION_HEADER_OVERHEAD).max(0.0))
+            });
+            let proj_max_body_h = proj_slot
+                .filter(|_| !projects_collapsed)
+                .map(|idx| (caps[idx] - SECTION_HEADER_OVERHEAD).max(0.0));
+
+            let bots_section =
+                self.sidebar_bot_roster(&raw_query, bot_max_body_h, &surfaces, window, cx);
+            let conversations_section = scratch_info.and_then(|(index, slot)| {
+                let workspace = self.view.library.projects[index].workspace()?;
+                self.sidebar_scratch_space(
+                    Click::NewSession(index, slot),
+                    workspace,
+                    &raw_query,
+                    scratch_max_body_h,
+                    &surfaces,
+                    window,
+                    cx,
+                )
+            });
+            let projects_section = if show_projects {
+                let chevron_progress = sidebar_reveal_progress(
+                    "projects-section-chevron".into(),
+                    !projects_collapsed,
+                    window,
+                    cx,
+                );
+                let header = row()
+                    .group("sidebar-section-projects")
+                    .flex_shrink_0()
+                    .h(px(SECTION_HEADER_HEIGHT))
+                    .pl_1p5()
+                    .pr(px(5.))
+                    .gap_1()
+                    .child(
+                        row()
+                            .id("sidebar-projects-toggle")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(24.))
+                            .px_1()
+                            .gap_1()
+                            .items_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(surfaces.over.opacity(0.6)))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.ui_state.projects_collapsed = !s.ui_state.projects_collapsed;
+                                s.schedule_ui_state_save(cx);
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .rotate(percentage(chevron_progress * 0.25))
+                                    .with_size(px(12.))
+                                    .text_color(surfaces.sub)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(surfaces.sub)
+                                    .truncate()
+                                    .child(t("Projects", "项目")),
+                            )
+                            .when(matched_projects > 0, |r| {
+                                r.child(
+                                    div()
+                                        .px_1p5()
+                                        .rounded_full()
+                                        .bg(surfaces.over)
+                                        .text_size(px(10.))
+                                        .text_color(surfaces.mut_fg)
+                                        .child(matched_projects.to_string()),
+                                )
+                            }),
+                    )
+                    .when(local_directory, |header| {
+                        header.child(
+                            div()
+                                .flex_shrink_0()
+                                .opacity(0.65)
+                                .group_hover("sidebar-section-projects", |s| s.opacity(1.))
+                                .child(
+                                    self.toolbar_button(
+                                        "add",
+                                        t("Add project (Ctrl+O)", "添加项目（Ctrl+O）"),
+                                        Asset::FolderPlus,
+                                        Click::Form(Form::Project),
+                                        cx,
+                                    )
+                                    .small()
+                                    .size(px(24.))
+                                    .rounded(px(7.)),
+                                ),
+                        )
+                    });
+                Some(
+                    col()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .gap(px(SECTION_HEADER_GAP))
+                        .child(header)
+                        .when(!projects_collapsed, |d| {
+                            d.child(
+                                scroll_edges::VerticalScroll::new(
+                                    col().id("sidebar-projects-scroll").min_w_0().pr_1().child(
+                                        col()
+                                            .flex_shrink_0()
+                                            .min_w_0()
+                                            .child(projects)
+                                            .when(!has_projects && !searching, |d| {
+                                                d.child(
+                                                    div()
+                                                        .h(px(28.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .px_2()
+                                                        .child(hint(
+                                                            t("No projects added yet", "尚未添加项目"),
+                                                            cx,
+                                                        )),
+                                                )
+                                            }),
+                                    ),
+                                )
+                                .track_scroll(&self.left_sidebar_scroll)
+                                .when_some(proj_max_body_h, |s, h| s.max_h(px(h)))
+                                .scrollbar(),
+                            )
+                        }),
+                )
+            } else {
+                None
+            };
+
+            let mut pane = pane;
+            let mut has_schedules = false;
+            if !connected
+                && searching
+                && let Some(section) = self.sidebar_schedules(&raw_query, &surfaces, window, cx)
+            {
+                has_schedules = true;
+                pane = pane
+                    .child(
+                        scroll_edges::VerticalScroll::new(
+                            section.id("sidebar-schedules-search-scroll"),
+                        )
+                        .max_h(px(160.))
+                        .scrollbar()
+                        .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .h(px(1.))
+                            .mx_2()
+                            .my(px(SECTION_DIVIDER_MARGIN_Y))
+                            .bg(surfaces.line),
+                    );
+            }
+
+            let sections: Vec<Div> = [bots_section, conversations_section, projects_section]
+                .into_iter()
+                .flatten()
+                .collect();
+            let mut inner_body = col().size_full().min_h_0().min_w_0().overflow_hidden();
+            if sections.is_empty() && searching && !has_schedules {
+                inner_body = inner_body.child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .child(hint(t("No matching results", "没有找到匹配的结果"), cx)),
+                );
+            } else {
+                for (idx, section) in sections.into_iter().enumerate() {
+                    if idx > 0 {
+                        inner_body = inner_body.child(
+                            div()
+                                .flex_shrink_0()
+                                .h(px(1.))
+                                .mx_2()
+                                .my(px(SECTION_DIVIDER_MARGIN_Y))
+                                .bg(surfaces.line),
+                        );
+                    }
+                    inner_body = inner_body.child(section);
+                }
+            }
+
+            let proj_scroll_handle = self.left_sidebar_scroll.clone();
+            let avail_h_measure = avail_h_state.clone();
+            let proj_body_h_measure = proj_body_h_state.clone();
+            let measure_proj = show_projects && !projects_collapsed;
+            let body_frame = col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .on_children_prepainted(move |bounds, window, cx| {
+                    let mut changed = false;
+                    if let Some(inner_bounds) = bounds.first() {
+                        let h = f32::from(inner_bounds.size.height);
+                        if h > 1.0 && (h - *avail_h_measure.read(cx)).abs() > 0.5 {
+                            let avail_h_measure = avail_h_measure.clone();
+                            changed = true;
+                            window.on_next_frame(move |_, cx| {
+                                avail_h_measure.update(cx, |value, cx| {
+                                    *value = h;
+                                    cx.notify();
+                                });
+                            });
+                        }
+                    }
+                    if measure_proj
+                        && let Some(b) = proj_scroll_handle.bounds_for_item(0)
+                    {
+                        let h = f32::from(b.size.height);
+                        if (h - *proj_body_h_measure.read(cx)).abs() > 0.5 {
+                            let proj_body_h_measure = proj_body_h_measure.clone();
+                            changed = true;
+                            window.on_next_frame(move |_, cx| {
+                                proj_body_h_measure.update(cx, |value, cx| {
+                                    *value = h;
+                                    cx.notify();
+                                });
+                            });
+                        }
+                    }
+                    let _ = changed;
+                })
+                .child(inner_body);
+
+            pane.child(body_frame).child(effects::pane_glass_rim(cx))
+        } else {
+            let mut sections: Vec<Div> = Vec::new();
+            if !connected
+                && (searching || active_nav == NavSection::Schedules)
+                && let Some(section) = self.sidebar_schedules(&raw_query, &surfaces, window, cx)
+            {
+                sections.push(section.flex_shrink_0());
+            }
+            if matched_projects > 0 {
+                let header = row()
+                    .group("sidebar-section-projects")
+                    .flex_shrink_0()
+                    .h(px(30.))
+                    .justify_between()
+                    .pl_2()
+                    .pr(px(7.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(surfaces.sub)
+                            .child(t("Projects", "项目")),
+                    )
+                    .when(local_directory, |header| {
+                        header.child(
+                            div()
+                                .flex_shrink_0()
+                                .opacity(0.6)
+                                .group_hover("sidebar-section-projects", |s| s.opacity(1.))
+                                .child(
+                                    self.toolbar_button(
+                                        "add",
+                                        t("Add project (Ctrl+O)", "添加项目（Ctrl+O）"),
+                                        Asset::FolderPlus,
+                                        Click::Form(Form::Project),
+                                        cx,
+                                    )
+                                    .small()
+                                    .size(px(24.))
+                                    .rounded(px(7.)),
+                                ),
+                        )
+                    });
+                sections.push(
+                    col()
+                        .flex_shrink_0()
+                        .min_w_0()
+                        .gap_1()
+                        .child(header)
+                        .child(projects)
+                        .when(!has_projects && !searching, |d| {
+                            d.child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .child(hint(t("No projects added yet", "尚未添加项目"), cx)),
+                            )
+                        }),
+                );
+            }
+
+            let mut list = col().id("sidebar-scroll").min_w_0();
+            if sections.is_empty() && searching {
+                list = list.child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .child(hint(t("No matching results", "没有找到匹配的结果"), cx)),
+                );
+            } else {
+                for (idx, section) in sections.into_iter().enumerate() {
+                    if idx > 0 {
+                        list = list.child(
+                            div()
+                                .flex_shrink_0()
+                                .h(px(1.))
+                                .mx_2()
+                                .my_3()
+                                .bg(surfaces.line),
+                        );
+                    }
+                    list = list.child(section);
+                }
+            }
+            pane.child(
+                scroll_edges::VerticalScroll::new(list)
+                    .track_scroll(&self.left_sidebar_scroll)
+                    .flex_1(),
+            )
+            .child(effects::pane_glass_rim(cx))
+        }
     }
 
     pub(super) fn shortcuts_options(&self, cx: &App) -> Div {
@@ -1399,8 +1836,16 @@ impl Workspace {
             ),
             shortcut_row(t("Open and focus terminal", "打开并聚焦终端"), &[&["F6"]]),
             shortcut_row(
+                t("Copy selection in terminal", "终端复制选中文本"),
+                &[&["Ctrl", "C"], &["Ctrl", "Shift", "C"], &["Ctrl", "Ins"]],
+            ),
+            shortcut_row(
+                t("Select all in terminal", "终端全选文本"),
+                &[&["Ctrl", "Shift", "A"]],
+            ),
+            shortcut_row(
                 t("Paste text in terminal", "终端粘贴文本"),
-                &[&["Ctrl", "V"], &["Shift", "Ins"]],
+                &[&["Ctrl", "V"], &["Ctrl", "Shift", "V"], &["Shift", "Ins"]],
             ),
         ];
 
@@ -1476,6 +1921,10 @@ impl Workspace {
                         .sessions
                         .iter()
                         .any(|s| !s.archived && s.is_regular() && matches_query(&s.name, query))
+                    || workspace
+                        .groups
+                        .iter()
+                        .any(|g| matches_query(&g.name, query))
             })
             .map(|(idx, _)| idx)
             .collect();
@@ -1497,8 +1946,8 @@ impl Workspace {
             window,
             cx,
         );
-        let can_reorder_projects = query.is_empty()
-            && !self.is_processing()
+        let can_reorder = self.connection.is_none() && query.is_empty() && !self.is_processing();
+        let can_reorder_projects = can_reorder
             && self
                 .view
                 .library
@@ -1507,8 +1956,7 @@ impl Workspace {
                 .filter(|p| !p.scratch)
                 .count()
                 > 1;
-        let can_reorder_workspaces =
-            query.is_empty() && !self.is_processing() && project.workspaces.len() > 1;
+        let can_reorder_workspaces = can_reorder && project.workspaces.len() > 1;
         let project_motion =
             drag_sort::slot_motion(&drag_sort::SortListId::Projects, slot, window, cx);
         let project_ghost = drag_sort::GhostSpec {
@@ -1689,6 +2137,7 @@ impl Workspace {
                                     slot,
                                     is_last,
                                     can_reorder_workspaces,
+                                    query,
                                     surfaces,
                                     window,
                                     cx,
@@ -1759,6 +2208,509 @@ impl Workspace {
             .collect()
     }
 
+    fn bot_roster_spec(&self, query: &str) -> Option<SidebarSectionSpec> {
+        let searching = !query.trim().is_empty();
+        let connected = self.connection.is_some();
+        let matched_count = self
+            .view
+            .library
+            .global_bots
+            .iter()
+            .filter(|bot| {
+                !searching
+                    || matches_query(&bot.name, query)
+                    || matches_query(&bot.prompt, query)
+                    || matches_query(bot.agent.name(), query)
+            })
+            .count();
+        if matched_count == 0 && (searching || connected) {
+            return None;
+        }
+        let collapsed = !searching && self.ui_state.bots_collapsed;
+        let natural_height = if collapsed {
+            SECTION_HEADER_HEIGHT
+        } else if matched_count == 0 {
+            SECTION_HEADER_OVERHEAD + 46.0
+        } else {
+            let rows = matched_count.div_ceil(2);
+            SECTION_HEADER_OVERHEAD
+                + 2.0
+                + rows as f32 * 44.0
+                + rows.saturating_sub(1) as f32 * 6.0
+        };
+        Some(SidebarSectionSpec {
+            collapsed,
+            header_height: SECTION_HEADER_HEIGHT,
+            natural_height,
+        })
+    }
+
+    fn scratch_space_spec(&self, workspace: &WorkArea, query: &str) -> Option<SidebarSectionSpec> {
+        let searching = !query.trim().is_empty();
+        let group_count = if self.connection.is_none() {
+            workspace
+                .groups
+                .iter()
+                .filter(|g| matches_query(&g.name, query))
+                .count()
+        } else {
+            0
+        };
+        let session_count = workspace
+            .sessions
+            .iter()
+            .filter(|session| {
+                !session.archived && session.is_regular() && matches_query(&session.name, query)
+            })
+            .count();
+        let total = group_count + session_count;
+        if searching && total == 0 {
+            return None;
+        }
+        let collapsed = !searching && self.ui_state.scratch_collapsed;
+        let natural_height = if collapsed {
+            SECTION_HEADER_HEIGHT
+        } else if total == 0 {
+            SECTION_HEADER_OVERHEAD + 28.0
+        } else {
+            SECTION_HEADER_OVERHEAD
+                + total as f32 * 33.0
+                + total.saturating_sub(1) as f32 * 2.0
+        };
+        Some(SidebarSectionSpec {
+            collapsed,
+            header_height: SECTION_HEADER_HEIGHT,
+            natural_height,
+        })
+    }
+
+    fn estimate_projects_body_height(
+        &self,
+        project_slots: &[usize],
+        has_projects: bool,
+        searching: bool,
+    ) -> f32 {
+        if !has_projects && !searching {
+            return 28.0;
+        }
+        let active_ws = (!self.in_schedule_view() && self.view.library.selected_scheduled().is_none())
+            .then(|| {
+                let p = self.view.library.selected?;
+                let w = self.view.library.projects.get(p)?.selected?;
+                Some((p, w))
+            })
+            .flatten();
+        let mut h = project_slots.len().saturating_sub(1) as f32 * 4.0;
+        for &idx in project_slots {
+            h += 38.0;
+            if searching || self.expanded_projects.contains(&idx) {
+                let project = &self.view.library.projects[idx];
+                h += 8.0 + project.workspaces.len() as f32 * 40.0;
+                for (ws_idx, ws) in project.workspaces.iter().enumerate() {
+                    let is_selected = active_ws == Some((idx, ws_idx));
+                    let expanded_threads = searching
+                        || (is_selected && !self.collapsed_workspaces.contains(&ws.id));
+                    if expanded_threads {
+                        let count = ws
+                            .sessions
+                            .iter()
+                            .filter(|s| !s.archived && s.is_regular())
+                            .count()
+                            + if self.connection.is_none() {
+                                ws.groups.len()
+                            } else {
+                                0
+                            };
+                        let visible = if searching || self.expanded_workspace_threads.contains(&ws.id)
+                        {
+                            count
+                        } else {
+                            count.min(WORKSPACE_THREADS_DEFAULT_LIMIT)
+                        };
+                        if visible > 0 {
+                            h += 6.0 + visible as f32 * 30.0;
+                            if !searching && count > WORKSPACE_THREADS_DEFAULT_LIMIT {
+                                h += 28.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        h
+    }
+
+    fn sidebar_bot_roster(
+        &self,
+        query: &str,
+        max_body_h: Option<f32>,
+        surfaces: &Surfaces,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let bots = &self.view.library.global_bots;
+        let searching = !query.trim().is_empty();
+        let connected = self.connection.is_some();
+        let busy = self.is_processing();
+        let matched: Vec<&Bot> = bots
+            .iter()
+            .filter(|bot| {
+                !searching
+                    || matches_query(&bot.name, query)
+                    || matches_query(&bot.prompt, query)
+                    || matches_query(bot.agent.name(), query)
+            })
+            .collect();
+        if matched.is_empty() && (searching || connected) {
+            return None;
+        }
+        let collapsed = !searching && self.ui_state.bots_collapsed;
+        let chevron_progress =
+            sidebar_reveal_progress("bot-roster-chevron".into(), !collapsed, window, cx);
+        let theme = cx.theme();
+        let header = row()
+            .group("sidebar-section-bots")
+            .flex_shrink_0()
+            .h(px(SECTION_HEADER_HEIGHT))
+            .pl_1p5()
+            .pr(px(5.))
+            .gap_1()
+            .items_center()
+            .child(
+                row()
+                    .id("sidebar-bots-toggle")
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.))
+                    .px_1()
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(surfaces.over.opacity(0.6)))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.ui_state.bots_collapsed = !s.ui_state.bots_collapsed;
+                        s.schedule_ui_state_save(cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .rotate(percentage(chevron_progress * 0.25))
+                            .with_size(px(12.))
+                            .text_color(surfaces.sub)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(surfaces.sub)
+                            .truncate()
+                            .child("Bots"),
+                    )
+                    .when(!bots.is_empty(), |r| {
+                        r.child(
+                            div()
+                                .px_1p5()
+                                .rounded_full()
+                                .bg(surfaces.over)
+                                .text_size(px(10.))
+                                .text_color(surfaces.mut_fg)
+                                .child(bots.len().to_string()),
+                        )
+                    }),
+            )
+            .when(!connected, |header| {
+                header.child(
+                    div()
+                        .flex_shrink_0()
+                        .opacity(0.65)
+                        .group_hover("sidebar-section-bots", |s| s.opacity(1.))
+                        .child(
+                            self.toolbar_button(
+                                "sidebar-new-bot",
+                                t("New Bot", "新建 Bot"),
+                                Asset::Plus,
+                                Click::Form(Form::BotEditor(None)),
+                                cx,
+                            )
+                            .small()
+                            .size(px(24.))
+                            .rounded(px(7.)),
+                        ),
+                )
+            });
+
+        let (_, active_ws_info, can_invite_active) = self.bot_action_menu_context();
+        let active_group_id = self.view.library.active_group();
+        let active_session_bot = (!self.in_schedule_view())
+            .then(|| self.view.library.session().map(|s| (s.slug.clone(), s.bot_id)))
+            .flatten();
+
+        let body = if collapsed {
+            None
+        } else if matched.is_empty() {
+            Some(
+                col().child(
+                    row()
+                        .id("sidebar-empty-bot-cta")
+                        .w_full()
+                        .h(px(46.))
+                        .px_2p5()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(11.))
+                        .bg(surfaces.card.opacity(0.65))
+                        .border_1()
+                        .border_color(surfaces.line)
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.border_color(theme.ring.opacity(0.55))
+                                .bg(surfaces.over.opacity(0.6))
+                        })
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.click(Click::Form(Form::BotEditor(None)), w, cx);
+                        }))
+                        .child(
+                            row()
+                                .size(px(26.))
+                                .rounded(px(8.))
+                                .flex_shrink_0()
+                                .justify_center()
+                                .bg(theme.primary.opacity(0.11))
+                                .child(
+                                    Icon::new(Asset::Bot)
+                                        .with_size(px(14.))
+                                        .text_color(theme.primary),
+                                ),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(t("Create a dedicated Bot", "创建专属 Bot")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(surfaces.sub)
+                                        .truncate()
+                                        .child(t("Persona + skills + memory", "人设 · 技能 · 记忆")),
+                                ),
+                        )
+                        .child(
+                            Icon::new(Asset::Plus)
+                                .with_size(px(13.))
+                                .text_color(surfaces.sub),
+                        ),
+                ),
+            )
+        } else {
+            let weak = cx.weak_entity();
+            let mut rows_el = Vec::new();
+            for pair in matched.chunks(2) {
+                let mut pair_row = row().w_full().gap_1p5();
+                for bot in pair {
+                    let bot_id = bot.id;
+                    let bot_name = bot.name.clone();
+                    let bot_agent = bot.agent;
+                    let topics = self.bot_topics(bot_id);
+                    let highlight_status = topics
+                        .iter()
+                        .map(|(_, s, _)| *s)
+                        .find(|s| {
+                            matches!(
+                                s,
+                                SessionStatus::Approval
+                                    | SessionStatus::Question
+                                    | SessionStatus::Failed
+                            )
+                        })
+                        .or_else(|| {
+                            topics
+                                .iter()
+                                .map(|(_, s, _)| *s)
+                                .find(|s| matches!(s, SessionStatus::Running | SessionStatus::Queued))
+                        })
+                        .or_else(|| {
+                            topics
+                                .iter()
+                                .map(|(_, s, _)| *s)
+                                .find(|s| *s == SessionStatus::Unread)
+                        });
+                    let in_active_thread = active_group_id
+                        .and_then(|gid| self.view.library.group(gid))
+                        .is_some_and(|(ws, group)| {
+                            group.members.iter().any(|m| {
+                                ws.sessions
+                                    .iter()
+                                    .any(|s| s.slug == m.slug && s.bot_id == Some(bot_id))
+                            })
+                        })
+                        || active_session_bot
+                            .as_ref()
+                            .is_some_and(|(_, b)| *b == Some(bot_id));
+                    let dot_color = match highlight_status {
+                        Some(SessionStatus::Failed) => Some(theme.danger),
+                        Some(SessionStatus::Approval | SessionStatus::Question) => {
+                            Some(theme.warning)
+                        }
+                        Some(SessionStatus::Running | SessionStatus::Queued) => Some(theme.primary),
+                        Some(SessionStatus::Unread) => Some(theme.ring),
+                        _ => None,
+                    };
+                    let (status_text, status_color) = match highlight_status {
+                        Some(SessionStatus::Approval) => (t("Approval", "待审批"), theme.warning),
+                        Some(SessionStatus::Question) => (t("Question", "待回答"), theme.warning),
+                        Some(SessionStatus::Failed) => (t("Error", "异常"), theme.danger),
+                        Some(SessionStatus::Running) => (t("Running", "忙碌"), theme.primary),
+                        Some(SessionStatus::Queued) => (t("Queued", "排队"), theme.primary),
+                        Some(SessionStatus::Unread) => (t("Unread", "未读"), theme.ring),
+                        _ => (bot_agent.name(), surfaces.sub),
+                    };
+                    let card_bg = if in_active_thread {
+                        surfaces.tint
+                    } else {
+                        surfaces.card
+                    };
+                    let card_border = if in_active_thread {
+                        surfaces.accent_edge
+                    } else {
+                        surfaces.line
+                    };
+                    let tile_weak = weak.clone();
+                    let active_ws_for_menu = active_ws_info.clone();
+                    let tile = div()
+                        .flex_1()
+                        .min_w_0()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |s, event, w, cx| {
+                                s.show_bot_menu(bot_id, event, w, cx);
+                            }),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("bot-roster-tile-{bot_id}")))
+                                .ghost()
+                                .focus_ring(false)
+                                .w_full()
+                                .h(px(44.))
+                                .px_1p5()
+                                .py_1()
+                                .rounded(px(11.))
+                                .bg(card_bg)
+                                .border_1()
+                                .border_color(card_border)
+                                .disabled(busy || !self.can_write())
+                                .cursor_pointer()
+                                .tooltip(tf!(
+                                    "{bot_name} · Click for actions (DM, invite, configure)",
+                                    "{bot_name} · 点击发起私聊、拉入当前会话或配置"
+                                ))
+                                .accessibility_label(bot_name.clone())
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            super::bots::bot_pixel_avatar(
+                                                bot.resolved_avatar(),
+                                                px(26.),
+                                                px(8.),
+                                            )
+                                            .when_some(dot_color, |d, color| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .bottom(px(-2.))
+                                                        .right(px(-2.))
+                                                        .size(px(8.))
+                                                        .rounded_full()
+                                                        .bg(color)
+                                                        .border(px(1.5))
+                                                        .border_color(card_bg),
+                                                )
+                                            }),
+                                        )
+                                        .child(
+                                            col()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap(px(1.))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(bot_name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .text_color(status_color)
+                                                        .truncate()
+                                                        .child(status_text),
+                                                ),
+                                        ),
+                                )
+                                .dropdown_menu_with_anchor(
+                                    Anchor::TopLeft,
+                                    move |menu, _, _| {
+                                        Self::build_bot_action_menu(
+                                            menu,
+                                            bot_id,
+                                            tile_weak.clone(),
+                                            connected,
+                                            can_invite_active,
+                                            active_ws_for_menu.clone(),
+                                        )
+                                    },
+                                ),
+                        );
+                    pair_row = pair_row.child(tile);
+                }
+                if pair.len() == 1 {
+                    pair_row = pair_row.child(div().flex_1().min_w_0());
+                }
+                rows_el.push(pair_row);
+            }
+            Some(
+                col().child(
+                    scroll_edges::VerticalScroll::new(
+                        col()
+                            .id("bot-roster-scroll")
+                            .gap(px(6.))
+                            .pt(px(2.))
+                            .pr_1()
+                            .children(rows_el),
+                    )
+                    .track_scroll(&self.bot_roster_scroll)
+                    .when_some(max_body_h, |s, h| s.max_h(px(h)))
+                    .scrollbar(),
+                ),
+            )
+        };
+
+        Some(
+            col()
+                .min_w_0()
+                .flex_shrink_0()
+                .gap(px(SECTION_HEADER_GAP))
+                .child(header)
+                .children(body),
+        )
+    }
+
+    #[allow(dead_code)]
     fn sidebar_bots(
         &self,
         query: &str,
@@ -1775,7 +2727,7 @@ impl Workspace {
         let can_open_chat =
             self.view.library.scratch_workspace().is_some() || self.view.work_dir.is_some();
 
-        let can_reorder_bots = !searching && !busy && bots.len() > 1;
+        let can_reorder_bots = self.connection.is_none() && !searching && !busy && bots.len() > 1;
         let mut cards = Vec::new();
         for (bot_index, bot) in bots.iter().enumerate() {
             let topics = self.bot_topics(bot.id);
@@ -1799,7 +2751,7 @@ impl Workspace {
             ));
         }
 
-        if searching && cards.is_empty() {
+        if cards.is_empty() && (searching || self.connection.is_some()) {
             return None;
         }
 
@@ -1821,26 +2773,28 @@ impl Workspace {
                     .text_color(surfaces.sub)
                     .child("Bot"),
             )
-            .child(
-                row()
-                    .items_center()
-                    .gap_0p5()
-                    .flex_shrink_0()
-                    .opacity(0.6)
-                    .group_hover("sidebar-section-bots", |s| s.opacity(1.))
-                    .child(
-                        self.toolbar_button(
-                            "sidebar-new-bot",
-                            t("New Bot", "新建 Bot"),
-                            Asset::Plus,
-                            Click::Form(Form::BotEditor(None)),
-                            cx,
-                        )
-                        .small()
-                        .size(px(24.))
-                        .rounded(px(7.)),
-                    ),
-            );
+            .when(self.connection.is_none(), |header| {
+                header.child(
+                    row()
+                        .items_center()
+                        .gap_0p5()
+                        .flex_shrink_0()
+                        .opacity(0.6)
+                        .group_hover("sidebar-section-bots", |s| s.opacity(1.))
+                        .child(
+                            self.toolbar_button(
+                                "sidebar-new-bot",
+                                t("New Bot", "新建 Bot"),
+                                Asset::Plus,
+                                Click::Form(Form::BotEditor(None)),
+                                cx,
+                            )
+                            .small()
+                            .size(px(24.))
+                            .rounded(px(7.)),
+                        ),
+                )
+            });
 
         let body = if cards.is_empty() {
             col().child(
@@ -1967,7 +2921,14 @@ impl Workspace {
         let theme = cx.theme();
         let is_active = active_slug
             .is_some_and(|slug| topics.iter().any(|(session, _, _)| session.slug == slug));
-        let can_chat = can_open_chat && self.settings.can_use_provider(bot.agent);
+        let can_chat = can_open_chat
+            && match &self.connection {
+                Some(connection) => connection
+                    .providers
+                    .iter()
+                    .any(|&provider| Agent::from(provider) == bot.agent),
+                None => self.settings.can_use_provider(bot.agent),
+            };
 
         let highlight_status = topics
             .iter()
@@ -2027,30 +2988,7 @@ impl Workspace {
         let bot_id = bot.id;
         let weak = cx.entity().downgrade();
 
-        let avatar = div()
-            .relative()
-            .size(px(30.))
-            .flex_shrink_0()
-            .rounded(px(9.))
-            .bg(if is_active {
-                theme.primary.opacity(0.16)
-            } else {
-                theme.primary.opacity(0.09)
-            })
-            .border_1()
-            .border_color(if is_active {
-                theme.primary.opacity(0.32)
-            } else {
-                theme.primary.opacity(0.18)
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                Icon::new(Asset::Bot)
-                    .with_size(px(15.))
-                    .text_color(theme.primary),
-            )
+        let avatar = super::bots::bot_pixel_avatar(bot.resolved_avatar(), px(30.), px(9.))
             .when_some(badge_dot_color, |d, color| {
                 d.child(
                     div()
@@ -2140,7 +3078,7 @@ impl Workspace {
                 .size(px(24.))
                 .rounded(px(7.))
                 .icon(Asset::Plus)
-                .disabled(busy || self.tx.is_none() || !can_chat)
+                .disabled(busy || !self.can_write() || !can_chat)
                 .tooltip(if can_chat {
                     tf!("New topic with \"{}\"", "与「{}」新建话题", bot.name)
                 } else if !can_open_chat {
@@ -2187,7 +3125,9 @@ impl Workspace {
                                     project
                                         .workspaces
                                         .iter()
-                                        .filter(|ws| ws.directory(project).is_dir())
+                                        .filter(|ws| {
+                                            s.connection.is_some() || ws.directory(project).is_dir()
+                                        })
                                         .map(move |ws| {
                                             (ws.id.clone(), project_name.clone(), ws.name.clone())
                                         })
@@ -2235,7 +3175,7 @@ impl Workspace {
         let bot_ghost = drag_sort::GhostSpec {
             label: SharedString::from(bot.name.clone()),
             subtitle: Some(SharedString::from(bot.agent.name())),
-            icon: drag_sort::GhostIcon::Asset(Asset::Bot),
+            icon: drag_sort::GhostIcon::BotAvatar(bot.resolved_avatar()),
             icon_color: Some(cx.theme().primary),
             size: None,
             max_height: Some(px(54.)),
@@ -2412,7 +3352,7 @@ impl Workspace {
                                 cx.listener({
                                     let slug = slug.clone();
                                     move |s, event, w, cx| {
-                                        s.show_session_menu(&slug, false, event, w, cx)
+                                        s.show_session_menu(&slug, event, w, cx)
                                     }
                                 }),
                             )
@@ -2476,6 +3416,116 @@ impl Workspace {
         drag_sort::wrap_animated_slot(card, bot_motion, px(12.), cx)
     }
 
+    fn bot_action_menu_context(&self) -> (bool, Option<(String, String)>, bool) {
+        let connected = self.connection.is_some();
+        let active_ws_info = self
+            .view
+            .library
+            .project()
+            .filter(|p| !p.scratch)
+            .zip(self.view.library.workspace())
+            .map(|(_, ws)| (ws.id.clone(), ws.name.clone()));
+        let active_group_id = self.view.library.active_group();
+        let has_active_session =
+            !self.in_schedule_view() && self.view.library.session().is_some();
+        let can_invite_active = !connected
+            && (active_group_id.is_some()
+                || (has_active_session && self.view.library.workspace().is_some()));
+        (connected, active_ws_info, can_invite_active)
+    }
+
+    fn build_bot_action_menu(
+        mut menu: PopupMenu,
+        bot_id: Uuid,
+        weak: WeakEntity<Self>,
+        connected: bool,
+        can_invite_active: bool,
+        active_ws: Option<(String, String)>,
+    ) -> PopupMenu {
+        let w_dm = weak.clone();
+        menu = menu.item(
+            PopupMenuItem::new(t("Direct message (Chats)", "发私聊（对话）"))
+                .icon(Asset::MessageSquare)
+                .on_click(move |_, w, cx| {
+                    let _ = w_dm.update(cx, |s, cx| {
+                        s.click(Click::OpenBot(bot_id), w, cx);
+                    });
+                }),
+        );
+        if can_invite_active {
+            let w_inv = weak.clone();
+            menu = menu.item(
+                PopupMenuItem::new(t(
+                    "Invite into current chat / group",
+                    "拉入当前会话 / 群聊",
+                ))
+                .icon(Asset::UserPlus)
+                .on_click(move |_, w, cx| {
+                    let _ = w_inv.update(cx, |s, cx| {
+                        s.click(Click::InviteBotToActive(bot_id), w, cx);
+                    });
+                }),
+            );
+        }
+        if let Some((ws_id, ws_name)) = active_ws {
+            let w_ws = weak.clone();
+            menu = menu.item(
+                PopupMenuItem::new(tf!(
+                    "New chat in \"{ws_name}\"",
+                    "在「{ws_name}」新建会话"
+                ))
+                .icon(Asset::Plus)
+                .on_click(move |_, w, cx| {
+                    let _ = w_ws.update(cx, |s, cx| {
+                        s.click(Click::StartBotInWorkspace(bot_id, ws_id.clone()), w, cx);
+                    });
+                }),
+            );
+        }
+        if !connected {
+            let w_mem = weak.clone();
+            let w_edit = weak.clone();
+            let w_del = weak;
+            menu = menu
+                .separator()
+                .item(
+                    PopupMenuItem::new(t("Bot memory", "专属记忆"))
+                        .icon(Asset::Brain)
+                        .on_click(move |_, w, cx| {
+                            let _ = w_mem.update(cx, |s, cx| {
+                                s.click(
+                                    Click::Form(Form::Memory {
+                                        scope: MemoryScope::Bot(bot_id),
+                                    }),
+                                    w,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t("Persona & settings", "人设与配置"))
+                        .icon(Asset::Pencil)
+                        .on_click(move |_, w, cx| {
+                            let _ = w_edit.update(cx, |s, cx| {
+                                s.click(Click::Form(Form::BotEditor(Some(bot_id))), w, cx);
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(t("Delete Bot", "删除 Bot"))
+                        .icon(Asset::Trash)
+                        .on_click(move |_, w, cx| {
+                            let _ = w_del.update(cx, |s, cx| {
+                                s.click(Click::Form(Form::DeleteBot(bot_id)), w, cx);
+                            });
+                        }),
+                );
+        }
+        menu
+    }
+
     fn show_bot_menu(
         &mut self,
         bot_id: Uuid,
@@ -2483,41 +3533,555 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_processing() {
+        if self.is_processing() || !self.can_write() {
             return;
         }
         cx.stop_propagation();
         let weak = cx.weak_entity();
-        let item = |label, icon, action: Click| {
-            let weak = weak.clone();
-            PopupMenuItem::new(label)
-                .icon(icon)
-                .on_click(move |_, window, cx| {
-                    let _ = weak.update(cx, |s, cx| s.click(action.clone(), window, cx));
-                })
-        };
-        self.show_menu_at(event.position, window, cx, |menu| {
-            menu.item(item(
-                t("Bot memory", "专属记忆"),
-                Asset::Brain,
-                Click::Form(Form::Memory {
-                    scope: MemoryScope::Bot(bot_id),
-                }),
-            ))
-            .item(item(
-                t("Persona & settings", "人设与配置"),
-                Asset::Pencil,
-                Click::Form(Form::BotEditor(Some(bot_id))),
-            ))
-            .separator()
-            .item(item(
-                t("Delete Bot", "删除 Bot"),
-                Asset::Trash,
-                Click::Form(Form::DeleteBot(bot_id)),
-            ))
+        let (connected, active_ws_info, can_invite_active) = self.bot_action_menu_context();
+        self.show_menu_at(event.position, window, cx, move |menu| {
+            Self::build_bot_action_menu(
+                menu,
+                bot_id,
+                weak,
+                connected,
+                can_invite_active,
+                active_ws_info,
+            )
         });
     }
 
+    fn sidebar_scratch_space(
+        &self,
+        new_session: Click,
+        workspace: &WorkArea,
+        query: &str,
+        max_body_h: Option<f32>,
+        surfaces: &Surfaces,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let searching = !query.trim().is_empty();
+        let active_group = (!self.in_schedule_view())
+            .then(|| self.view.library.selected_group())
+            .flatten();
+        let active = (!self.in_schedule_view() && active_group.is_none())
+            .then(|| self.view.library.session())
+            .flatten();
+        let groups: Vec<_> = if self.connection.is_none() {
+            workspace
+                .groups
+                .iter()
+                .filter(|g| matches_query(&g.name, query))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let sessions: Vec<_> = workspace
+            .sessions
+            .iter()
+            .rev()
+            .filter(|session| {
+                !session.archived && session.is_regular() && matches_query(&session.name, query)
+            })
+            .collect();
+        if searching && sessions.is_empty() && groups.is_empty() {
+            return None;
+        }
+        let collapsed = !searching && self.ui_state.scratch_collapsed;
+        let chevron_progress =
+            sidebar_reveal_progress("scratch-space-chevron".into(), !collapsed, window, cx);
+        let row_font_size = window.rem_size() * 0.84;
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(groups.len() + sessions.len());
+        for group in &groups {
+            let group_id = group.id;
+            let selected = active_group == Some(group_id);
+            let group_status = self.group_sidebar_status(workspace, group, selected);
+            let left_icon: AnyElement = if let Some(status) = group_status {
+                status_icon(status, px(14.), cx)
+            } else {
+                group_chat_icon()
+                    .with_size(px(15.))
+                    .text_color(if selected {
+                        surfaces.info
+                    } else {
+                        surfaces.info.opacity(0.88)
+                    })
+                    .into_any_element()
+            };
+            let label_el = truncated_label(
+                SharedString::from(format!("scratch-group-label-{group_id}")),
+                group.name.clone(),
+                row_font_size,
+                if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                },
+                window,
+                cx,
+            )
+            .flex_1();
+            let member_count = group.members.len();
+            let is_pinned_group = self.ui_state.pinned_groups.contains(&group_id);
+            rows.push(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, event, w, cx| {
+                            s.show_group_menu(group_id, event, w, cx);
+                        }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("scratch-group-{group_id}")))
+                            .ghost()
+                            .focus_ring(false)
+                            .w_full()
+                            .h(px(33.))
+                            .px_2()
+                            .rounded(ITEM_RADIUS)
+                            .border_1()
+                            .border_color(if selected {
+                                surfaces.accent_edge
+                            } else {
+                                transparent_black()
+                            })
+                            .when(selected, |b| {
+                                b.bg(surfaces.tint).font_weight(FontWeight::MEDIUM)
+                            })
+                            .disabled(self.is_processing())
+                            .when(!self.is_processing(), |b| b.cursor_pointer())
+                            .accessibility_label(tf!("Group · {}", "群聊 · {}", group.name))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .text_sm()
+                                    .text_color(if selected {
+                                        cx.theme().foreground
+                                    } else {
+                                        surfaces.soft
+                                    })
+                                    .child(
+                                        row()
+                                            .size(px(15.))
+                                            .flex_shrink_0()
+                                            .justify_center()
+                                            .child(left_icon),
+                                    )
+                                    .child(label_el)
+                                    .when(is_pinned_group, |r| {
+                                        r.child(
+                                            Icon::new(Asset::StarFill)
+                                                .with_size(px(11.))
+                                                .text_color(surfaces.warning.opacity(0.85))
+                                                .flex_shrink_0(),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1()
+                                            .rounded(px(5.))
+                                            .bg(surfaces.tint)
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().ring)
+                                            .child(member_count.to_string()),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.run(Command::SelectGroup(Some(group_id)), cx);
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        for session in sessions {
+            let selected = active.is_some_and(|a| a.slug == session.slug);
+            let status = self.chats.session_status(session);
+            let show_status = shows_session_status_icon(status);
+            let session_bot = session
+                .bot_id
+                .and_then(|id| self.view.library.global_bot(id));
+            let icon: AnyElement = if show_status {
+                status_icon(status, SESSION_ICON_SIZE, cx)
+            } else if let Some(bot) = session_bot {
+                super::bots::bot_pixel_avatar(bot.resolved_avatar(), SESSION_ICON_SIZE, px(4.))
+                    .into_any_element()
+            } else {
+                agent_icon(session.agent, cx)
+                    .with_size(SESSION_ICON_SIZE)
+                    .into_any_element()
+            };
+            let timestamp = self
+                .chats
+                .unread_at(&session.slug)
+                .or_else(|| self.chats.last_activity_at(&session.slug))
+                .map(format_short_time);
+            let slug = session.slug.clone();
+            let label = session.name.clone();
+            let label_el = truncated_label(
+                SharedString::from(format!("conversation-label-{slug}")),
+                label,
+                row_font_size,
+                if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                },
+                window,
+                cx,
+            )
+            .flex_1();
+            let is_pinned = self.ui_state.pinned_sessions.contains(&slug);
+            let can_archive = !self.is_processing() && self.can_write();
+            let grp_id = SharedString::from(format!("scratch-row-{slug}"));
+            let archive_slug = slug.clone();
+            let row_hover_bg = surfaces.over.opacity(0.6);
+            let row_button = ButtonCustomVariant::new(cx);
+            rows.push(
+                row()
+                    .group(grp_id.clone())
+                    .flex_shrink_0()
+                    .w_full()
+                    .min_w_0()
+                    .h(px(33.))
+                    .pr_1p5()
+                    .gap_0p5()
+                    .rounded(ITEM_RADIUS)
+                    .border_1()
+                    .border_color(if selected {
+                        surfaces.accent_edge
+                    } else {
+                        transparent_black()
+                    })
+                    .when(selected, |r| r.bg(surfaces.tint))
+                    .when(!selected, |r| r.hover(move |s| s.bg(row_hover_bg)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener({
+                            let slug = slug.clone();
+                            move |s, event, w, cx| s.show_session_menu(&slug, event, w, cx)
+                        }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("conversation-{slug}")))
+                            .custom(row_button)
+                            .focus_ring(false)
+                            .h_full()
+                            .flex_1()
+                            .min_w_0()
+                            .w_auto()
+                            .pl_2()
+                            .pr_1()
+                            .rounded(ITEM_RADIUS)
+                            .when(selected, |b| b.font_weight(FontWeight::MEDIUM))
+                            .disabled(self.is_processing())
+                            .when(!self.is_processing(), |b| b.cursor_pointer())
+                            .accessibility_id(format!("conversation-{slug}"))
+                            .accessibility_label(self.chats.task_label(session))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .text_sm()
+                                    .text_color(if selected {
+                                        cx.theme().foreground
+                                    } else {
+                                        surfaces.soft
+                                    })
+                                    .child(
+                                        row()
+                                            .size(SESSION_ICON_SIZE)
+                                            .flex_shrink_0()
+                                            .justify_center()
+                                            .child(icon),
+                                    )
+                                    .child(label_el)
+                                    .when_some(timestamp, |d, time| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(surfaces.sub)
+                                                .child(time),
+                                        )
+                                    }),
+                            )
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.click(Click::Run(Command::SelectSession(slug.clone())), w, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(21.))
+                            .flex_shrink_0()
+                            .when(is_pinned, |slot| {
+                                slot.child(
+                                    div()
+                                        .when(can_archive, |d| {
+                                            d.group_hover(grp_id.clone(), |s| s.opacity(0.))
+                                        })
+                                        .child(
+                                            Icon::new(Asset::StarFill)
+                                                .with_size(px(11.))
+                                                .text_color(surfaces.warning.opacity(0.85)),
+                                        ),
+                                )
+                            })
+                            .when(can_archive, |slot| {
+                                slot.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(0.)
+                                        .group_hover(grp_id, |s| s.opacity(1.))
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "scratch-archive-{archive_slug}"
+                                            )))
+                                            .ghost()
+                                            .focus_ring(false)
+                                            .xsmall()
+                                            .size(px(21.))
+                                            .rounded(px(6.))
+                                            .icon(
+                                                Icon::new(Asset::Archive)
+                                                    .with_size(px(12.))
+                                                    .text_color(surfaces.sub),
+                                            )
+                                            .tooltip(t("Archive session", "归档会话"))
+                                            .accessibility_label(t("Archive session", "归档会话"))
+                                            .on_click(cx.listener(move |s, _, w, cx| {
+                                                cx.stop_propagation();
+                                                s.click(
+                                                    Click::Run(Command::Archive(
+                                                        archive_slug.clone(),
+                                                        true,
+                                                    )),
+                                                    w,
+                                                    cx,
+                                                );
+                                            })),
+                                        ),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let has_rows = !rows.is_empty();
+        let total = rows.len();
+        let ws_id = workspace.id.clone();
+        let weak = cx.weak_entity();
+        let can_write = !self.is_processing() && self.can_write();
+        let connected = self.connection.is_some();
+        let new_btn: AnyElement = if connected {
+            self.new_session_button(
+                &workspace.id,
+                new_session,
+                Button::new("new-conversation")
+                    .accessibility_id("new-conversation")
+                    .ghost()
+                    .focus_ring(false)
+                    .small()
+                    .size(px(24.))
+                    .rounded(px(7.))
+                    .icon(Asset::Plus)
+                    .accessibility_label(t("New chat", "新建对话"))
+                    .tooltip(t("New chat", "新建对话")),
+                cx,
+            )
+        } else {
+            let new_click = new_session;
+            Button::new("new-conversation")
+                .accessibility_id("new-conversation")
+                .ghost()
+                .focus_ring(false)
+                .small()
+                .size(px(24.))
+                .rounded(px(7.))
+                .icon(Asset::Plus)
+                .disabled(!can_write)
+                .accessibility_label(t("New chat or group", "新建对话或协作群"))
+                .tooltip(t("New chat or group", "新建对话或协作群"))
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
+                    let w_new = weak.clone();
+                    let new_click = new_click.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t("New chat", "新建对话"))
+                            .icon(Asset::MessageSquare)
+                            .on_click(move |_, w, cx| {
+                                let _ = w_new.update(cx, |s, cx| s.click(new_click.clone(), w, cx));
+                            }),
+                    );
+                    let w_grp = weak.clone();
+                    let gid = ws_id.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t("New group chat", "新建协作群聊"))
+                            .icon(group_chat_icon())
+                            .on_click(move |_, w, cx| {
+                                let _ = w_grp.update(cx, |s, cx| {
+                                    s.click(Click::NewGroupInWorkspace(gid.clone()), w, cx);
+                                });
+                            }),
+                    );
+                    let bots: Vec<(Uuid, String)> = weak
+                        .read_with(cx, |s, _| {
+                            s.view
+                                .library
+                                .global_bots
+                                .iter()
+                                .map(|b| (b.id, b.name.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !bots.is_empty() {
+                        menu = menu.separator().label(t("Chat with Bot", "与 Bot 对话"));
+                        for (bot_id, bot_name) in bots {
+                            let w_b = weak.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(bot_name)
+                                    .icon(Asset::Bot)
+                                    .on_click(move |_, w, cx| {
+                                        let _ = w_b.update(cx, |s, cx| {
+                                            s.click(Click::NewBotTopic(bot_id), w, cx);
+                                        });
+                                    }),
+                            );
+                        }
+                    }
+                    menu
+                })
+                .into_any_element()
+        };
+
+        let header_row = row()
+            .group("sidebar-section-conversations")
+            .flex_shrink_0()
+            .h(px(SECTION_HEADER_HEIGHT))
+            .pl_1p5()
+            .pr(px(5.))
+            .gap_1()
+            .child(
+                row()
+                    .id("sidebar-scratch-toggle")
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.))
+                    .px_1()
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(surfaces.over.opacity(0.6)))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.ui_state.scratch_collapsed = !s.ui_state.scratch_collapsed;
+                        s.schedule_ui_state_save(cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .rotate(percentage(chevron_progress * 0.25))
+                            .with_size(px(12.))
+                            .text_color(surfaces.sub)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(surfaces.sub)
+                            .truncate()
+                            .child(t("Chats", "对话")),
+                    )
+                    .when(total > 0, |r| {
+                        r.child(
+                            div()
+                                .px_1p5()
+                                .rounded_full()
+                                .bg(surfaces.over)
+                                .text_size(px(10.))
+                                .text_color(surfaces.mut_fg)
+                                .child(total.to_string()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .opacity(0.65)
+                    .group_hover("sidebar-section-conversations", |s| s.opacity(1.))
+                    .child(new_btn),
+            );
+
+        let body = if collapsed {
+            None
+        } else if has_rows {
+            Some(
+                scroll_edges::VerticalScroll::new(
+                    col()
+                        .on_children_prepainted(cx.processor(|s, _, w, cx| {
+                            if let Some(index) = s.reveal_conversation.take() {
+                                s.conversation_scroll.scroll_to_item(index);
+                                cx.defer_in(w, |_, _, cx| cx.notify());
+                            }
+                        }))
+                        .id("conversation-list")
+                        .role(Role::List)
+                        .aria_label(t("Chat list", "对话列表"))
+                        .gap(px(2.))
+                        .pr_1()
+                        .children(rows),
+                )
+                .track_scroll(&self.conversation_scroll)
+                .when_some(max_body_h, |s, h| s.max_h(px(h)))
+                .scrollbar()
+                .into_any_element(),
+            )
+        } else if !searching {
+            Some(
+                div()
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .child(hint(
+                        t(
+                            "No chats yet — click + above",
+                            "暂无对话，点击右上角 + 新建",
+                        ),
+                        cx,
+                    ))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        Some(
+            col()
+                .min_w_0()
+                .flex_shrink_0()
+                .gap(px(SECTION_HEADER_GAP))
+                .child(header_row)
+                .children(body),
+        )
+    }
+
+    #[allow(dead_code)]
     fn sidebar_conversations(
         &self,
         new_session: Click,
@@ -2588,7 +4152,7 @@ impl Workspace {
                         MouseButton::Right,
                         cx.listener({
                             let slug = slug.clone();
-                            move |s, event, w, cx| s.show_session_menu(&slug, false, event, w, cx)
+                            move |s, event, w, cx| s.show_session_menu(&slug, event, w, cx)
                         }),
                     )
                     .child(
@@ -2610,6 +4174,7 @@ impl Workspace {
                             })
                             .disabled(self.is_processing())
                             .when(!self.is_processing(), |b| b.cursor_pointer())
+                            .accessibility_id(format!("conversation-{slug}"))
                             .accessibility_label(self.chats.task_label(session))
                             .child(
                                 row()
@@ -2674,16 +4239,21 @@ impl Workspace {
                                 .opacity(0.6)
                                 .group_hover("sidebar-section-conversations", |s| s.opacity(1.))
                                 .child(
-                                    self.toolbar_button(
-                                        "new-conversation",
-                                        t("New chat", "新建对话"),
-                                        Asset::Plus,
+                                    self.new_session_button(
+                                        &workspace.id,
                                         new_session,
+                                        Button::new("new-conversation")
+                                            .accessibility_id("new-conversation")
+                                            .ghost()
+                                            .focus_ring(false)
+                                            .small()
+                                            .size(px(24.))
+                                            .rounded(px(7.))
+                                            .icon(Asset::Plus)
+                                            .accessibility_label(t("New chat", "新建对话"))
+                                            .tooltip(t("New chat", "新建对话")),
                                         cx,
-                                    )
-                                    .small()
-                                    .size(px(24.))
-                                    .rounded(px(7.)),
+                                    ),
                                 ),
                         ),
                 )
@@ -2738,17 +4308,21 @@ impl Workspace {
         slot: usize,
         is_last: bool,
         can_reorder: bool,
+        query: &str,
         surfaces: &Surfaces,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let project = &self.view.library.projects[project_index];
         let workspace = &project.workspaces[index];
-        let selected = !self.in_schedule_view()
-            && self.view.library.selected_group().is_none()
+        let active_group = (!self.in_schedule_view())
+            .then(|| self.view.library.selected_group())
+            .flatten();
+        let ws_selected = !self.in_schedule_view()
             && self.view.library.selected_scheduled().is_none()
             && self.view.library.selected == Some(project_index)
             && project.selected == Some(index);
+        let selected = ws_selected && active_group.is_none();
         let groups = [
             WorkspaceStatusGroup::Pending,
             WorkspaceStatusGroup::Running,
@@ -2766,14 +4340,35 @@ impl Workspace {
         };
         let icon_color = if merged_info.is_some() {
             surfaces.positive_badge_fg
-        } else if selected {
+        } else if ws_selected {
             cx.theme().ring
         } else {
             surfaces.sub
         };
-        let grouped: Vec<(WorkspaceStatusGroup, Vec<(&Conversation, SessionStatus)>)> = groups
+        enum WorkspaceStatusEntry<'a> {
+            Session(&'a Conversation, SessionStatus),
+            Group(&'a crate::store::Group, SessionStatus),
+        }
+        let grouped: Vec<(WorkspaceStatusGroup, Vec<WorkspaceStatusEntry<'_>>)> = groups
             .into_iter()
-            .map(|group| (group, self.workspace_group_sessions(workspace, group)))
+            .map(|group_kind| {
+                let mut items: Vec<WorkspaceStatusEntry<'_>> = self
+                    .workspace_group_sessions(workspace, group_kind)
+                    .into_iter()
+                    .map(|(s, st)| WorkspaceStatusEntry::Session(s, st))
+                    .collect();
+                if self.connection.is_none() {
+                    for g in &workspace.groups {
+                        let g_selected = active_group == Some(g.id);
+                        if let Some(st) = self.group_sidebar_status(workspace, g, g_selected)
+                            && status_group(st) == Some(group_kind)
+                        {
+                            items.push(WorkspaceStatusEntry::Group(g, st));
+                        }
+                    }
+                }
+                (group_kind, items)
+            })
             .filter(|(_, items)| !items.is_empty())
             .collect();
         let dense = grouped.len() >= 3;
@@ -2786,17 +4381,39 @@ impl Workspace {
                     .iter()
                     .any(|(g, items)| g == group && items.len() > 1)
             });
+        let searching = !query.trim().is_empty();
+        let ws_collapsed = !searching && self.collapsed_workspaces.contains(&workspace.id);
+        let show_threads =
+            (searching || (ws_selected && !ws_collapsed)) && expanded_group.is_none();
+        let has_visible_active_thread = ws_selected
+            && show_threads
+            && (active_group.is_some_and(|gid| {
+                self.connection.is_none()
+                    && workspace
+                        .groups
+                        .iter()
+                        .any(|g| g.id == gid && (!searching || matches_query(&g.name, query)))
+            }) || (selected
+                && workspace.session().is_some_and(|s| {
+                    !s.archived
+                        && s.is_regular()
+                        && (!searching || matches_query(&s.name, query))
+                })));
+        let ws_primary_selected = ws_selected && !has_visible_active_thread;
+        let ws_name_weight = if ws_primary_selected {
+            FontWeight::SEMIBOLD
+        } else if ws_selected {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        };
 
         let row_button = ButtonCustomVariant::new(cx);
         let ws_name_label = truncated_label(
             SharedString::from(format!("workspace-label-{}", workspace.id)),
             workspace.name.clone(),
             window.rem_size() * 0.875,
-            if selected {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            },
+            ws_name_weight,
             window,
             cx,
         )
@@ -2818,6 +4435,8 @@ impl Workspace {
             ),
             None => tf!("Workspace · {}", "工作区 · {}", workspace.name),
         };
+        let ws_id_toggle = workspace.id.clone();
+        let toggle_on_click = ws_selected && active_group.is_none() && self.form.is_none();
         let title = Button::new(SharedString::from(workspace.id.clone()))
             .custom(row_button)
             .focus_ring(false)
@@ -2838,12 +4457,12 @@ impl Workspace {
                     .min_w_0()
                     .gap(if dense { px(6.) } else { px(8.) })
                     .text_sm()
-                    .text_color(if selected {
+                    .text_color(if ws_selected {
                         cx.theme().foreground
                     } else {
                         surfaces.soft
                     })
-                    .when(selected, |r| r.font_weight(FontWeight::SEMIBOLD))
+                    .font_weight(ws_name_weight)
                     .child(Icon::new(icon).with_size(px(14.)).text_color(icon_color))
                     .child(ws_name_label),
             )
@@ -2851,14 +4470,22 @@ impl Workspace {
                 if cx.has_active_drag() {
                     return;
                 }
-                s.click(
-                    Click::Run(Command::SelectWorkspace(project_index, index)),
-                    w,
-                    cx,
-                );
+                if toggle_on_click {
+                    s.click(
+                        Click::ToggleWorkspaceThreadsCollapse(ws_id_toggle.clone()),
+                        w,
+                        cx,
+                    );
+                } else {
+                    s.click(
+                        Click::Run(Command::SelectWorkspace(project_index, index)),
+                        w,
+                        cx,
+                    );
+                }
             }));
 
-        let can_select = !self.is_processing() && self.tx.is_some();
+        let can_select = !self.is_processing() && (self.tx.is_some() || self.connection.is_some());
         let workspace_id = workspace.id.clone();
         let counters: Vec<_> = grouped
             .iter()
@@ -2867,7 +4494,11 @@ impl Workspace {
                 let expanded = expanded_group == Some(*group);
                 let (group_label, fg, bg) = group_meta(*group, surfaces, cx);
                 let tip = if count == 1 {
-                    format!("{group_label} · {}", items[0].0.name)
+                    let single_name = match &items[0] {
+                        WorkspaceStatusEntry::Session(s, _) => s.name.as_str(),
+                        WorkspaceStatusEntry::Group(g, _) => g.name.as_str(),
+                    };
+                    format!("{group_label} · {single_name}")
                 } else if is_zh() {
                     format!(
                         "{} {} 条{}会话",
@@ -2884,7 +4515,14 @@ impl Workspace {
                     )
                 };
                 let action = if count == 1 {
-                    Click::Run(Command::SelectSession(items[0].0.slug.clone()))
+                    match &items[0] {
+                        WorkspaceStatusEntry::Session(s, _) => {
+                            Click::Run(Command::SelectSession(s.slug.clone()))
+                        }
+                        WorkspaceStatusEntry::Group(g, _) => {
+                            Click::Run(Command::SelectGroup(Some(g.id)))
+                        }
+                    }
                 } else {
                     Click::ToggleWorkspaceStatus(workspace_id.clone(), *group)
                 };
@@ -2931,54 +4569,106 @@ impl Workspace {
                 return None;
             }
             let mut list_rows = Vec::with_capacity(items.len());
-            for (session, status) in items.iter() {
-                let slug = session.slug.clone();
-                let time = (group == WorkspaceStatusGroup::Unread)
-                    .then(|| self.chats.unread_at(&slug).map(format_short_time))
-                    .flatten();
-                let item_label = truncated_label(
-                    SharedString::from(format!("status-item-label-{slug}")),
-                    session.name.clone(),
-                    status_item_font_size,
-                    FontWeight::NORMAL,
-                    window,
-                    cx,
-                )
-                .flex_1();
-                list_rows.push(
-                    Button::new(SharedString::from(format!("status-item-{slug}")))
-                        .ghost()
-                        .focus_ring(false)
-                        .w_full()
-                        .h(px(32.))
-                        .px_2()
-                        .rounded(px(8.))
-                        .disabled(!can_select)
-                        .when(can_select, |b| b.cursor_pointer())
-                        .accessibility_label(format!("{} · {}", session.name, status.label()))
-                        .child(
-                            row()
-                                .w_full()
-                                .min_w_0()
-                                .gap_2()
-                                .text_xs()
-                                .text_color(surfaces.soft)
-                                .child(status_icon(*status, px(14.), cx))
-                                .child(item_label)
-                                .when_some(time, |d, time| {
-                                    d.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(surfaces.sub)
-                                            .child(time),
-                                    )
-                                }),
+            for entry in items.iter() {
+                match entry {
+                    WorkspaceStatusEntry::Session(session, status) => {
+                        let slug = session.slug.clone();
+                        let time = (group == WorkspaceStatusGroup::Unread)
+                            .then(|| self.chats.unread_at(&slug).map(format_short_time))
+                            .flatten();
+                        let item_label = truncated_label(
+                            SharedString::from(format!("status-item-label-{slug}")),
+                            session.name.clone(),
+                            status_item_font_size,
+                            FontWeight::NORMAL,
+                            window,
+                            cx,
                         )
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.click(Click::Run(Command::SelectSession(slug.clone())), w, cx);
-                        })),
-                );
+                        .flex_1();
+                        list_rows.push(
+                            Button::new(SharedString::from(format!("status-item-{slug}")))
+                                .ghost()
+                                .focus_ring(false)
+                                .w_full()
+                                .h(px(32.))
+                                .px_2()
+                                .rounded(px(8.))
+                                .disabled(!can_select)
+                                .when(can_select, |b| b.cursor_pointer())
+                                .accessibility_label(format!("{} · {}", session.name, status.label()))
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .text_xs()
+                                        .text_color(surfaces.soft)
+                                        .child(status_icon(*status, px(14.), cx))
+                                        .child(item_label)
+                                        .when_some(time, |d, time| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(surfaces.sub)
+                                                    .child(time),
+                                            )
+                                        }),
+                                )
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.click(Click::Run(Command::SelectSession(slug.clone())), w, cx);
+                                })),
+                        );
+                    }
+                    WorkspaceStatusEntry::Group(grp, status) => {
+                        let gid = grp.id;
+                        let item_label = truncated_label(
+                            SharedString::from(format!("status-item-group-label-{gid}")),
+                            grp.name.clone(),
+                            status_item_font_size,
+                            FontWeight::NORMAL,
+                            window,
+                            cx,
+                        )
+                        .flex_1();
+                        list_rows.push(
+                            Button::new(SharedString::from(format!("status-item-group-{gid}")))
+                                .ghost()
+                                .focus_ring(false)
+                                .w_full()
+                                .h(px(32.))
+                                .px_2()
+                                .rounded(px(8.))
+                                .disabled(!can_select)
+                                .when(can_select, |b| b.cursor_pointer())
+                                .accessibility_label(format!("{} · {}", grp.name, status.label()))
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .text_xs()
+                                        .text_color(surfaces.soft)
+                                        .child(status_icon(*status, px(14.), cx))
+                                        .child(item_label)
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .rounded(px(4.))
+                                                .bg(surfaces.tint)
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(cx.theme().ring)
+                                                .child(grp.members.len().to_string()),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.click(Click::Run(Command::SelectGroup(Some(gid))), w, cx);
+                                })),
+                        );
+                    }
+                }
             }
             Some(
                 scroll_edges::VerticalScroll::new(
@@ -3016,16 +4706,17 @@ impl Workspace {
             .sidebar_row_feedback(
                 row()
                     .id(("workspace-header", project_index * 1000 + index))
+                    .group(SharedString::from(format!("ws-row-{}", workspace.id)))
                     .pr_1p5()
                     .gap(if dense { px(2.) } else { px(4.) })
                     .rounded(ITEM_RADIUS)
                     .border_1()
-                    .border_color(if selected {
+                    .border_color(if ws_primary_selected {
                         surfaces.accent_edge
                     } else {
                         transparent_black()
                     })
-                    .when(selected, |r| r.bg(surfaces.tint))
+                    .when(ws_primary_selected, |r| r.bg(surfaces.tint))
                     .when(can_reorder, |r| {
                         r.on_drag(
                             drag_sort::DragWorkspace {
@@ -3055,8 +4746,571 @@ impl Workspace {
                 cx,
             )
             .child(title)
+            .when(self.connection.is_none(), |r| {
+                let weak_new = cx.weak_entity();
+                let ws_id_new = workspace.id.clone();
+                let ws_name_new = workspace.name.clone();
+                r.child(
+                    div()
+                        .flex_shrink_0()
+                        .opacity(0.)
+                        .group_hover(SharedString::from(format!("ws-row-{}", workspace.id)), |s| {
+                            s.opacity(1.)
+                        })
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "ws-quick-new-{}",
+                                workspace.id
+                            )))
+                            .ghost()
+                            .focus_ring(false)
+                            .xsmall()
+                            .size(px(22.))
+                            .rounded(px(6.))
+                            .icon(Asset::Plus)
+                            .disabled(!can_select)
+                            .tooltip(tf!(
+                                "New chat or group in \"{ws_name_new}\"",
+                                "在「{ws_name_new}」新建会话或群聊"
+                            ))
+                            .accessibility_label(tf!(
+                                "New thread in {ws_name_new}",
+                                "在 {ws_name_new} 新建线程"
+                            ))
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
+                                let w_s = weak_new.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(t("New session", "新建会话"))
+                                        .icon(Asset::MessageSquare)
+                                        .on_click(move |_, w, cx| {
+                                            let _ = w_s.update(cx, |s, cx| {
+                                                s.click(
+                                                    Click::NewSession(project_index, index),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                );
+                                let w_g = weak_new.clone();
+                                let gid = ws_id_new.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(t("New group chat", "新建协作群聊"))
+                                        .icon(group_chat_icon())
+                                        .on_click(move |_, w, cx| {
+                                            let _ = w_g.update(cx, |s, cx| {
+                                                s.click(
+                                                    Click::NewGroupInWorkspace(gid.clone()),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                );
+                                let bots: Vec<(Uuid, String)> = weak_new
+                                    .read_with(cx, |s, _| {
+                                        s.view
+                                            .library
+                                            .global_bots
+                                            .iter()
+                                            .map(|b| (b.id, b.name.clone()))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if !bots.is_empty() {
+                                    menu = menu
+                                        .separator()
+                                        .label(t("New session with Bot", "用 Bot 新建会话"));
+                                    for (bot_id, bot_name) in bots {
+                                        let w_b = weak_new.clone();
+                                        let ws_id_b = ws_id_new.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(bot_name)
+                                                .icon(Asset::Bot)
+                                                .on_click(move |_, w, cx| {
+                                                    let _ = w_b.update(cx, |s, cx| {
+                                                        s.click(
+                                                            Click::StartBotInWorkspace(
+                                                                bot_id,
+                                                                ws_id_b.clone(),
+                                                            ),
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                }
+                                menu
+                            }),
+                        ),
+                )
+            })
             .children(counters);
-        let ws_content = col().min_w_0().child(ws_row).children(status_list);
+
+        let unified_threads = if show_threads {
+            enum ThreadEntry<'a> {
+                Group(&'a crate::store::Group),
+                Session(&'a Conversation),
+            }
+            let active_session_slug = if selected {
+                workspace.session().map(|s| s.slug.as_str())
+            } else {
+                None
+            };
+            let mut entries: Vec<(ThreadEntry<'_>, WorkspaceThreadMeta)> = Vec::new();
+            if self.connection.is_none() {
+                for (group_idx, group) in workspace.groups.iter().enumerate() {
+                    if searching && !matches_query(&group.name, query) {
+                        continue;
+                    }
+                    let gid = group.id;
+                    let g_selected = active_group == Some(gid);
+                    let g_status = self.group_sidebar_status(workspace, group, g_selected);
+                    let activity = group
+                        .members
+                        .iter()
+                        .filter_map(|m| {
+                            self.chats
+                                .unread_at(&m.slug)
+                                .or_else(|| self.chats.last_activity_at(&m.slug))
+                        })
+                        .max();
+                    entries.push((
+                        ThreadEntry::Group(group),
+                        WorkspaceThreadMeta {
+                            is_pinned: self.ui_state.pinned_groups.contains(&gid),
+                            is_legacy_closed: false,
+                            attention_rank: thread_attention_rank(g_status),
+                            activity,
+                            order_rank: workspace.sessions.len() + group_idx,
+                            is_active: g_selected,
+                        },
+                    ));
+                }
+            }
+            for (session_idx, session) in workspace.sessions.iter().enumerate() {
+                if session.archived || !session.is_regular() {
+                    continue;
+                }
+                if searching && !matches_query(&session.name, query) {
+                    continue;
+                }
+                let st = self.chats.session_status(session);
+                let activity = self
+                    .chats
+                    .unread_at(&session.slug)
+                    .or_else(|| self.chats.last_activity_at(&session.slug));
+                entries.push((
+                    ThreadEntry::Session(session),
+                    WorkspaceThreadMeta {
+                        is_pinned: self.ui_state.pinned_sessions.contains(&session.slug),
+                        is_legacy_closed: session.closed,
+                        attention_rank: thread_attention_rank(Some(st)),
+                        activity,
+                        order_rank: session_idx,
+                        is_active: active_session_slug == Some(session.slug.as_str()),
+                    },
+                ));
+            }
+            let total_entries = entries.len();
+            let expanded_more = self.expanded_workspace_threads.contains(&workspace.id);
+            let metas: Vec<WorkspaceThreadMeta> = entries.iter().map(|(_, m)| *m).collect();
+            let (visible_indices, hidden_count) = plan_workspace_threads(
+                &metas,
+                expanded_more,
+                searching,
+                WORKSPACE_THREADS_DEFAULT_LIMIT,
+            );
+            let mut items: Vec<AnyElement> = Vec::with_capacity(visible_indices.len() + 1);
+            let thread_font = window.rem_size() * 0.78;
+            let can_archive = !self.is_processing() && self.can_write();
+            for entry_idx in visible_indices {
+                let (entry, meta) = &entries[entry_idx];
+                match entry {
+                    ThreadEntry::Group(group) => {
+                        let gid = group.id;
+                        let g_selected = active_group == Some(gid);
+                        let g_status = self.group_sidebar_status(workspace, group, g_selected);
+                        let g_icon: AnyElement = if let Some(status) = g_status {
+                            status_icon(status, px(13.), cx)
+                        } else {
+                            group_chat_icon()
+                                .with_size(px(14.))
+                                .text_color(if g_selected {
+                                    surfaces.info
+                                } else {
+                                    surfaces.info.opacity(0.88)
+                                })
+                                .into_any_element()
+                        };
+                        let g_label = truncated_label(
+                            SharedString::from(format!("ws-group-label-{gid}")),
+                            group.name.clone(),
+                            thread_font,
+                            if g_selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            },
+                            window,
+                            cx,
+                        )
+                        .flex_1()
+                        .text_xs();
+                        items.push(
+                            div()
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |s, event, w, cx| {
+                                        s.show_group_menu(gid, event, w, cx);
+                                    }),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("ws-group-row-{gid}")))
+                                        .ghost()
+                                        .focus_ring(false)
+                                        .w_full()
+                                        .h(px(28.))
+                                        .px_2()
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(if g_selected {
+                                            surfaces.accent_edge
+                                        } else {
+                                            transparent_black()
+                                        })
+                                        .when(g_selected, |b| b.bg(surfaces.tint))
+                                        .disabled(!can_select)
+                                        .when(can_select, |b| b.cursor_pointer())
+                                        .child(
+                                            row()
+                                                .w_full()
+                                                .min_w_0()
+                                                .gap_1p5()
+                                                .text_color(if g_selected {
+                                                    cx.theme().foreground
+                                                } else {
+                                                    surfaces.soft
+                                                })
+                                                .when(g_selected, |r| {
+                                                    r.font_weight(FontWeight::SEMIBOLD)
+                                                })
+                                                .child(
+                                                    row()
+                                                        .size(px(14.))
+                                                        .flex_shrink_0()
+                                                        .justify_center()
+                                                        .child(g_icon),
+                                                )
+                                                .child(g_label)
+                                                .when(meta.is_pinned, |r| {
+                                                    r.child(
+                                                        Icon::new(Asset::StarFill)
+                                                            .with_size(px(10.))
+                                                            .text_color(
+                                                                surfaces.warning.opacity(0.85),
+                                                            )
+                                                            .flex_shrink_0(),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_1()
+                                                        .rounded(px(4.))
+                                                        .bg(surfaces.tint)
+                                                        .text_size(px(10.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(cx.theme().ring)
+                                                        .child(group.members.len().to_string()),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            s.run(Command::SelectGroup(Some(gid)), cx);
+                                        })),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    ThreadEntry::Session(session) => {
+                        let slug = session.slug.clone();
+                        let s_selected = active_session_slug == Some(slug.as_str());
+                        let st = self.chats.session_status(session);
+                        let session_bot = session
+                            .bot_id
+                            .and_then(|id| self.view.library.global_bot(id));
+                        let s_icon: AnyElement = if shows_session_status_icon(st) {
+                            status_icon(st, px(13.), cx)
+                        } else if let Some(bot) = session_bot {
+                            super::bots::bot_pixel_avatar(bot.resolved_avatar(), px(14.), px(4.))
+                                .into_any_element()
+                        } else {
+                            agent_icon(session.agent, cx)
+                                .with_size(px(13.))
+                                .into_any_element()
+                        };
+                        let s_label = truncated_label(
+                            SharedString::from(format!("ws-thread-label-{slug}")),
+                            session.name.clone(),
+                            thread_font,
+                            if s_selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            },
+                            window,
+                            cx,
+                        )
+                        .flex_1()
+                        .text_xs();
+                        let grp_id = SharedString::from(format!("ws-thread-grp-{slug}"));
+                        let archive_slug = slug.clone();
+                        let row_hover_bg = surfaces.over.opacity(0.6);
+                        let thread_button = ButtonCustomVariant::new(cx);
+                        items.push(
+                            row()
+                                .group(grp_id.clone())
+                                .w_full()
+                                .min_w_0()
+                                .h(px(28.))
+                                .pr_1()
+                                .gap_0p5()
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(if s_selected {
+                                    surfaces.accent_edge
+                                } else {
+                                    transparent_black()
+                                })
+                                .when(s_selected, |r| r.bg(surfaces.tint))
+                                .when(!s_selected, |r| r.hover(move |s| s.bg(row_hover_bg)))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener({
+                                        let slug = slug.clone();
+                                        move |s, event, w, cx| {
+                                            s.show_session_menu(&slug, event, w, cx)
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("ws-thread-row-{slug}")))
+                                        .custom(thread_button)
+                                        .focus_ring(false)
+                                        .h_full()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .w_auto()
+                                        .pl_2()
+                                        .pr_0p5()
+                                        .rounded(px(8.))
+                                        .disabled(!can_select)
+                                        .when(can_select, |b| b.cursor_pointer())
+                                        .child(
+                                            row()
+                                                .w_full()
+                                                .min_w_0()
+                                                .gap_1p5()
+                                                .text_color(if s_selected {
+                                                    cx.theme().foreground
+                                                } else if meta.is_legacy_closed {
+                                                    surfaces.sub
+                                                } else {
+                                                    surfaces.soft
+                                                })
+                                                .when(s_selected, |r| {
+                                                    r.font_weight(FontWeight::SEMIBOLD)
+                                                })
+                                                .child(
+                                                    row()
+                                                        .size(px(14.))
+                                                        .flex_shrink_0()
+                                                        .justify_center()
+                                                        .child(s_icon),
+                                                )
+                                                .child(s_label),
+                                        )
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.click(
+                                                Click::Run(Command::SelectSession(slug.clone())),
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(20.))
+                                        .flex_shrink_0()
+                                        .when(meta.is_pinned, |slot| {
+                                            slot.child(
+                                                div()
+                                                    .when(can_archive, |d| {
+                                                        d.group_hover(grp_id.clone(), |s| {
+                                                            s.opacity(0.)
+                                                        })
+                                                    })
+                                                    .child(
+                                                        Icon::new(Asset::StarFill)
+                                                            .with_size(px(10.))
+                                                            .text_color(
+                                                                surfaces.warning.opacity(0.85),
+                                                            ),
+                                                    ),
+                                            )
+                                        })
+                                        .when(can_archive, |slot| {
+                                            slot.child(
+                                                div()
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .opacity(0.)
+                                                    .group_hover(grp_id, |s| s.opacity(1.))
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "ws-thread-archive-{archive_slug}"
+                                                        )))
+                                                        .ghost()
+                                                        .focus_ring(false)
+                                                        .xsmall()
+                                                        .size(px(20.))
+                                                        .rounded(px(5.))
+                                                        .icon(
+                                                            Icon::new(Asset::Archive)
+                                                                .with_size(px(11.))
+                                                                .text_color(surfaces.sub),
+                                                        )
+                                                        .tooltip(t("Archive session", "归档会话"))
+                                                        .accessibility_label(t(
+                                                            "Archive session",
+                                                            "归档会话",
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |s, _, w, cx| {
+                                                                cx.stop_propagation();
+                                                                s.click(
+                                                                    Click::Run(Command::Archive(
+                                                                        archive_slug.clone(),
+                                                                        true,
+                                                                    )),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+            if hidden_count > 0 {
+                let ws_more = workspace.id.clone();
+                items.push(
+                    Button::new(SharedString::from(format!("ws-threads-more-{}", workspace.id)))
+                        .ghost()
+                        .focus_ring(false)
+                        .w_full()
+                        .h(px(26.))
+                        .px_2()
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w_0()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(surfaces.sub)
+                                .child(Icon::new(IconName::ChevronDown).with_size(px(12.)))
+                                .child(
+                                    div().min_w_0().truncate().child(tf!(
+                                        "Show {hidden_count} more…",
+                                        "展开其余 {hidden_count} 条会话…"
+                                    )),
+                                ),
+                        )
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.click(
+                                Click::ToggleWorkspaceThreadsMore(ws_more.clone()),
+                                w,
+                                cx,
+                            );
+                        }))
+                        .into_any_element(),
+                );
+            } else if !searching && expanded_more && total_entries > WORKSPACE_THREADS_DEFAULT_LIMIT
+            {
+                let ws_less = workspace.id.clone();
+                items.push(
+                    Button::new(SharedString::from(format!("ws-threads-less-{}", workspace.id)))
+                        .ghost()
+                        .focus_ring(false)
+                        .w_full()
+                        .h(px(26.))
+                        .px_2()
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w_0()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(surfaces.sub)
+                                .child(Icon::new(IconName::ChevronUp).with_size(px(12.)))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(t("Show less", "收起较早会话")),
+                                ),
+                        )
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.click(
+                                Click::ToggleWorkspaceThreadsMore(ws_less.clone()),
+                                w,
+                                cx,
+                            );
+                        }))
+                        .into_any_element(),
+                );
+            }
+            (!items.is_empty()).then(|| {
+                col()
+                    .ml(px(16.))
+                    .pl(px(9.))
+                    .mt_0p5()
+                    .mb_1()
+                    .border_l_1()
+                    .border_color(if ws_selected {
+                        surfaces.accent_edge
+                    } else {
+                        surfaces.line.opacity(0.75)
+                    })
+                    .gap_0p5()
+                    .children(items)
+            })
+        } else {
+            None
+        };
+        let ws_content = col()
+            .min_w_0()
+            .child(ws_row)
+            .children(status_list)
+            .children(unified_threads);
         let branch_y = WORKSPACE_ROW_HEIGHT / 2.;
         with_rounded_tree_connector(
             col().relative().min_w_0().when(!is_last, |d| d.pb_1()),
@@ -3082,7 +5336,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_processing() {
+        if self.is_processing() || !self.can_write() {
             return;
         }
         let Some(project) = self
@@ -3094,9 +5348,31 @@ impl Workspace {
         else {
             return;
         };
+        cx.stop_propagation();
+        let weak = cx.weak_entity();
+        // Project order can change while the menu is open.
+        let path = project.dir.clone();
+        let create = PopupMenuItem::new(t("New workspace", "新建工作区"))
+            .icon(Asset::Plus)
+            .on_click(move |_, w, cx| {
+                let _ = weak.update(cx, |s, cx| {
+                    if let Some(index) = s
+                        .view
+                        .library
+                        .projects
+                        .iter()
+                        .position(|p| !p.scratch && p.dir == path)
+                    {
+                        s.click(Click::Form(Form::WorkArea(index)), w, cx);
+                    }
+                });
+            });
+        if self.connection.is_some() {
+            self.show_menu_at(event.position, window, cx, |menu| menu.item(create));
+            return;
+        }
         let name = project.name();
         let memory_key = project.memory_key();
-        cx.stop_propagation();
         let weak = cx.weak_entity();
         let item = |label, icon, form: Form| {
             let weak = weak.clone();
@@ -3112,11 +5388,7 @@ impl Workspace {
                 Asset::Pencil,
                 Form::RenameProject(project_index, name),
             ))
-            .item(item(
-                t("New workspace", "新建工作区"),
-                Asset::Plus,
-                Form::WorkArea(project_index),
-            ))
+            .item(create)
             .separator()
             .item(item(
                 t("Project memory", "项目记忆"),
@@ -3141,12 +5413,36 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_processing() {
+        if self.is_processing() || !self.can_write() {
             return;
         }
         cx.stop_propagation();
         let weak = cx.weak_entity();
         let id = workspace_id.to_owned();
+        let active_slug = self.view.library.session().map(|s| s.slug.as_str());
+        let idle_slugs: Vec<String> = self
+            .view
+            .library
+            .workspace_by_id(workspace_id)
+            .map(|ws| {
+                ws.sessions
+                    .iter()
+                    .filter(|s| {
+                        !s.archived
+                            && s.is_regular()
+                            && active_slug != Some(s.slug.as_str())
+                            && is_idle_session_status(self.chats.session_status(s))
+                            && !self
+                                .ui_state
+                                .drafts
+                                .get(&s.slug)
+                                .is_some_and(|d| !d.trim().is_empty())
+                    })
+                    .map(|s| s.slug.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let weak_archive = weak.clone();
         let item = |label, icon, form: Form| {
             let weak = weak.clone();
             PopupMenuItem::new(label)
@@ -3161,6 +5457,22 @@ impl Workspace {
                 Asset::Pencil,
                 Form::EditWorkspace(id.clone()),
             ))
+            .when(!idle_slugs.is_empty(), |menu| {
+                menu.item(
+                    PopupMenuItem::new(t("Archive idle sessions", "归档空闲会话"))
+                        .icon(Asset::Archive)
+                        .on_click(move |_, window, cx| {
+                            let slugs = idle_slugs.clone();
+                            let _ = weak_archive.update(cx, |s, cx| {
+                                s.click(
+                                    Click::Run(Command::ArchiveSessions(slugs, true)),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+            })
             .separator()
             .item(item(
                 t("Delete workspace", "删除工作区"),
@@ -3278,10 +5590,675 @@ impl Workspace {
         )
     }
 
-    pub(super) fn standalone_session_strip(&self, _center_width: f32, cx: &Context<Self>) -> Div {
+    fn new_session_button(
+        &self,
+        workspace: &str,
+        action: Click,
+        button: Button,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let button = button.disabled(self.is_processing() || !self.can_write());
+        let Some(connection) = &self.connection else {
+            return button
+                .on_click(cx.listener(move |s, _, w, cx| s.click(action.clone(), w, cx)))
+                .into_any_element();
+        };
+        let id = workspace.to_owned();
+        match connection.providers.as_slice() {
+            [] => button
+                .disabled(true)
+                .tooltip(t("No available agents", "暂无可用智能体"))
+                .into_any_element(),
+            [provider] => {
+                let agent = Agent::from(*provider);
+                button
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.create_connected_session(&id, agent, w, cx);
+                    }))
+                    .into_any_element()
+            }
+            _ => {
+                let providers = connection.providers.clone();
+                let weak = cx.weak_entity();
+                button
+                    .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, cx| {
+                        for &provider in &providers {
+                            let agent = Agent::from(provider);
+                            let weak = weak.clone();
+                            let id = id.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(agent.name())
+                                    .icon(agent_icon(agent, cx))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = weak.update(cx, |s, cx| {
+                                            s.create_connected_session(&id, agent, w, cx);
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn session_info_button(&self, session: &Conversation, cx: &Context<Self>) -> AnyElement {
+        if self.connection.is_none() {
+            return self.session_details_button(session, cx).into_any_element();
+        }
+        let label = t("Search history", "搜索历史");
+        Button::new("search-history")
+            .ghost()
+            .small()
+            .size(px(30.))
+            .flex_shrink_0()
+            .rounded(px(8.))
+            .icon(Asset::Search)
+            .accessibility_label(label)
+            .tooltip(label)
+            .on_click(cx.listener(|s, _, w, cx| s.open_chat_search(w, cx)))
+            .into_any_element()
+    }
+
+    fn other_workspace_thread_status(
+        &self,
+        workspace: &WorkArea,
+        active_slug: Option<&str>,
+        active_group: Option<Uuid>,
+    ) -> Option<WorkspaceStatusGroup> {
+        let mut best = None;
+        for session in &workspace.sessions {
+            if session.archived || !session.is_regular() {
+                continue;
+            }
+            if active_group.is_none() && active_slug == Some(session.slug.as_str()) {
+                continue;
+            }
+            best = merge_status_group(best, status_group(self.chats.session_status(session)));
+            if best == Some(WorkspaceStatusGroup::Pending) {
+                return best;
+            }
+        }
+        if self.connection.is_none() {
+            for group in &workspace.groups {
+                if active_group == Some(group.id) {
+                    continue;
+                }
+                if let Some(st) = self.group_sidebar_status(workspace, group, false) {
+                    best = merge_status_group(best, status_group(st));
+                    if best == Some(WorkspaceStatusGroup::Pending) {
+                        return best;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn focus_switcher_popover(
+        &self,
+        trigger: Button,
+        workspace_id: String,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Popover {
+        let popover_bg = cx.theme().popover;
+        let line = surfaces.line;
+        let shadow = Surfaces::pane_shadow(cx);
+        let weak = cx.weak_entity();
+        Popover::new("focus-thread-switcher")
+            .anchor(Anchor::TopLeft)
+            .offset(px(6.))
+            .p_0()
+            .w(px(348.))
+            .bg(popover_bg)
+            .rounded(px(14.))
+            .border_1()
+            .border_color(line)
+            .shadow(shadow)
+            .trigger(trigger)
+            .content(move |_, window, cx| {
+                let popover = cx.weak_entity();
+                if let Some(entity) = weak.upgrade() {
+                    let max_body_h =
+                        (f32::from(window.viewport_size().height) - 180.).clamp(160., 400.);
+                    entity.update(cx, |s, cx| {
+                        s.focus_thread_switcher_panel(
+                            &workspace_id,
+                            weak.clone(),
+                            popover,
+                            max_body_h,
+                            window,
+                            cx,
+                        )
+                    })
+                } else {
+                    div()
+                }
+            })
+    }
+
+    fn focus_thread_switcher_panel(
+        &self,
+        workspace_id: &str,
+        weak: WeakEntity<Self>,
+        popover: WeakEntity<PopoverState>,
+        max_body_h: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let active = self.view.library.session();
-        row()
+        let theme = cx.theme().clone();
+        let Some((project_idx, ws_idx)) = self.view.library.workspace_index(workspace_id) else {
+            return col().w_full().py_6().items_center().child(
+                div()
+                    .text_xs()
+                    .text_color(surfaces.sub)
+                    .child(t("Workspace unavailable", "工作区不可用")),
+            );
+        };
+        let project = &self.view.library.projects[project_idx];
+        let workspace = &project.workspaces[ws_idx];
+        let space_name = if project.scratch {
+            t("Chat", "对话").to_owned()
+        } else {
+            workspace.name.clone()
+        };
+        let active_group = self.view.library.active_group();
+        let active_slug = active_group
+            .is_none()
+            .then(|| workspace.session().map(|s| s.slug.as_str()))
+            .flatten();
+        let can_select = !self.is_processing() && (self.tx.is_some() || self.connection.is_some());
+        let can_archive = !self.is_processing() && self.can_write();
+
+        enum SwitcherEntry<'a> {
+            Group(&'a crate::store::Group),
+            Session(&'a Conversation),
+        }
+        let mut entries: Vec<(SwitcherEntry<'_>, WorkspaceThreadMeta)> = Vec::new();
+        if self.connection.is_none() {
+            for (group_idx, group) in workspace.groups.iter().enumerate() {
+                let g_selected = active_group == Some(group.id);
+                let g_status = self.group_sidebar_status(workspace, group, g_selected);
+                let activity = group
+                    .members
+                    .iter()
+                    .filter_map(|m| {
+                        self.chats
+                            .unread_at(&m.slug)
+                            .or_else(|| self.chats.last_activity_at(&m.slug))
+                    })
+                    .max();
+                entries.push((
+                    SwitcherEntry::Group(group),
+                    WorkspaceThreadMeta {
+                        is_pinned: self.ui_state.pinned_groups.contains(&group.id),
+                        is_legacy_closed: false,
+                        attention_rank: thread_attention_rank(g_status),
+                        activity,
+                        order_rank: workspace.sessions.len() + group_idx,
+                        is_active: g_selected,
+                    },
+                ));
+            }
+        }
+        for (session_idx, session) in workspace.sessions.iter().enumerate() {
+            if session.archived || !session.is_regular() {
+                continue;
+            }
+            let st = self.chats.session_status(session);
+            let activity = self
+                .chats
+                .unread_at(&session.slug)
+                .or_else(|| self.chats.last_activity_at(&session.slug));
+            entries.push((
+                SwitcherEntry::Session(session),
+                WorkspaceThreadMeta {
+                    is_pinned: self.ui_state.pinned_sessions.contains(&session.slug),
+                    is_legacy_closed: session.closed,
+                    attention_rank: thread_attention_rank(Some(st)),
+                    activity,
+                    order_rank: session_idx,
+                    is_active: active_slug == Some(session.slug.as_str()),
+                },
+            ));
+        }
+        let metas: Vec<WorkspaceThreadMeta> = entries.iter().map(|(_, m)| *m).collect();
+        let (ordered, _) = plan_workspace_threads(&metas, true, false, 0);
+
+        let pop_new = popover.clone();
+        let weak_new = weak.clone();
+        let ws_id_new = workspace.id.clone();
+        let header_new: AnyElement = if self.connection.is_some() {
+            self.new_session_button(
+                &workspace.id,
+                Click::NewSession(project_idx, ws_idx),
+                Button::new("focus-switcher-new")
+                    .ghost()
+                    .xsmall()
+                    .h(px(26.))
+                    .px_2()
+                    .rounded(px(7.))
+                    .icon(Asset::Plus)
+                    .label(t("New", "新建"))
+                    .accessibility_label(t("New session", "新建会话")),
+                cx,
+            )
+        } else {
+            Button::new("focus-switcher-new")
+                .ghost()
+                .xsmall()
+                .h(px(26.))
+                .px_2()
+                .rounded(px(7.))
+                .icon(Asset::Plus)
+                .label(t("New", "新建"))
+                .disabled(!can_archive)
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                    let w_s = weak_new.clone();
+                    let p_s = pop_new.clone();
+                    let w_g = weak_new.clone();
+                    let p_g = pop_new.clone();
+                    let gid = ws_id_new.clone();
+                    menu.item(
+                        PopupMenuItem::new(t("New session", "新建会话"))
+                            .icon(Asset::MessageSquare)
+                            .on_click(move |_, w, cx| {
+                                let _ = p_s.update(cx, |st, cx| st.dismiss(w, cx));
+                                let _ = w_s.update(cx, |s, cx| {
+                                    s.click(Click::NewSession(project_idx, ws_idx), w, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t("New group chat", "新建协作群聊"))
+                            .icon(group_chat_icon())
+                            .on_click(move |_, w, cx| {
+                                let _ = p_g.update(cx, |st, cx| st.dismiss(w, cx));
+                                let _ = w_g.update(cx, |s, cx| {
+                                    s.click(Click::NewGroupInWorkspace(gid.clone()), w, cx);
+                                });
+                            }),
+                    )
+                })
+                .into_any_element()
+        };
+
+        let header = row()
+            .w_full()
+            .px_3()
+            .py_2()
+            .justify_between()
+            .gap_2()
+            .child(
+                row()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(
+                        Icon::new(if project.scratch {
+                            Asset::MessageSquare
+                        } else if workspace.worktree.is_some() {
+                            Asset::GitBranch
+                        } else {
+                            Asset::Layers
+                        })
+                        .with_size(px(14.))
+                        .text_color(theme.ring)
+                        .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(space_name),
+                    ),
+            )
+            .child(header_new);
+
+        let row_font = window.rem_size() * 0.8125;
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(ordered.len());
+        for entry_idx in ordered {
+            let (entry, meta) = &entries[entry_idx];
+            match entry {
+                SwitcherEntry::Group(grp) => {
+                    let gid = grp.id;
+                    let selected = active_group == Some(gid);
+                    let status = self.group_sidebar_status(workspace, grp, selected);
+                    let icon: AnyElement = if let Some(st) = status {
+                        status_icon(st, px(14.), cx)
+                    } else {
+                        group_chat_icon()
+                            .with_size(px(14.))
+                            .text_color(if selected {
+                                surfaces.info
+                            } else {
+                                surfaces.info.opacity(0.88)
+                            })
+                            .into_any_element()
+                    };
+                    let label = truncated_label(
+                        SharedString::from(format!("switcher-group-label-{gid}")),
+                        grp.name.clone(),
+                        row_font,
+                        if selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        },
+                        window,
+                        cx,
+                    )
+                    .flex_1();
+                    let pop_click = popover.clone();
+                    let weak_click = weak.clone();
+                    rows.push(
+                        Button::new(SharedString::from(format!("switcher-group-{gid}")))
+                            .ghost()
+                            .focus_ring(false)
+                            .w_full()
+                            .h(px(32.))
+                            .px_2()
+                            .rounded(px(8.))
+                            .when(selected, |b| b.bg(surfaces.tint))
+                            .disabled(!can_select)
+                            .when(can_select, |b| b.cursor_pointer())
+                            .child(
+                                row()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .text_color(if selected {
+                                        theme.foreground
+                                    } else {
+                                        surfaces.soft
+                                    })
+                                    .child(
+                                        row()
+                                            .size(px(15.))
+                                            .flex_shrink_0()
+                                            .justify_center()
+                                            .child(icon),
+                                    )
+                                    .child(label)
+                                    .when(meta.is_pinned, |r| {
+                                        r.child(
+                                            Icon::new(Asset::StarFill)
+                                                .with_size(px(11.))
+                                                .text_color(surfaces.warning.opacity(0.85))
+                                                .flex_shrink_0(),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1()
+                                            .rounded(px(4.))
+                                            .bg(surfaces.tint)
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.ring)
+                                            .child(grp.members.len().to_string()),
+                                    ),
+                            )
+                            .on_click(move |_, w, cx| {
+                                let _ = pop_click.update(cx, |st, cx| st.dismiss(w, cx));
+                                let _ = weak_click.update(cx, |s, cx| {
+                                    s.run(Command::SelectGroup(Some(gid)), cx);
+                                });
+                            })
+                            .into_any_element(),
+                    );
+                }
+                SwitcherEntry::Session(session) => {
+                    let slug = session.slug.clone();
+                    let selected = active_slug == Some(slug.as_str());
+                    let st = self.chats.session_status(session);
+                    let session_bot = session
+                        .bot_id
+                        .and_then(|id| self.view.library.global_bot(id));
+                    let icon: AnyElement = if shows_session_status_icon(st) {
+                        status_icon(st, px(14.), cx)
+                    } else if let Some(bot) = session_bot {
+                        super::bots::bot_pixel_avatar(bot.resolved_avatar(), px(14.), px(4.))
+                            .into_any_element()
+                    } else {
+                        agent_icon(session.agent, cx)
+                            .with_size(px(14.))
+                            .into_any_element()
+                    };
+                    let time = meta.activity.map(format_short_time);
+                    let label = truncated_label(
+                        SharedString::from(format!("switcher-session-label-{slug}")),
+                        session.name.clone(),
+                        row_font,
+                        if selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        },
+                        window,
+                        cx,
+                    )
+                    .flex_1();
+                    let grp_id = SharedString::from(format!("switcher-row-{slug}"));
+                    let pop_click = popover.clone();
+                    let weak_click = weak.clone();
+                    let click_slug = slug.clone();
+                    let weak_arch = weak.clone();
+                    let arch_slug = slug.clone();
+                    let is_pinned = meta.is_pinned;
+                    let row_hover_bg = surfaces.over.opacity(0.6);
+                    let row_button = ButtonCustomVariant::new(cx);
+                    rows.push(
+                        row()
+                            .group(grp_id.clone())
+                            .w_full()
+                            .min_w_0()
+                            .h(px(32.))
+                            .pr_1p5()
+                            .gap_0p5()
+                            .rounded(px(8.))
+                            .when(selected, |r| r.bg(surfaces.tint))
+                            .when(!selected, |r| r.hover(move |s| s.bg(row_hover_bg)))
+                            .child(
+                                Button::new(SharedString::from(format!("switcher-session-{slug}")))
+                                    .custom(row_button)
+                                    .focus_ring(false)
+                                    .h_full()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .w_auto()
+                                    .pl_2()
+                                    .pr_1()
+                                    .rounded(px(8.))
+                                    .disabled(!can_select)
+                                    .when(can_select, |b| b.cursor_pointer())
+                                    .child(
+                                        row()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_2()
+                                            .text_color(if selected {
+                                                theme.foreground
+                                            } else if meta.is_legacy_closed {
+                                                surfaces.sub
+                                            } else {
+                                                surfaces.soft
+                                            })
+                                            .child(
+                                                row()
+                                                    .size(px(15.))
+                                                    .flex_shrink_0()
+                                                    .justify_center()
+                                                    .child(icon),
+                                            )
+                                            .child(label)
+                                            .when_some(time, |d, time| {
+                                                d.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .text_color(surfaces.sub)
+                                                        .child(time),
+                                                )
+                                            }),
+                                    )
+                                    .on_click(move |_, w, cx| {
+                                        let _ = pop_click.update(cx, |st, cx| st.dismiss(w, cx));
+                                        let _ = weak_click.update(cx, |s, cx| {
+                                            s.click(
+                                                Click::Run(Command::SelectSession(
+                                                    click_slug.clone(),
+                                                )),
+                                                w,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(20.))
+                                    .flex_shrink_0()
+                                    .when(is_pinned, |slot| {
+                                        slot.child(
+                                            div()
+                                                .when(can_archive, |d| {
+                                                    d.group_hover(grp_id.clone(), |s| s.opacity(0.))
+                                                })
+                                                .child(
+                                                    Icon::new(Asset::StarFill)
+                                                        .with_size(px(11.))
+                                                        .text_color(surfaces.warning.opacity(0.85)),
+                                                ),
+                                        )
+                                    })
+                                    .when(can_archive, |slot| {
+                                        slot.child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .opacity(0.)
+                                                .group_hover(grp_id, |s| s.opacity(1.))
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "switcher-archive-{arch_slug}"
+                                                    )))
+                                                    .ghost()
+                                                    .focus_ring(false)
+                                                    .xsmall()
+                                                    .size(px(20.))
+                                                    .rounded(px(5.))
+                                                    .icon(
+                                                        Icon::new(Asset::Archive)
+                                                            .with_size(px(12.))
+                                                            .text_color(surfaces.sub),
+                                                    )
+                                                    .tooltip(t("Archive session", "归档会话"))
+                                                    .accessibility_label(t(
+                                                        "Archive session",
+                                                        "归档会话",
+                                                    ))
+                                                    .on_click(move |_, w, cx| {
+                                                        cx.stop_propagation();
+                                                        let _ = weak_arch.update(cx, |s, cx| {
+                                                            s.click(
+                                                                Click::Run(Command::Archive(
+                                                                    arch_slug.clone(),
+                                                                    true,
+                                                                )),
+                                                                w,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+
+        let body = if rows.is_empty() {
+            div().px_3().py_4().child(hint(
+                t(
+                    "No active sessions in this workspace",
+                    "当前工作区暂无活跃会话",
+                ),
+                cx,
+            ))
+        } else {
+            col().p_1p5().gap_0p5().children(rows)
+        };
+
+        col()
+            .w_full()
+            .child(header)
+            .child(div().h(px(1.)).bg(surfaces.line))
+            .child(
+                scroll_edges::VerticalScroll::new(
+                    col().id("focus-thread-switcher-scroll").child(body),
+                )
+                .max_h(px(max_body_h))
+                .scrollbar(),
+            )
+    }
+
+    pub(super) fn center_header(
+        &self,
+        center_width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
+        let focus_mode = !self.left_sidebar_open;
+        let connected = self.connection.is_some();
+        let writable = self.can_write();
+        let busy = self.is_processing() || self.form.is_some() || self.connected_chat_busy(cx);
+        let active_session = acp_chat::task(&self.view);
+        let in_scheduled = self.view.library.selected_scheduled().is_some();
+        let project_ws = (!in_scheduled && active_session.is_none_or(|s| !s.is_scheduled()))
+            .then(|| {
+                self.view.library.project().and_then(|p| {
+                    let p_idx = self.view.library.selected?;
+                    let ws_idx = p.selected?;
+                    let ws = p.workspaces.get(ws_idx)?;
+                    Some((p_idx, ws_idx, p.scratch, ws))
+                })
+            })
+            .flatten();
+        let can_switch_in_focus = focus_mode && project_ws.is_some();
+        let active_group = self
+            .view
+            .library
+            .active_group()
+            .and_then(|id| self.view.library.group(id))
+            .map(|(_, g)| g);
+        let status_dot = |group_status: WorkspaceStatusGroup| {
+            let color = match group_status {
+                WorkspaceStatusGroup::Pending => surfaces.warning,
+                WorkspaceStatusGroup::Running => cx.theme().ring,
+                WorkspaceStatusGroup::Unread => surfaces.positive_badge_fg,
+            };
+            div().size(px(7.)).flex_shrink_0().rounded_full().bg(color)
+        };
+
+        let container = row()
             .h(STRIP_HEIGHT)
             .w_full()
             .min_w_0()
@@ -3289,474 +6266,526 @@ impl Workspace {
             .px_3p5()
             .gap_2()
             .border_b_1()
-            .border_color(surfaces.line)
-            .when_some(active, |d, session| {
-                let name = session.name.clone();
-                let tip = name.clone();
-                let is_bot_session = session
-                    .bot_id
-                    .is_some_and(|id| self.view.library.global_bot(id).is_some());
-                let icon: AnyElement = if is_bot_session {
-                    Icon::new(Asset::Bot)
-                        .with_size(px(15.))
-                        .text_color(cx.theme().primary)
-                        .flex_shrink_0()
-                        .into_any_element()
-                } else {
-                    agent_icon(session.agent, cx)
-                        .with_size(px(15.))
-                        .flex_shrink_0()
-                        .into_any_element()
-                };
-                d.child(
+            .border_color(surfaces.line);
+
+        if let Some(group) = active_group {
+            let gid = group.id;
+            let running = group
+                .members
+                .iter()
+                .any(|m| self.groups.pending(gid, &m.slug).is_some());
+            let host = group
+                .members
+                .iter()
+                .find(|m| Some(&m.slug) == group.host.as_ref());
+            let mode = host.map_or_else(
+                || t("All members", "默认全员").to_owned(),
+                |m| tf!("Host · {}", "主持人 · {}", m.name),
+            );
+            let bot_ids: Vec<Uuid> = group
+                .members
+                .iter()
+                .filter_map(|m| {
+                    self.view
+                        .library
+                        .sessions()
+                        .find(|s| s.slug == m.slug)
+                        .and_then(|s| s.bot_id)
+                })
+                .collect();
+            let g_status = project_ws
+                .and_then(|(_, _, _, ws)| self.group_sidebar_status(ws, group, true));
+            let g_icon: AnyElement = if let Some(st) = g_status {
+                status_icon(st, px(15.), cx)
+            } else {
+                group_chat_icon()
+                    .with_size(px(15.))
+                    .text_color(surfaces.info)
+                    .flex_shrink_0()
+                    .into_any_element()
+            };
+            let title_tip = group.name.clone();
+            let other_status = project_ws
+                .and_then(|(_, _, _, ws)| self.other_workspace_thread_status(ws, None, Some(gid)));
+            let title_btn = Button::new("group-header-title")
+                .ghost()
+                .focus_ring(false)
+                .h(px(30.))
+                .px_2()
+                .min_w_0()
+                .max_w_full()
+                .flex_shrink(1.)
+                .rounded(px(8.))
+                .cursor_pointer()
+                .tooltip(title_tip)
+                .child(
                     row()
-                        .id("standalone-session-title")
-                        .gap_2()
                         .min_w_0()
+                        .gap_1p5()
+                        .items_center()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(surfaces.tab_active_fg)
-                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                        .child(icon)
-                        .child(div().min_w_0().truncate().child(name)),
-                )
-            })
-            .child(div().flex_1())
-            .when_some(active, |d, session| {
-                d.child(self.session_details_button(session, cx))
-            })
-    }
-
-    pub(super) fn session_tabs(
-        &self,
-        workspace: &WorkArea,
-        center_width: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let project = self
-            .view
-            .library
-            .selected
-            .expect("选中的工作区属于选中的项目");
-        let workspace_index = self.view.library.projects[project]
-            .selected
-            .expect("选中的工作区有索引");
-        let active = workspace.session();
-        let has_sessions = workspace.sessions.iter().any(Conversation::is_regular);
-        let workspace_id = workspace.id.clone();
-        let pending = self.is_processing();
-        let popover_bg = cx.theme().popover;
-        let line = surfaces.line;
-        let shadow = Surfaces::pane_shadow(cx);
-        let weak_open = cx.weak_entity();
-        let weak_content = cx.weak_entity();
-        let ws_id_open = workspace_id.clone();
-        let ws_id_content = workspace_id.clone();
-        let session_list_trigger = Button::new("session-list")
-            .ghost()
-            .small()
-            .size(px(30.))
-            .flex_shrink_0()
-            .rounded(px(8.))
-            .icon(Asset::ListCollapse)
-            .accessibility_label(t("Session manager", "会话管理"))
-            .tooltip(t("Session manager", "会话管理"))
-            .disabled(pending);
-        let session_list = Popover::new("session-list-popover")
-            .anchor(Anchor::TopRight)
-            .offset(px(6.))
-            .p_0()
-            .w(px(368.))
-            .bg(popover_bg)
-            .rounded(px(14.))
-            .border_1()
-            .border_color(line)
-            .shadow(shadow)
-            .on_open_change(move |open, _, cx| {
-                if *open {
-                    let ws_id = ws_id_open.clone();
-                    let _ = weak_open.update(cx, |s, cx| {
-                        s.ensure_session_list_tab(&ws_id);
-                        cx.notify();
-                    });
-                }
-            })
-            .trigger(session_list_trigger)
-            .content(move |_, window, cx| {
-                let popover = cx.weak_entity();
-                if let Some(workspace) = weak_content.upgrade() {
-                    let max_body_h =
-                        (f32::from(window.viewport_size().height) - 180.).clamp(160., 380.);
-                    workspace.update(cx, |s, cx| {
-                        s.session_list_popover_panel(
-                            &ws_id_content,
-                            weak_content.clone(),
-                            popover,
-                            max_body_h,
-                            cx,
-                        )
-                    })
-                } else {
-                    div()
-                }
-            });
-
-        let open_sessions: Vec<_> = workspace.open_tabs().collect();
-        let open_count = open_sessions.len();
-        let active_index = active.and_then(|selected| {
-            open_sessions
-                .iter()
-                .position(|session| session.slug == selected.slug)
-        });
-        let reserved_right = 24.0
-            + 34.0
-            + 36.0
-            + if active.is_some() { 36.0 } else { 0.0 }
-            + if has_sessions { 36.0 } else { 0.0 };
-        let estimated_strip_w = (center_width - reserved_right).max(80.0);
-        let tab_max_w = compute_tab_max_width(estimated_strip_w);
-
-        let tabs_list_id = drag_sort::SortListId::SessionTabs(workspace.id.clone());
-        let can_reorder_tabs = !pending && open_count > 1;
-        let tab_slugs: Vec<String> = open_sessions.iter().map(|s| s.slug.clone()).collect();
-        let frosted = self.settings.appearance.frosted_glass;
-        let mut tab_els = Vec::with_capacity(open_count);
-        for (i, session) in open_sessions.into_iter().enumerate() {
-            let slug = session.slug.clone();
-            let selected = active.is_some_and(|s| s.slug == slug);
-            let status = self.chats.session_status(session);
-            let show_status = shows_session_status_icon(status);
-            let is_bot_session = session
-                .bot_id
-                .is_some_and(|id| self.view.library.global_bot(id).is_some());
-            let icon: AnyElement = if show_status {
-                status_icon(status, px(14.), cx)
-            } else if is_bot_session {
-                Icon::new(Asset::Bot)
-                    .with_size(px(14.))
-                    .text_color(if selected {
-                        cx.theme().primary
-                    } else {
-                        cx.theme().primary.opacity(0.75)
-                    })
+                        .child(g_icon)
+                        .child(div().min_w_0().truncate().child(group.name.clone()))
+                        .when_some(other_status.filter(|_| can_switch_in_focus), |r, st| {
+                            r.child(status_dot(st))
+                        })
+                        .when(can_switch_in_focus, |r| {
+                            r.child(
+                                Icon::new(IconName::ChevronDown)
+                                    .with_size(px(13.))
+                                    .text_color(surfaces.sub)
+                                    .flex_shrink_0(),
+                            )
+                        }),
+                );
+            let title_el: AnyElement = if let Some((_, _, _, ws)) = project_ws.filter(|_| focus_mode)
+            {
+                let ws_id = ws.id.clone();
+                div()
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, event, w, cx| {
+                            s.show_group_menu(gid, event, w, cx);
+                        }),
+                    )
+                    .child(self.focus_switcher_popover(title_btn, ws_id, &surfaces, cx))
                     .into_any_element()
             } else {
-                let mut ag = agent_icon(session.agent, cx).with_size(px(14.));
-                if selected {
-                    ag = ag.text_color(surfaces.tab_active_agent);
-                } else {
-                    ag = ag.opacity(0.8);
-                }
-                ag.into_any_element()
-            };
-            let tab_hover_bg = surfaces.over.opacity(0.65);
-            let soft_fg = surfaces.soft;
-            let close_slug = slug.clone();
-            let menu_slug = slug.clone();
-            let tab_tip = session.name.clone();
-            let compact_tab = tab_max_w < 124.0;
-            let motion = drag_sort::slot_motion(&tabs_list_id, i, window, cx);
-            let drag_list = tabs_list_id.clone();
-            let ghost = drag_sort::GhostSpec {
-                label: SharedString::from(session.name.clone()),
-                subtitle: None,
-                icon: if is_bot_session {
-                    drag_sort::GhostIcon::Asset(Asset::Bot)
-                } else {
-                    drag_sort::GhostIcon::Agent(session.agent)
-                },
-                icon_color: Some(if is_bot_session {
-                    cx.theme().primary
-                } else {
-                    surfaces.tab_active_agent
-                }),
-                size: None,
-                max_height: Some(px(32.)),
-                radius: px(10.),
-                compact: true,
-                frosted,
-            };
-            let tab_el = BaseTab::new(SharedString::from(format!("session-tab-{slug}")))
-                .selected(selected)
-                .disabled(pending)
-                .set_position(i + 1, open_count)
-                .accessibility_label(self.chats.task_label(session))
-                .h(px(32.))
-                .px(if compact_tab { px(6.) } else { px(10.) })
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(if compact_tab { px(4.) } else { px(6.) })
-                .flex_shrink_0()
-                .max_w(px(tab_max_w))
-                .rounded(px(10.))
-                .border_1()
-                .text_size(rems(0.8125))
-                .line_height(relative(1.45))
-                .cursor_pointer()
-                .when(selected, |tab| {
-                    tab.bg(surfaces.tab_active_bg)
-                        .border_color(surfaces.tab_active_border)
-                        .text_color(surfaces.tab_active_fg)
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .when(!selected, |tab| {
-                    tab.bg(transparent_black())
-                        .border_color(transparent_black())
-                        .text_color(surfaces.tab_inactive_fg)
-                        .hover(move |style| style.bg(tab_hover_bg).text_color(soft_fg))
-                })
-                .when(can_reorder_tabs, |tab| {
-                    tab.on_drag(
-                        drag_sort::DragSessionTab {
-                            list: drag_list.clone(),
-                            slot: i,
-                            spec: ghost,
-                        },
-                        move |drag, _, _, cx| {
-                            let mut spec = drag.spec.clone();
-                            spec.size = drag_sort::begin_drag(
-                                drag_list.clone(),
-                                drag_sort::SortAxis::Horizontal,
-                                drag.slot,
-                                cx,
-                            );
-                            drag_sort::DragGhost::spawn(spec, cx)
-                        },
+                title_btn
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, event, w, cx| {
+                            s.show_group_menu(gid, event, w, cx);
+                        }),
                     )
-                })
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |s, event, w, cx| {
-                        s.show_session_menu(&menu_slug, true, event, w, cx);
-                    }),
-                )
-                .on_click(cx.listener(move |s, _, w, cx| {
-                    if !selected || s.form.is_some() {
-                        s.click(Click::Run(Command::SelectSession(slug.clone())), w, cx);
-                    }
-                }))
-                .tooltip(move |window, cx| wrapped_tooltip(tab_tip.clone(), window, cx))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.click(Click::Form(Form::GroupEditor(Some(gid))), w, cx);
+                    }))
+                    .into_any_element()
+            };
+            let mode_pill = (center_width >= 440.).then(|| {
+                div()
+                    .flex_shrink_0()
+                    .h(px(22.))
+                    .px_2()
+                    .rounded_full()
+                    .bg(surfaces.over.opacity(0.75))
+                    .border_1()
+                    .border_color(surfaces.line)
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(surfaces.sub)
+                    .child(mode)
+            });
+            return container
                 .child(
                     row()
-                        .id(SharedString::from(format!(
-                            "session-tab-icon-{}",
-                            session.slug
-                        )))
-                        .size(px(15.))
-                        .flex_shrink_0()
-                        .justify_center()
-                        .when(show_status, |el| {
-                            el.tooltip(move |window, cx| {
-                                Tooltip::new(status.label()).build(window, cx)
-                            })
-                        })
-                        .child(icon),
-                )
-                .child(
-                    div()
-                        .flex_shrink(1.)
+                        .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .child(session.name.clone()),
+                        .gap_1p5()
+                        .items_center()
+                        .child(title_el)
+                        .children(mode_pill),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("close-tab-{close_slug}")))
-                        .ghost()
-                        .focus_ring(false)
-                        .xsmall()
-                        .size(px(18.))
+                    row()
                         .flex_shrink_0()
-                        .rounded(px(4.))
-                        .icon(
-                            Icon::new(IconName::Close)
-                                .with_size(px(11.))
-                                .text_color(surfaces.mut_fg),
+                        .gap_1()
+                        .items_center()
+                        .children(self.active_memory_pill(
+                            "group-memory-pill",
+                            bot_ids,
+                            &surfaces,
+                            cx,
+                        ))
+                        .when(running, |d| d.child(self.group_stop_button(gid, None, cx)))
+                        .when_some(project_ws.filter(|_| focus_mode), |d, (p, w, _, ws)| {
+                            d.child(self.new_session_button(
+                                &ws.id,
+                                Click::NewSession(p, w),
+                                Button::new("new-session")
+                                    .ghost()
+                                    .small()
+                                    .size(px(30.))
+                                    .flex_shrink_0()
+                                    .rounded(px(8.))
+                                    .icon(Asset::Plus)
+                                    .accessibility_label(t(
+                                        "New session (Ctrl+N)",
+                                        "新建会话（Ctrl+N）",
+                                    ))
+                                    .tooltip(t("New session (Ctrl+N)", "新建会话（Ctrl+N）")),
+                                cx,
+                            ))
+                        })
+                        .when_some(
+                            project_ws.filter(|(_, _, scratch, _)| !*scratch && !connected),
+                            |d, (p, _, _, ws)| {
+                                d.child(self.workspace_scripts_button(p, &ws.id, &surfaces, cx))
+                            },
                         )
-                        .accessibility_label(tf!("Close tab · {}", "关闭标签 · {}", session.name))
-                        .tooltip(tf!("Close tab · {}", "关闭标签 · {}", session.name))
-                        .disabled(pending)
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.click(Click::CloseSession(close_slug.clone()), w, cx);
-                        })),
+                        .child(
+                            self.toolbar_button(
+                                "edit-group",
+                                t("Edit group", "编辑群聊"),
+                                Asset::Settings,
+                                Click::Form(Form::GroupEditor(Some(gid))),
+                                cx,
+                            )
+                            .small()
+                            .size(px(30.))
+                            .rounded(px(8.)),
+                        ),
                 );
-            tab_els.push(drag_sort::wrap_animated_tab(
-                tab_el,
-                motion,
-                px(10.),
-                false,
-                cx,
-            ));
         }
 
-        let prepaint_tabs = tabs_list_id.clone();
-        let move_tabs = tabs_list_id.clone();
-        let check_tabs = tabs_list_id.clone();
-        let drop_tabs = tabs_list_id;
-        let drop_ws = workspace.id.clone();
-        let same_strip_identity = self.session_tab_reveal.workspace_id == workspace.id
-            && self.session_tab_reveal.active_slug.as_deref()
-                == active.map(|session| session.slug.as_str())
-            && self.session_tab_reveal.active_index == active_index
-            && self.session_tab_reveal.open_count == open_count
-            && self.session_tab_reveal.epoch == self.session_tab_reveal_epoch;
-        let tab_scroll_for_prepaint = self.session_tab_scroll.clone();
-        let tab_strip_inner = row()
-            .on_children_prepainted(move |_, _, cx| {
-                drag_sort::record_scroll_layout(
-                    prepaint_tabs.clone(),
-                    drag_sort::SortAxis::Horizontal,
-                    &tab_scroll_for_prepaint,
-                    open_count,
-                    cx,
-                );
-            })
-            .id(SharedString::from(format!(
-                "session-tabs-inner-{}",
-                workspace.id
-            )))
-            .items_center()
-            .gap_1()
-            .w_full()
-            .min_w_0()
-            .overflow_x_scroll()
-            .track_scroll(&self.session_tab_scroll)
-            .when(can_reorder_tabs, |r| {
-                r.on_drag_move(cx.listener(
-                    move |_, event: &DragMoveEvent<drag_sort::DragSessionTab>, _, cx| {
-                        if event.drag(cx).list == move_tabs
-                            && drag_sort::update_pointer(&move_tabs, event.event.position, None, cx)
-                        {
-                            cx.notify();
-                        }
-                    },
-                ))
-            })
-            .children(tab_els);
-        let tab_strip = BaseTabs::new(SharedString::from(format!("session-tabs-{}", workspace.id)))
-            .flex()
-            .flex_row()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .child(scroll_edges::HorizontalTabRevealGuard::new(
-                tab_strip_inner,
-                self.session_tab_scroll.clone(),
-                active_index,
-                open_count,
-                same_strip_identity,
-            ));
-
-        let reveal_workspace = workspace.id.clone();
-        let reveal_slug = active.map(|session| session.slug.clone());
-        let reveal_open = open_count;
-        let reveal_index = active_index;
-        let reveal_epoch = self.session_tab_reveal_epoch;
-        row()
-            .h(STRIP_HEIGHT)
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .px(px(8.))
-            .gap_1p5()
-            .border_b_1()
-            .border_color(surfaces.line)
-            .when(can_reorder_tabs, |r| {
-                r.can_drop(move |drag, _, _| {
-                    drag.downcast_ref::<drag_sort::DragSessionTab>()
-                        .is_some_and(|d| d.list == check_tabs)
+        if let Some(session) = active_session {
+            let slug = session.slug.clone();
+            let menu_slug = slug.clone();
+            let rename_slug = slug.clone();
+            let rename_name = session.name.clone();
+            let status = self.chats.session_status(session);
+            let show_status = shows_session_status_icon(status);
+            let session_bot = session
+                .bot_id
+                .and_then(|id| self.view.library.global_bot(id));
+            let icon: AnyElement = if show_status {
+                status_icon(status, px(15.), cx)
+            } else if let Some(bot) = session_bot {
+                super::bots::bot_pixel_avatar(bot.resolved_avatar(), px(16.), px(4.5))
+                    .into_any_element()
+            } else {
+                agent_icon(session.agent, cx)
+                    .with_size(px(15.))
+                    .flex_shrink_0()
+                    .into_any_element()
+            };
+            let landing = self.is_chat_landing(session);
+            let regular_local =
+                !connected && !session.is_scheduled() && !session.is_group_member();
+            let can_rename = regular_local && writable && !self.is_processing();
+            let title_tip = if !can_switch_in_focus && can_rename {
+                tf!("{} · Click to rename", "{} · 点击重命名", session.name)
+            } else {
+                session.name.clone()
+            };
+            let other_status = project_ws
+                .and_then(|(_, _, _, ws)| self.other_workspace_thread_status(ws, Some(&slug), None));
+            let title_inner = row()
+                .min_w_0()
+                .gap_1p5()
+                .items_center()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(surfaces.tab_active_fg)
+                .child(icon)
+                .child(div().min_w_0().truncate().child(session.name.clone()))
+                .when_some(other_status.filter(|_| can_switch_in_focus), |r, st| {
+                    r.child(status_dot(st))
                 })
-                .on_drop(cx.listener(
-                    move |s, drag: &drag_sort::DragSessionTab, w, cx| {
-                        if drag.list != drop_tabs {
-                            return;
-                        }
-                        if let Some((from, to)) = drag_sort::take_drop(&drop_tabs, cx)
-                            && from != to
-                            && let (Some(from_slug), Some(to_slug)) =
-                                (tab_slugs.get(from), tab_slugs.get(to))
-                        {
-                            s.click(
-                                Click::Run(Command::ReorderSession(
-                                    drop_ws.clone(),
-                                    from_slug.clone(),
-                                    to_slug.clone(),
-                                )),
-                                w,
+                .when(can_switch_in_focus, |r| {
+                    r.child(
+                        Icon::new(IconName::ChevronDown)
+                            .with_size(px(13.))
+                            .text_color(surfaces.sub)
+                            .flex_shrink_0(),
+                    )
+                });
+            let title_el: AnyElement = if let Some((_, _, _, ws)) = project_ws.filter(|_| focus_mode)
+            {
+                let ws_id = ws.id.clone();
+                let trigger = Button::new("standalone-session-title")
+                    .ghost()
+                    .focus_ring(false)
+                    .h(px(30.))
+                    .px_2()
+                    .min_w_0()
+                    .max_w_full()
+                    .flex_shrink(1.)
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .tooltip(title_tip)
+                    .child(title_inner);
+                div()
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, event, w, cx| {
+                            s.show_session_menu(&menu_slug, event, w, cx);
+                        }),
+                    )
+                    .child(self.focus_switcher_popover(trigger, ws_id, &surfaces, cx))
+                    .into_any_element()
+            } else if can_rename {
+                Button::new("standalone-session-title")
+                    .ghost()
+                    .focus_ring(false)
+                    .h(px(30.))
+                    .px_2()
+                    .min_w_0()
+                    .max_w_full()
+                    .flex_shrink(1.)
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .tooltip(title_tip)
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, event, w, cx| {
+                            s.show_session_menu(&menu_slug, event, w, cx);
+                        }),
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.click(
+                            Click::Form(Form::RenameSession(
+                                rename_slug.clone(),
+                                rename_name.clone(),
+                            )),
+                            w,
+                            cx,
+                        );
+                    }))
+                    .child(title_inner)
+                    .into_any_element()
+            } else {
+                div()
+                    .id("standalone-session-title")
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .px_1()
+                    .tooltip(move |w, cx| Tooltip::new(title_tip.clone()).build(w, cx))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, event, w, cx| {
+                            s.show_session_menu(&menu_slug, event, w, cx);
+                        }),
+                    )
+                    .child(title_inner)
+                    .into_any_element()
+            };
+
+            let show_meta = !landing && regular_local;
+            let active_bot = session
+                .bot_id
+                .and_then(|id| self.view.library.global_bot(id));
+            let mut bot_ids = Vec::new();
+            if let Some(bot) = active_bot {
+                bot_ids.push(bot.id);
+            }
+            let side_count = if show_meta {
+                self.view.library.workspace().map_or(0, |ws| {
+                    ws.sessions
+                        .iter()
+                        .filter(|s| {
+                            !s.archived
+                                && s.side_chat
+                                && s.helper_for.as_deref() == Some(session.slug.as_str())
+                        })
+                        .count()
+                })
+            } else {
+                0
+            };
+            let slug_upgrade = session.slug.clone();
+            let _ = window;
+            return container
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1p5()
+                        .items_center()
+                        .child(title_el)
+                        .when_some(
+                            active_bot.filter(|_| show_meta && center_width >= 460.),
+                            |r, bot| {
+                                r.child(
+                                    row()
+                                        .flex_shrink_0()
+                                        .h(px(24.))
+                                        .px_2()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .rounded_full()
+                                        .bg(surfaces.over.opacity(0.6))
+                                        .border_1()
+                                        .border_color(surfaces.line)
+                                        .text_xs()
+                                        .text_color(surfaces.soft)
+                                        .child(super::bots::bot_pixel_avatar(
+                                            bot.resolved_avatar(),
+                                            px(14.),
+                                            px(4.),
+                                        ))
+                                        .child(bot.name.clone()),
+                                )
+                            },
+                        )
+                        .when(show_meta && center_width >= 360., |r| {
+                            r.child(
+                                Button::new("chat-invite-members")
+                                    .ghost()
+                                    .xsmall()
+                                    .flex_shrink_0()
+                                    .h(px(24.))
+                                    .px_2()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(surfaces.accent_edge.opacity(0.75))
+                                    .bg(surfaces.tint.opacity(0.65))
+                                    .icon(
+                                        Icon::new(Asset::UserPlus)
+                                            .with_size(px(12.))
+                                            .text_color(cx.theme().ring),
+                                    )
+                                    .label(t("Invite", "拉入成员"))
+                                    .tooltip(t(
+                                        "Invite Bots or agents and carry recent context into a group chat",
+                                        "拉入 Bot 或原生智能体，保留上下文升级为多人协作",
+                                    ))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.begin_upgrade_session_to_group(
+                                            &slug_upgrade,
+                                            None,
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .when(show_meta && side_count > 0 && center_width >= 520., |r| {
+                            r.child(
+                                Button::new("chat-open-consult-traces")
+                                    .ghost()
+                                    .xsmall()
+                                    .flex_shrink_0()
+                                    .h(px(24.))
+                                    .px_2()
+                                    .rounded_full()
+                                    .icon(
+                                        Icon::new(Asset::Network)
+                                            .with_size(px(12.))
+                                            .text_color(surfaces.sub),
+                                    )
+                                    .label(tf!("{side_count} traces", "{side_count} 条协作"))
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.open_collaboration(
+                                            side_chat::CollaborationView::Current,
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    row()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .items_center()
+                        .when(show_meta, |d| {
+                            d.children(self.active_memory_pill(
+                                "chat-memory-pill",
+                                bot_ids,
+                                &surfaces,
                                 cx,
-                            );
-                        }
-                    },
-                ))
+                            ))
+                        })
+                        .when_some(project_ws.filter(|_| focus_mode), |d, (p, w, _, ws)| {
+                            d.child(self.new_session_button(
+                                &ws.id,
+                                Click::NewSession(p, w),
+                                Button::new("new-session")
+                                    .ghost()
+                                    .small()
+                                    .size(px(30.))
+                                    .flex_shrink_0()
+                                    .rounded(px(8.))
+                                    .icon(Asset::Plus)
+                                    .accessibility_label(t(
+                                        "New session (Ctrl+N)",
+                                        "新建会话（Ctrl+N）",
+                                    ))
+                                    .tooltip(t("New session (Ctrl+N)", "新建会话（Ctrl+N）")),
+                                cx,
+                            ))
+                        })
+                        .when_some(
+                            project_ws.filter(|(_, _, scratch, _)| !*scratch && !connected),
+                            |d, (p, _, _, ws)| {
+                                d.child(self.workspace_scripts_button(p, &ws.id, &surfaces, cx))
+                            },
+                        )
+                        .child(self.session_info_button(session, cx)),
+                );
+        }
+
+        // State C: Empty project workspace.
+        let Some((p_idx, ws_idx, _, ws)) = project_ws else {
+            return container;
+        };
+        let has_threads = (self.connection.is_none() && !ws.groups.is_empty())
+            || ws.sessions.iter().any(|s| !s.archived && s.is_regular());
+        let ws_icon = if ws.worktree.is_some() {
+            Asset::GitBranch
+        } else {
+            Asset::Layers
+        };
+        let other_status = self.other_workspace_thread_status(ws, None, None);
+        let ws_title_inner = row()
+            .min_w_0()
+            .gap_1p5()
+            .items_center()
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(surfaces.soft)
+            .child(Icon::new(ws_icon).with_size(px(15.)).text_color(surfaces.sub))
+            .child(div().min_w_0().truncate().child(ws.name.clone()))
+            .when_some(other_status.filter(|_| focus_mode), |r, st| {
+                r.child(status_dot(st))
             })
-            .on_children_prepainted(cx.processor(move |s, _, window, cx| {
-                let viewport_px =
-                    f32::from(s.session_tab_scroll.bounds().size.width).round() as i32;
-                let current = SessionTabReveal {
-                    workspace_id: reveal_workspace.clone(),
-                    active_slug: reveal_slug.clone(),
-                    active_index: reveal_index,
-                    open_count: reveal_open,
-                    viewport_px,
-                    epoch: reveal_epoch,
-                };
-                if s.session_tab_reveal != current {
-                    let workspace_changed =
-                        s.session_tab_reveal.workspace_id != current.workspace_id;
-                    let selection_changed = workspace_changed
-                        || s.session_tab_reveal.active_slug != current.active_slug
-                        || s.session_tab_reveal.active_index != current.active_index
-                        || s.session_tab_reveal.open_count != current.open_count
-                        || s.session_tab_reveal.epoch != current.epoch;
-                    if workspace_changed {
-                        s.session_tab_scroll.set_offset(point(px(0.), px(0.)));
-                    }
-                    let mut redraw = workspace_changed;
-                    let settled = if let Some(index) = reveal_index {
-                        let edge_padding = if selection_changed {
-                            scroll_edges::HORIZONTAL_TAB_REVEAL_PADDING
-                        } else {
-                            0.0
-                        };
-                        match scroll_edges::reveal_horizontal_tab_with_padding(
-                            &s.session_tab_scroll,
-                            index,
-                            edge_padding,
-                        ) {
-                            Some(changed) => {
-                                redraw |= changed;
-                                true
-                            }
-                            None => false,
-                        }
-                    } else {
-                        viewport_px > 0 || reveal_open == 0
-                    };
-                    if settled {
-                        s.session_tab_reveal = current;
-                    }
-                    if redraw {
-                        let view = cx.entity_id();
-                        window.on_next_frame(move |_, cx| cx.notify(view));
-                    }
-                }
-            }))
+            .when(focus_mode && has_threads, |r| {
+                r.child(
+                    Icon::new(IconName::ChevronDown)
+                        .with_size(px(13.))
+                        .text_color(surfaces.sub)
+                        .flex_shrink_0(),
+                )
+            });
+        let ws_title_el: AnyElement = if focus_mode && has_threads {
+            let trigger = Button::new("empty-ws-switcher-trigger")
+                .ghost()
+                .focus_ring(false)
+                .h(px(30.))
+                .px_2()
+                .min_w_0()
+                .max_w_full()
+                .flex_shrink(1.)
+                .rounded(px(8.))
+                .cursor_pointer()
+                .child(ws_title_inner);
+            self.focus_switcher_popover(trigger, ws.id.clone(), &surfaces, cx)
+                .into_any_element()
+        } else {
+            ws_title_inner.into_any_element()
+        };
+        container
+            .child(row().flex_1().min_w_0().items_center().child(ws_title_el))
             .child(
                 row()
-                    .flex_1()
-                    .min_w_0()
+                    .flex_shrink_0()
                     .gap_1()
-                    .child(
-                        div()
-                            .relative()
-                            .min_w_0()
-                            .flex_shrink(1.)
-                            .child(tab_strip)
-                            .child(ScrollableMask::vertical_wheel(&self.session_tab_scroll)),
-                    )
-                    .child(
+                    .items_center()
+                    .child(self.new_session_button(
+                        &ws.id,
+                        Click::NewSession(p_idx, ws_idx),
                         Button::new("new-session")
                             .ghost()
                             .small()
@@ -3765,51 +6794,13 @@ impl Workspace {
                             .rounded(px(8.))
                             .icon(Asset::Plus)
                             .accessibility_label(t("New session (Ctrl+N)", "新建会话（Ctrl+N）"))
-                            .tooltip(t("New session (Ctrl+N)", "新建会话（Ctrl+N）"))
-                            .disabled(pending)
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                s.click(Click::NewSession(project, workspace_index), w, cx);
-                            })),
-                    ),
+                            .tooltip(t("New session (Ctrl+N)", "新建会话（Ctrl+N）")),
+                        cx,
+                    ))
+                    .when(!connected, |d| {
+                        d.child(self.workspace_scripts_button(p_idx, &ws.id, &surfaces, cx))
+                    }),
             )
-            .child(self.workspace_scripts_button(project, &workspace_id, &surfaces, cx))
-            .when_some(active, |r, session| {
-                r.child(self.session_details_button(session, cx))
-            })
-            .when(has_sessions, |r| r.child(session_list))
-    }
-
-    fn ensure_session_list_tab(&mut self, workspace_id: &str) {
-        let Some(workspace) = self.view.library.workspace_by_id(workspace_id) else {
-            return;
-        };
-        let open_count = workspace.open_tabs().count();
-        let closed_count = workspace
-            .sessions
-            .iter()
-            .filter(|s| s.is_regular() && !s.archived && s.closed)
-            .count();
-        let archived_count = workspace
-            .sessions
-            .iter()
-            .filter(|s| s.is_regular() && s.archived)
-            .count();
-        let current_empty = match self.session_list_tab {
-            SessionListTab::Open => open_count == 0,
-            SessionListTab::Closed => closed_count == 0,
-            SessionListTab::Archived => archived_count == 0,
-        };
-        if current_empty {
-            self.session_list_tab = if open_count > 0 {
-                SessionListTab::Open
-            } else if closed_count > 0 {
-                SessionListTab::Closed
-            } else if archived_count > 0 {
-                SessionListTab::Archived
-            } else {
-                SessionListTab::Open
-            };
-        }
     }
 
     pub(super) fn confirm_delete_sessions(
@@ -3820,7 +6811,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if slugs.is_empty() || self.is_processing() || self.tx.is_none() {
+        if slugs.is_empty() || self.is_processing() || !self.can_write() {
             return;
         }
         let answer = window.prompt(
@@ -3830,543 +6821,24 @@ impl Workspace {
             &[t("Cancel", "取消"), t("Delete", "确认删除")],
             cx,
         );
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(1) {
-                let _ = this.update(cx, |s, cx| {
-                    if slugs.len() == 1 {
-                        s.run(Command::Delete(slugs[0].clone()), cx);
+                let _ = this.update_in(cx, |s, w, cx| {
+                    let delete = if slugs.len() == 1 {
+                        Command::Delete(slugs[0].clone())
                     } else {
-                        s.run(Command::DeleteSessions(slugs), cx);
-                    }
+                        Command::DeleteSessions(slugs)
+                    };
+                    s.click(Click::Run(delete), w, cx);
                 });
             }
         })
         .detach();
     }
 
-    fn session_list_popover_panel(
-        &self,
-        workspace_id: &str,
-        weak: WeakEntity<Self>,
-        popover: WeakEntity<PopoverState>,
-        max_body_h: f32,
-        cx: &Context<Self>,
-    ) -> Div {
-        let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-        let theme = cx.theme().clone();
-        let Some(workspace) = self.view.library.workspace_by_id(workspace_id) else {
-            return col().w_full().py_6().items_center().child(
-                div()
-                    .text_xs()
-                    .text_color(surfaces.sub)
-                    .child(t("Workspace unavailable", "工作区不可用")),
-            );
-        };
-        let active_slug = workspace.session().map(|s| s.slug.as_str());
-        let pending = self.is_processing() || self.tx.is_none();
-
-        let open_sessions: Vec<_> = workspace.open_tabs().collect();
-        let closed_sessions: Vec<_> = workspace
-            .sessions
-            .iter()
-            .filter(|s| s.is_regular() && !s.archived && s.closed)
-            .rev()
-            .collect();
-        let archived_sessions: Vec<_> = workspace
-            .sessions
-            .iter()
-            .filter(|s| s.is_regular() && s.archived)
-            .rev()
-            .collect();
-
-        let open_count = open_sessions.len();
-        let closed_count = closed_sessions.len();
-        let archived_count = archived_sessions.len();
-        let tab = self.session_list_tab;
-
-        let closed_slugs: Vec<String> = closed_sessions
-            .iter()
-            .map(|session| session.slug.clone())
-            .collect();
-
-        let weak_archive_all = weak.clone();
-        let weak_clear_closed = weak.clone();
-        let archive_all_slugs = closed_slugs.clone();
-        let clear_closed_slugs = closed_slugs;
-
-        let header = row()
-            .w_full()
-            .px_3()
-            .py_2p5()
-            .justify_between()
-            .gap_2()
-            .child(
-                row()
-                    .gap_1p5()
-                    .min_w_0()
-                    .child(
-                        Icon::new(Asset::ListCollapse)
-                            .with_size(px(14.))
-                            .text_color(theme.ring)
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child(t("Session Manager", "会话管理")),
-                    ),
-            )
-            .when(tab == SessionListTab::Closed && closed_count > 0, |r| {
-                r.child(
-                    row()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .child(
-                            Button::new("session-list-archive-all-closed")
-                                .ghost()
-                                .xsmall()
-                                .rounded(px(7.))
-                                .label(t("Archive all", "全部归档"))
-                                .accessibility_label(t(
-                                    "Archive all closed sessions",
-                                    "归档全部已关闭会话",
-                                ))
-                                .tooltip(t(
-                                    "Archive all closed sessions",
-                                    "将全部已关闭会话归档",
-                                ))
-                                .disabled(pending)
-                                .on_click(move |_, w, cx| {
-                                    let slugs = archive_all_slugs.clone();
-                                    let _ = weak_archive_all.update(cx, |s, cx| {
-                                        s.click(
-                                            Click::Run(Command::ArchiveSessions(slugs, true)),
-                                            w,
-                                            cx,
-                                        );
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("session-list-clear-closed")
-                                .ghost()
-                                .xsmall()
-                                .rounded(px(7.))
-                                .label(t("Clear", "清空"))
-                                .accessibility_label(t(
-                                    "Delete all closed sessions",
-                                    "删除全部已关闭会话",
-                                ))
-                                .tooltip(t(
-                                    "Permanently delete all closed sessions",
-                                    "永久删除全部已关闭会话",
-                                ))
-                                .disabled(pending)
-                                .on_click(move |_, w, cx| {
-                                    let slugs = clear_closed_slugs.clone();
-                                    let count = slugs.len();
-                                    let _ = weak_clear_closed.update(cx, |s, cx| {
-                                        s.confirm_delete_sessions(
-                                            slugs,
-                                            if count == 1 {
-                                                tf!(
-                                                    "Clear {count} closed session?",
-                                                    "清空 {count} 个已关闭的会话？"
-                                                )
-                                            } else {
-                                                tf!(
-                                                    "Clear {count} closed sessions?",
-                                                    "清空 {count} 个已关闭的会话？"
-                                                )
-                                            },
-                                            t(
-                                                "This will permanently delete these closed sessions and their chat history. This action cannot be undone. The workspace code directory will be kept.",
-                                                "将永久删除这些已关闭会话及其对话记录，此操作无法撤销。工作区代码目录会保留。",
-                                            )
-                                            .into(),
-                                            w,
-                                            cx,
-                                        );
-                                    });
-                                }),
-                        ),
-                )
-            });
-
-        let tabs = [
-            (
-                "session-list-tab-open",
-                tf!("Open ({open_count})", "已打开 ({open_count})"),
-                SessionListTab::Open,
-            ),
-            (
-                "session-list-tab-closed",
-                tf!("Closed ({closed_count})", "已关闭 ({closed_count})"),
-                SessionListTab::Closed,
-            ),
-            (
-                "session-list-tab-archived",
-                tf!("Archived ({archived_count})", "已归档 ({archived_count})"),
-                SessionListTab::Archived,
-            ),
-        ];
-        let tab_count = tabs.len();
-        let session_tabs = segmented_tabs("session-list-tabs", &surfaces)
-            .aria_label(t("Session list", "会话列表"))
-            .children(
-                tabs.into_iter()
-                    .enumerate()
-                    .map(|(index, (id, label, target))| {
-                        let weak = weak.clone();
-                        segmented_tab(id, label.clone(), tab == target, &surfaces, cx)
-                            .set_position(index + 1, tab_count)
-                            .tooltip(move |window, cx| wrapped_tooltip(label.clone(), window, cx))
-                            .on_click(move |_, _, cx| {
-                                let _ = weak.update(cx, |s, cx| {
-                                    if s.session_list_tab != target {
-                                        s.session_list_tab = target;
-                                        cx.notify();
-                                    }
-                                });
-                            })
-                    }),
-            );
-
-        let visible: Vec<&Conversation> = match tab {
-            SessionListTab::Open => open_sessions,
-            SessionListTab::Closed => closed_sessions,
-            SessionListTab::Archived => archived_sessions,
-        };
-
-        let action_btn = |id: SharedString, icon: Asset, tip: &'static str, danger: bool| {
-            let icon_color = if danger { surfaces.sub } else { surfaces.soft };
-            let mut btn = Button::new(id)
-                .ghost()
-                .xsmall()
-                .size(px(22.))
-                .p_0()
-                .rounded(px(6.))
-                .flex_shrink_0()
-                .disabled(pending)
-                .icon(Icon::new(icon).with_size(px(12.)).text_color(icon_color))
-                .accessibility_label(tip)
-                .tooltip(tip);
-            if danger {
-                btn = btn.hover(|s| s.bg(theme.danger.opacity(0.14)));
-            }
-            btn
-        };
-
-        let body = if visible.is_empty() {
-            let (empty_icon, empty_text) = match tab {
-                SessionListTab::Open => (
-                    Asset::MessageSquare,
-                    t("No open sessions", "暂无打开的会话"),
-                ),
-                SessionListTab::Closed => (
-                    Asset::ListCollapse,
-                    t("No closed sessions", "暂无已关闭的会话"),
-                ),
-                SessionListTab::Archived => (
-                    Asset::Archive,
-                    t("No archived sessions", "暂无已归档的会话"),
-                ),
-            };
-            col()
-                .w_full()
-                .py_8()
-                .px_4()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(
-                    Icon::new(empty_icon)
-                        .with_size(px(20.))
-                        .text_color(surfaces.mut_fg),
-                )
-                .child(div().text_xs().text_color(surfaces.sub).child(empty_text))
-        } else {
-            col().w_full().p_2().gap_1().children(
-                visible.into_iter().map(|session| {
-                    let slug = session.slug.clone();
-                    let name = session.name.clone();
-                    let is_active =
-                        tab == SessionListTab::Open && active_slug == Some(slug.as_str());
-                    let status = self.chats.session_status(session);
-                    let show_status =
-                        tab != SessionListTab::Archived && shows_session_status_icon(status);
-                    let is_bot = session
-                        .bot_id
-                        .is_some_and(|id| self.view.library.global_bot(id).is_some());
-                    let icon: AnyElement = if show_status {
-                        status_icon(status, px(14.), cx)
-                    } else if is_bot {
-                        Icon::new(Asset::Bot)
-                            .with_size(px(14.))
-                            .text_color(if is_active {
-                                theme.primary
-                            } else {
-                                theme.primary.opacity(0.75)
-                            })
-                            .into_any_element()
-                    } else {
-                        let mut ag = agent_icon(session.agent, cx).with_size(px(14.));
-                        if tab == SessionListTab::Archived {
-                            ag = ag.opacity(0.65);
-                        }
-                        ag.into_any_element()
-                    };
-                    let time_text = self
-                        .chats
-                        .unread_at(&slug)
-                        .or_else(|| self.chats.last_activity_at(&slug))
-                        .map(format_short_time);
-                    let row_tip = if tab != SessionListTab::Open {
-                        tf!(
-                            "{} · {} (click to reopen)",
-                            "{} · {}（点击重新打开）",
-                            name,
-                            session.agent.name()
-                        )
-                    } else {
-                        format!("{} · {} · {}", name, session.agent.name(), status.label())
-                    };
-                    let row_bg = if is_active {
-                        surfaces.tint
-                    } else {
-                        transparent_black()
-                    };
-                    let row_border = if is_active {
-                        surfaces.accent_edge
-                    } else {
-                        transparent_black()
-                    };
-                    let hover_bg = if is_active {
-                        surfaces.tint.blend(surfaces.over.opacity(0.35))
-                    } else {
-                        surfaces.over.opacity(0.65)
-                    };
-
-                    let weak_open = weak.clone();
-                    let pop_open = popover.clone();
-                    let open_slug = slug.clone();
-                    let main = row()
-                        .id(SharedString::from(format!("session-list-row-{slug}")))
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .py_0p5()
-                        .cursor_pointer()
-                        .tooltip(move |w, cx| Tooltip::new(row_tip.clone()).build(w, cx))
-                        .on_click(move |_, w, cx| {
-                            let _ = pop_open.update(cx, |state, cx| state.dismiss(w, cx));
-                            let _ = weak_open.update(cx, |s, cx| {
-                                if tab == SessionListTab::Archived {
-                                    s.click(
-                                        Click::Run(Command::Archive(open_slug.clone(), false)),
-                                        w,
-                                        cx,
-                                    );
-                                } else {
-                                    s.open_session_target(open_slug.clone(), w, cx);
-                                }
-                            });
-                        })
-                        .child(
-                            row()
-                                .size(px(16.))
-                                .flex_shrink_0()
-                                .justify_center()
-                                .child(icon),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .font_weight(if is_active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_active {
-                                    theme.foreground
-                                } else if tab == SessionListTab::Archived {
-                                    surfaces.sub
-                                } else {
-                                    surfaces.soft
-                                })
-                                .truncate()
-                                .child(name.clone()),
-                        )
-                        .when_some(time_text, |r, time| {
-                            r.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(10.))
-                                    .text_color(surfaces.mut_fg)
-                                    .child(time),
-                            )
-                        });
-
-                    let mut actions = row().gap_0p5().flex_shrink_0();
-                    if tab != SessionListTab::Archived {
-                        let weak_rename = weak.clone();
-                        let pop_rename = popover.clone();
-                        let rename_slug = slug.clone();
-                        let rename_name = name.clone();
-                        actions = actions.child(
-                            action_btn(
-                                SharedString::from(format!("sl-rename-{slug}")),
-                                Asset::Pencil,
-                                t("Rename", "重命名"),
-                                false,
-                            )
-                            .on_click(move |_, w, cx| {
-                                cx.stop_propagation();
-                                let _ = pop_rename.update(cx, |state, cx| state.dismiss(w, cx));
-                                let _ = weak_rename.update(cx, |s, cx| {
-                                    s.click(
-                                        Click::Form(Form::RenameSession(
-                                            rename_slug.clone(),
-                                            rename_name.clone(),
-                                        )),
-                                        w,
-                                        cx,
-                                    );
-                                });
-                            }),
-                        );
-
-                        let weak_arch = weak.clone();
-                        let arch_slug = slug.clone();
-                        actions = actions.child(
-                            action_btn(
-                                SharedString::from(format!("sl-archive-{slug}")),
-                                Asset::Archive,
-                                t("Archive", "归档"),
-                                false,
-                            )
-                            .on_click(move |_, w, cx| {
-                                cx.stop_propagation();
-                                let _ = weak_arch.update(cx, |s, cx| {
-                                    s.click(
-                                        Click::Run(Command::Archive(arch_slug.clone(), true)),
-                                        w,
-                                        cx,
-                                    );
-                                });
-                            }),
-                        );
-                    }
-                    if tab == SessionListTab::Open {
-                        let weak_close = weak.clone();
-                        let close_slug = slug.clone();
-                        actions = actions.child(
-                            action_btn(
-                                SharedString::from(format!("sl-close-{slug}")),
-                                Asset::Close,
-                                t("Close tab", "关闭标签"),
-                                false,
-                            )
-                            .on_click(move |_, w, cx| {
-                                cx.stop_propagation();
-                                let _ = weak_close.update(cx, |s, cx| {
-                                    s.click(Click::CloseSession(close_slug.clone()), w, cx);
-                                });
-                            }),
-                        );
-                    }
-                    if tab == SessionListTab::Archived {
-                        let weak_restore = weak.clone();
-                        let pop_restore = popover.clone();
-                        let restore_slug = slug.clone();
-                        actions = actions.child(
-                            action_btn(
-                                SharedString::from(format!("sl-restore-{slug}")),
-                                Asset::RotateCcw,
-                                t("Reopen", "重新打开"),
-                                false,
-                            )
-                            .on_click(move |_, w, cx| {
-                                cx.stop_propagation();
-                                let _ = pop_restore.update(cx, |state, cx| state.dismiss(w, cx));
-                                let _ = weak_restore.update(cx, |s, cx| {
-                                    s.click(
-                                        Click::Run(Command::Archive(restore_slug.clone(), false)),
-                                        w,
-                                        cx,
-                                    );
-                                });
-                            }),
-                        );
-                    }
-
-                    let weak_del = weak.clone();
-                    let del_slug = slug.clone();
-                    let del_name = name;
-                    actions = actions.child(
-                        action_btn(
-                            SharedString::from(format!("sl-delete-{slug}")),
-                            Asset::Trash,
-                            t("Delete", "删除"),
-                            true,
-                        )
-                        .on_click(move |_, w, cx| {
-                            cx.stop_propagation();
-                            let _ = weak_del.update(cx, |s, cx| {
-                                s.confirm_delete_sessions(
-                                    vec![del_slug.clone()],
-                                    tf!("Delete session \"{del_name}\"?", "删除会话「{del_name}」？"),
-                                    t(
-                                        "This will permanently delete this session and its chat history. This action cannot be undone. The workspace code directory will be kept.",
-                                        "将永久删除该会话及其对话记录，此操作无法撤销。工作区代码目录会保留。",
-                                    )
-                                    .into(),
-                                    w,
-                                    cx,
-                                );
-                            });
-                        }),
-                    );
-
-                    row()
-                        .id(SharedString::from(format!("session-list-item-{slug}")))
-                        .w_full()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(9.))
-                        .bg(row_bg)
-                        .border_1()
-                        .border_color(row_border)
-                        .hover(move |s| s.bg(hover_bg))
-                        .child(main)
-                        .child(actions)
-                }),
-            )
-        };
-
-        col()
-            .w_full()
-            .child(header)
-            .child(div().w_full().px_3().pb_2().child(session_tabs))
-            .child(div().h(px(1.)).bg(surfaces.line))
-            .child(
-                scroll_edges::VerticalScroll::new(body.id("session-list-popover-scroll"))
-                    .max_h(px(max_body_h))
-                    .scrollbar(),
-            )
-    }
-
     pub(super) fn show_session_menu(
         &mut self,
         slug: &str,
-        is_tab: bool,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4382,45 +6854,19 @@ impl Workspace {
         else {
             return;
         };
-        let name = session.name.clone();
-        let can_promote =
-            (session.side_chat || session.helper_for.is_some()) && !session.is_group_member();
-        let session_id = self.chats.session_id(session);
-        let tab_close_targets = if is_tab {
-            self.view
-                .library
-                .session_workspace(slug)
-                .map(|(_, workspace, _)| {
-                    let open_tabs: Vec<&Conversation> = workspace.open_tabs().collect();
-                    let other_slugs: Vec<String> = open_tabs
-                        .iter()
-                        .filter(|s| s.slug != slug)
-                        .map(|s| s.slug.clone())
-                        .collect();
-                    let all_slugs: Vec<String> = open_tabs.iter().map(|s| s.slug.clone()).collect();
-                    let idle_slugs: Vec<String> = open_tabs
-                        .iter()
-                        .filter(|s| is_idle_session_status(self.chats.session_status(s)))
-                        .map(|s| s.slug.clone())
-                        .collect();
-                    (other_slugs, all_slugs, idle_slugs)
-                })
+        let connected = self.connection.is_some();
+        let session_id = if connected {
+            Some(session.slug.clone())
         } else {
-            None
+            self.chats.session_id(session)
         };
+        let writable = self.can_write();
+        let is_pinned = self.ui_state.pinned_sessions.contains(slug);
         cx.stop_propagation();
         let weak = cx.weak_entity();
-        let slug_owned = slug.to_owned();
+        let session = session.clone();
         self.show_menu_at(event.position, window, cx, move |menu| {
-            build_session_menu_items(
-                menu,
-                weak,
-                slug_owned,
-                name,
-                session_id,
-                can_promote,
-                tab_close_targets,
-            )
+            build_session_menu_items(menu, weak, session, session_id, connected, writable, is_pinned)
         })
     }
 
@@ -4622,6 +7068,7 @@ impl Workspace {
                                             false,
                                             cx,
                                         )
+                                        .disabled(busy || !self.can_write())
                                         .accessibility_label(tf!(
                                             "Reopen · {}",
                                             "重新打开 · {}",
@@ -4640,7 +7087,7 @@ impl Workspace {
                                     .ghost()
                                     .small()
                                     .focus_ring(false)
-                                    .disabled(busy || self.tx.is_none())
+                                    .disabled(busy || !self.can_write())
                                     .on_click(cx.listener(move |s, _, w, cx| {
                                         s.confirm_delete_sessions(
                                             vec![del_slug.clone()],
@@ -4729,14 +7176,6 @@ impl Workspace {
             .h(px(modal_h))
             .min_h_0()
             .child(header)
-            .when_some(self.error.as_ref(), |d, e| {
-                d.child(
-                    div()
-                        .px_5()
-                        .pt_3()
-                        .child(error_message("command-error", e, cx)),
-                )
-            })
             .child(body)
     }
 
@@ -4758,7 +7197,10 @@ impl Workspace {
         self.workspace_name
             .update(cx, |input, cx| input.set_value(name, window, cx));
         self.workspace_name.focus_handle(cx).focus(window, cx);
-        if project.is_git() && existing.is_none_or(|workspace| workspace.sessions.is_empty()) {
+        if self.connection.is_none()
+            && project.is_git()
+            && existing.is_none_or(|workspace| workspace.sessions.is_empty())
+        {
             let form = self.form.clone();
             let dir = project.dir.clone();
             let load = cx.background_executor().spawn(async move {
@@ -4926,7 +7368,7 @@ impl Workspace {
                             .disabled(self.is_processing()),
                     ),
             )
-            .when(project.is_git(), |d| {
+            .when(self.connection.is_none() && project.is_git(), |d| {
                 let directory = if let Some(workspace) =
                     existing.filter(|workspace| !workspace.sessions.is_empty())
                 {
@@ -4981,12 +7423,18 @@ impl Workspace {
 fn build_session_menu_items(
     menu: PopupMenu,
     weak: WeakEntity<Workspace>,
-    slug_owned: String,
-    name: String,
+    session: Conversation,
     session_id: Option<String>,
-    can_promote: bool,
-    tab_close_targets: Option<(Vec<String>, Vec<String>, Vec<String>)>,
+    connected: bool,
+    writable: bool,
+    is_pinned: bool,
 ) -> PopupMenu {
+    let is_regular = session.is_regular();
+    let can_promote = !connected
+        && (session.side_chat || session.helper_for.is_some())
+        && !session.is_group_member();
+    let slug_owned = session.slug;
+    let name = session.name;
     let item = |label, icon, action: Click| {
         let weak = weak.clone();
         PopupMenuItem::new(label)
@@ -4999,7 +7447,23 @@ fn build_session_menu_items(
     };
     let slug_details = slug_owned.clone();
     let weak_details = weak.clone();
-    menu.when(can_promote, |menu| {
+    menu.when(is_regular, |menu| {
+        menu.item(item(
+            if is_pinned {
+                t("Unpin session", "取消置顶")
+            } else {
+                t("Pin session", "置顶会话")
+            },
+            if is_pinned {
+                Asset::StarFill
+            } else {
+                Asset::Star
+            },
+            Click::TogglePinSession(slug_owned.clone()),
+        ))
+        .separator()
+    })
+    .when(can_promote, |menu| {
         menu.item(item(
             t("Promote to regular session", "转为常规会话"),
             Asset::ArrowUpRight,
@@ -5007,26 +7471,30 @@ fn build_session_menu_items(
         ))
         .separator()
     })
-    .item(item(
-        t("Rename session", "重命名会话"),
-        Asset::Pencil,
-        Click::Form(Form::RenameSession(slug_owned.clone(), name.clone())),
-    ))
+    .when(!connected, |menu| {
+        menu.item(item(
+            t("Rename session", "重命名会话"),
+            Asset::Pencil,
+            Click::Form(Form::RenameSession(slug_owned.clone(), name.clone())),
+        ))
+    })
     .item(session_view::menu_item(weak.clone(), slug_owned.clone()))
-    .item(item(
-        t("Export Markdown", "导出 Markdown"),
-        Asset::Download,
-        Click::Chat(ChatAction::ExportMarkdown(slug_owned.clone())),
-    ))
-    .item(
-        PopupMenuItem::new(t("Copy session details", "复制会话详情"))
-            .icon(Asset::Copy)
-            .on_click(move |_, _, cx| {
-                let _ = weak_details.update(cx, |workspace, cx| {
-                    workspace.copy_session_details(&slug_details, cx);
-                });
-            }),
-    )
+    .when(!connected, |menu| {
+        menu.item(item(
+            t("Export Markdown", "导出 Markdown"),
+            Asset::Download,
+            Click::Chat(ChatAction::ExportMarkdown(slug_owned.clone())),
+        ))
+        .item(
+            PopupMenuItem::new(t("Copy session details", "复制会话详情"))
+                .icon(Asset::Copy)
+                .on_click(move |_, _, cx| {
+                    let _ = weak_details.update(cx, |workspace, cx| {
+                        workspace.copy_session_details(&slug_details, cx);
+                    });
+                }),
+        )
+    })
     .when_some(session_id, |menu, id| {
         menu.item(
             PopupMenuItem::new(t("Copy session ID", "复制会话 ID"))
@@ -5036,55 +7504,19 @@ fn build_session_menu_items(
                 }),
         )
     })
-    .when_some(
-        tab_close_targets,
-        |menu, (other_slugs, all_slugs, idle_slugs)| {
-            let has_other = !other_slugs.is_empty();
-            let has_all = !all_slugs.is_empty();
-            let has_idle = !idle_slugs.is_empty();
-            menu.separator()
-                .item(item(
-                    t("Close tab", "关闭标签页"),
-                    Asset::X,
-                    Click::CloseSession(slug_owned.clone()),
-                ))
-                .item(
-                    item(
-                        t("Close other tabs", "关闭其他标签页"),
-                        Asset::CopyX,
-                        Click::CloseSessions(other_slugs, Some(slug_owned.clone())),
-                    )
-                    .disabled(!has_other),
-                )
-                .item(
-                    item(
-                        t("Close all tabs", "关闭全部标签页"),
-                        Asset::SquareX,
-                        Click::CloseSessions(all_slugs, None),
-                    )
-                    .disabled(!has_all),
-                )
-                .item(
-                    item(
-                        t("Close idle tabs", "关闭空闲标签页"),
-                        Asset::BrushCleaning,
-                        Click::CloseSessions(idle_slugs, None),
-                    )
-                    .disabled(!has_idle),
-                )
-        },
-    )
-    .separator()
-    .item(item(
-        t("Archive session", "归档会话"),
-        Asset::Archive,
-        Click::Run(Command::Archive(slug_owned.clone(), true)),
-    ))
-    .item(item(
-        t("Delete session", "删除会话"),
-        Asset::Trash,
-        Click::Form(Form::Delete(slug_owned, name)),
-    ))
+    .when(writable, |menu| {
+        menu.separator()
+            .item(item(
+                t("Archive session", "归档会话"),
+                Asset::Archive,
+                Click::Run(Command::Archive(slug_owned.clone(), true)),
+            ))
+            .item(item(
+                t("Delete session", "删除会话"),
+                Asset::Trash,
+                Click::Form(Form::Delete(slug_owned, name)),
+            ))
+    })
 }
 
 fn strip_bot_run_prefix(session_name: &str, bot_name: &str) -> String {
@@ -5103,8 +7535,9 @@ fn strip_bot_run_prefix(session_name: &str, bot_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        SessionStatus, WorkspaceStatusGroup, compute_tab_max_width, is_idle_session_status,
-        projects_nav_status, shows_session_status_icon, status_group, strip_bot_run_prefix,
+        SessionStatus, WORKSPACE_THREADS_DEFAULT_LIMIT, WorkspaceStatusGroup, WorkspaceThreadMeta,
+        is_idle_session_status, plan_workspace_threads, projects_nav_status,
+        shows_session_status_icon, status_group, strip_bot_run_prefix, thread_attention_rank,
         workspace_status_sessions,
     };
 
@@ -5246,11 +7679,57 @@ mod tests {
     }
 
     #[test]
-    fn tab_widths_adapt_to_narrow_viewports() {
-        assert_eq!(compute_tab_max_width(400.0), 196.0);
-        assert_eq!(compute_tab_max_width(120.0), 120.0);
-        assert_eq!(compute_tab_max_width(40.0), 80.0);
-        assert_eq!(compute_tab_max_width(0.0), 196.0);
+    fn plan_workspace_threads_sorts_pins_running_and_caps_with_active() {
+        use chrono::{Local, TimeZone};
+        let ts = |min: u32| Local.with_ymd_and_hms(2027, 1, 1, 10, min, 0).single();
+        let meta = |is_pinned, is_legacy_closed, status, min: Option<u32>, order_rank, is_active| {
+            WorkspaceThreadMeta {
+                is_pinned,
+                is_legacy_closed,
+                attention_rank: thread_attention_rank(status),
+                activity: min.and_then(ts),
+                order_rank,
+                is_active,
+            }
+        };
+        let items = vec![
+            // 0: oldest idle
+            meta(false, false, Some(SessionStatus::Ready), Some(1), 0, false),
+            // 1: active idle (should survive cap even though older than 6th)
+            meta(false, false, Some(SessionStatus::Ready), Some(2), 1, true),
+            // 2: legacy closed (must sink to bottom even if pinned/running)
+            meta(true, true, Some(SessionStatus::Running), Some(59), 99, false),
+            // 3: newest idle
+            meta(false, false, Some(SessionStatus::Ready), Some(30), 3, false),
+            // 4: unread with newer timestamp than idle 3 (ranks via timestamp, not boosted above)
+            meta(false, false, Some(SessionStatus::Unread), Some(35), 4, false),
+            // 5: idle newer than 4 (tests unread doesn't jump ahead of newer idle)
+            meta(false, false, Some(SessionStatus::Ready), Some(40), 5, false),
+            // 6: running (beats normal timestamps)
+            meta(false, false, Some(SessionStatus::Running), Some(5), 6, false),
+            // 7: pinned idle (beats unpinned running)
+            meta(true, false, Some(SessionStatus::Ready), Some(3), 7, false),
+            // 8: approval (highest attention among unpinned)
+            meta(false, false, Some(SessionStatus::Approval), Some(4), 8, false),
+        ];
+
+        // Full expanded ordering: pinned -> approval -> running -> timestamps (40,35,30,2,1) -> legacy closed.
+        let (all, hidden) =
+            plan_workspace_threads(&items, true, false, WORKSPACE_THREADS_DEFAULT_LIMIT);
+        assert_eq!(hidden, 0);
+        assert_eq!(all, vec![7, 8, 6, 5, 4, 3, 1, 0, 2]);
+
+        // Default capped view (limit = 6): first 5 + active item (1) preserved at slot 6.
+        let (capped, hidden) =
+            plan_workspace_threads(&items, false, false, WORKSPACE_THREADS_DEFAULT_LIMIT);
+        assert_eq!(hidden, 3);
+        assert_eq!(capped, vec![7, 8, 6, 5, 4, 1]);
+
+        // Searching bypasses the cap.
+        let (search_res, hidden) =
+            plan_workspace_threads(&items, false, true, WORKSPACE_THREADS_DEFAULT_LIMIT);
+        assert_eq!(hidden, 0);
+        assert_eq!(search_res, vec![7, 8, 6, 5, 4, 3, 1, 0, 2]);
     }
 
     #[gpui::test]
@@ -5638,5 +8117,70 @@ mod tests {
         });
         draw_settle(cx);
         assert_eq!(view.read_with(cx, |this, _| this.visible_limit), 55);
+    }
+
+    #[test]
+    fn allocate_sidebar_section_heights_enforces_equal_caps_and_redistributes_surplus() {
+        use super::{SidebarSectionSpec, allocate_sidebar_section_heights};
+
+        let sec = |collapsed: bool, natural_height: f32| SidebarSectionSpec {
+            collapsed,
+            header_height: 28.0,
+            natural_height,
+        };
+
+        // All 3 expanded & overflowing: each capped at exact 1/3.
+        assert_eq!(
+            allocate_sidebar_section_heights(
+                &[sec(false, 400.0), sec(false, 500.0), sec(false, 600.0)],
+                750.0,
+            ),
+            vec![250.0, 250.0, 250.0]
+        );
+
+        // Bots under-full (78px < 250px): surplus (172px) splits equally across the other 2.
+        assert_eq!(
+            allocate_sidebar_section_heights(
+                &[sec(false, 78.0), sec(false, 500.0), sec(false, 600.0)],
+                750.0,
+            ),
+            vec![78.0, 336.0, 336.0]
+        );
+
+        // Cascading surplus: Bots takes 78px, 对话 takes 300px (< 336px), 项目 gets remainder 372px.
+        assert_eq!(
+            allocate_sidebar_section_heights(
+                &[sec(false, 78.0), sec(false, 300.0), sec(false, 600.0)],
+                750.0,
+            ),
+            vec![78.0, 300.0, 372.0]
+        );
+
+        // 1 collapsed (Bots = 28px): remaining 2 split 1/2 each (361px).
+        assert_eq!(
+            allocate_sidebar_section_heights(
+                &[sec(true, 400.0), sec(false, 500.0), sec(false, 600.0)],
+                750.0,
+            ),
+            vec![28.0, 361.0, 361.0]
+        );
+
+        // 2 collapsed: remaining 1 gets all remaining height (694px).
+        assert_eq!(
+            allocate_sidebar_section_heights(
+                &[sec(true, 400.0), sec(true, 500.0), sec(false, 900.0)],
+                750.0,
+            ),
+            vec![28.0, 28.0, 694.0]
+        );
+
+        // All 3 collapsed: each takes only its header height.
+        assert_eq!(
+            allocate_sidebar_section_heights(
+                &[sec(true, 400.0), sec(true, 500.0), sec(true, 600.0)],
+                750.0,
+            ),
+            vec![28.0, 28.0, 28.0]
+        );
     }
 }

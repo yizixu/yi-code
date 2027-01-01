@@ -1,9 +1,9 @@
 use super::*;
 use crate::{
-    session_config::{Config, DefaultConfigStep, default_steps},
+    session_config::{Config, DefaultConfigStep, default_steps_for_member},
     session_messages::{RawMessage, format_recent_messages},
     session_settings::{ChatDefaults, ProviderPreferences},
-    store::{Bot, PermissionMode},
+    store::{Bot, GroupMember, PermissionMode},
 };
 use agent_client_protocol::v1::schema::{
     SessionConfigOption, SessionConfigOptionCategory as Category, SessionUpdate,
@@ -142,6 +142,7 @@ impl Chat {
         }
     }
 
+    #[cfg(test)]
     pub fn new(
         core: Session,
         task: &Conversation,
@@ -149,14 +150,26 @@ impl Chat {
         bot: Option<&Bot>,
         rejoining: bool,
     ) -> Self {
+        Self::new_with_member(core, task, defaults, bot, None, rejoining)
+    }
+
+    pub fn new_with_member(
+        core: Session,
+        task: &Conversation,
+        defaults: &ChatDefaults,
+        bot: Option<&Bot>,
+        member: Option<&GroupMember>,
+        rejoining: bool,
+    ) -> Self {
         let group_bot = task.is_group_member() && bot.is_some();
+        let member_override = member.is_some_and(GroupMember::has_config_override);
         let mode = if group_bot || rejoining {
             None
         } else {
             task.permission_mode.clone()
         };
-        let steps = if !rejoining && (task.acp.is_none() || group_bot) {
-            default_steps(task.agent, defaults, bot, mode.is_some())
+        let steps = if !rejoining && (task.acp.is_none() || group_bot || member_override) {
+            default_steps_for_member(task.agent, defaults, bot, member, mode.is_some())
         } else {
             VecDeque::new()
         };

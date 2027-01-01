@@ -32,6 +32,7 @@ impl Host {
             Command::Bot { action } => self.bot(action, sender.as_deref()),
             Command::Memory { action } => self.memory(action, sender.as_deref()),
             Command::Schedule { action } => self.schedule(action, sender.as_deref()),
+            Command::Flow { action } => self.flow(action, sender.as_deref()),
             Command::Group {
                 action:
                     cli::Group::Member {
@@ -143,6 +144,107 @@ impl Host {
             )))),
         };
         let _ = reply.send(result);
+    }
+
+    fn flow(&self, action: cli::Flow, sender: Option<&str>) -> Result<Value> {
+        use crate::flowchart;
+        let workspace_filter = match &action {
+            cli::Flow::Read { workspace, .. }
+            | cli::Flow::Write { workspace, .. }
+            | cli::Flow::Select { workspace, .. }
+            | cli::Flow::Delete { workspace, .. }
+            | cli::Flow::Baseline { workspace } => workspace.as_deref(),
+        };
+        let (workspace_id, dir) =
+            flowchart::resolve_flow_workspace(&self.store.library, workspace_filter, sender)?;
+        let dir_store = flowchart::flowcharts_dir(&self.dir);
+        let filename = flowchart::flowchart_file_name(&dir);
+        let path = dir_store.join(&filename);
+        let mut value = match action {
+            cli::Flow::Read {
+                page, changes_only, ..
+            } => {
+                let doc = flowchart::Document::load(&path)?;
+                flowchart::Document::snapshot_json(
+                    doc.as_ref().map(|d| (d, false)),
+                    &workspace_id,
+                    page.as_deref(),
+                    changes_only,
+                )?
+            }
+            cli::Flow::Write {
+                name,
+                source,
+                text,
+                replace,
+                ..
+            } => {
+                let raw = text.unwrap_or_default();
+                let pages = flowchart::parse_flow_input(&raw, name.as_deref(), source.as_deref())?;
+                let mut doc =
+                    flowchart::Document::load(&path)?.unwrap_or_else(|| flowchart::Document {
+                        pages: Vec::new(),
+                        active: 0,
+                        baseline_pages: Vec::new(),
+                    });
+                doc.apply_write(false, pages, replace);
+                doc.save(&dir_store, &filename)?;
+                flowchart::Document::snapshot_json(Some((&doc, false)), &workspace_id, None, false)?
+            }
+            cli::Flow::Select { page, .. } => {
+                let mut doc = flowchart::Document::load(&path)?.context(t(
+                    "No saved flowchart for this workspace",
+                    "当前工作区暂无已保存的流程图",
+                ))?;
+                if let Some(target) = page.as_deref() {
+                    doc.select_page(target)?;
+                    doc.save(&dir_store, &filename)?;
+                }
+                flowchart::Document::snapshot_json(Some((&doc, false)), &workspace_id, None, false)?
+            }
+            cli::Flow::Delete { page, all, .. } => {
+                let Some(mut doc) = flowchart::Document::load(&path)? else {
+                    return Ok(json!({
+                        "workspace_id": workspace_id,
+                        "deleted": false,
+                        "remaining": 0,
+                        "panel_opened": false,
+                    }));
+                };
+                let remaining = doc.delete_page(page.as_deref(), all)?;
+                if remaining {
+                    doc.save(&dir_store, &filename)?;
+                    json!({
+                        "workspace_id": workspace_id,
+                        "deleted": true,
+                        "remaining": doc.pages.len(),
+                        "active_page": doc.page().name,
+                        "panel_opened": false,
+                    })
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                    json!({
+                        "workspace_id": workspace_id,
+                        "deleted": true,
+                        "remaining": 0,
+                        "panel_opened": false,
+                    })
+                }
+            }
+            cli::Flow::Baseline { .. } => {
+                let mut doc = flowchart::Document::load(&path)?.context(t(
+                    "No saved flowchart for this workspace",
+                    "当前工作区暂无已保存的流程图",
+                ))?;
+                doc.accept_baseline();
+                doc.save(&dir_store, &filename)?;
+                flowchart::Document::snapshot_json(Some((&doc, false)), &workspace_id, None, false)?
+            }
+        };
+        if let Some(obj) = value.as_object_mut() {
+            obj.entry("panel_opened").or_insert(json!(false));
+        }
+        Ok(value)
     }
 
     fn script(&mut self, action: cli::Script, sender: Option<&str>) -> Result<Value> {

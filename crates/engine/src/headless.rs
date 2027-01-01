@@ -286,11 +286,12 @@ impl Host {
                 .context(t("Session is not connected", "会话未连接"))?
                 .id;
             let key = slug.to_owned();
-            let mut chat = Chat::new(
+            let mut chat = Chat::new_with_member(
                 core,
                 task,
                 &self.settings.chat_defaults,
                 task.bot_id.and_then(|id| self.store.library.global_bot(id)),
+                self.store.library.group_member(slug),
                 resume.is_some(),
             );
             if let Some(previous) = self.chats.remove(slug) {

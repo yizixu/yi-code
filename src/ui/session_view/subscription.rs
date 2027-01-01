@@ -4,8 +4,8 @@ use serde::de::DeserializeOwned;
 pub(super) const RETRY_DELAY: Duration = Duration::from_secs(1);
 pub(super) const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
 
-pub(super) struct SessionUpdated {
-    pub(super) refresh_list: bool,
+pub(in crate::ui) struct SessionUpdated {
+    pub refresh_list: bool,
 }
 
 impl EventEmitter<SessionUpdated> for SessionView {}
@@ -79,10 +79,10 @@ pub(super) fn subscribe<V: 'static, T: DeserializeOwned + Send + 'static>(
 }
 
 impl SessionView {
-    pub(super) fn stop_watching(&mut self) {
+    pub(in crate::ui) fn stop_watching(&mut self) {
         self.subscription = None;
         self.connected = false;
-        self.history = None;
+        self.history = Default::default();
         self.cancel_config_load();
     }
 
@@ -100,9 +100,9 @@ impl SessionView {
                     view.connected = false;
                     view.cancel_config_load();
                     view.watch_error = Some(error);
-                    if changed {
-                        cx.emit(SessionUpdated { refresh_list: true });
-                    }
+                    cx.emit(SessionUpdated {
+                        refresh_list: changed,
+                    });
                     cx.notify();
                 }
             },
@@ -114,9 +114,6 @@ impl SessionView {
     fn apply_snapshot(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         let reconnected = !self.connected;
         let refresh_list = self.watch_error.is_some() || self.session_key() != &snapshot.session_id;
-        let sidebar_changed = reconnected
-            || self.snapshot.unread != snapshot.unread
-            || self.snapshot.name != snapshot.name;
         let refresh_config =
             reconnected || self.snapshot.config_revision != snapshot.config_revision;
         self.connected = true;
@@ -132,10 +129,12 @@ impl SessionView {
             self.read_requested = false;
             self.read_error = None;
         }
-        self.sync_messages(&snapshot);
+        if !self.workbench {
+            self.sync_messages(&snapshot);
+        }
         #[cfg(feature = "acp-smoke")]
         {
-            let prefix = if self.composer.is_some() {
+            let prefix = if self.workbench {
                 t("Main Chat · ", "主聊天 · ")
             } else {
                 ""
@@ -144,21 +143,20 @@ impl SessionView {
             window.set_window_title(&window_title(&self.client, &title));
         }
         let next = snapshot.questions.first();
-        if self.question.as_ref().map(|card| card.token) != next.map(|q| q.id) {
+        if !self.workbench && self.question.as_ref().map(|card| card.token) != next.map(|q| q.id) {
             self.question =
                 next.map(|q| QuestionCard::new(q.id, Arc::new(q.question.clone()), window, cx));
         }
         self.snapshot = snapshot;
-        if self.composer.is_some() && refresh_config {
+        self.restore_history(window, cx);
+        if self.workbench && refresh_config {
             self.load_config(cx);
         }
-        if sidebar_changed || refresh_list {
-            cx.emit(SessionUpdated { refresh_list });
-        }
+        cx.emit(SessionUpdated { refresh_list });
         cx.notify();
     }
 
-    pub(super) fn can_mark_read(&self, window: &Window) -> bool {
+    pub(in crate::ui) fn can_mark_read(&self, window: &Window) -> bool {
         self.can_write()
             && self.snapshot.unread
             && !self.busy
@@ -167,7 +165,7 @@ impl SessionView {
             && window.is_visible()
     }
 
-    pub(super) fn mark_read(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn mark_read(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.read_requested || !self.can_mark_read(window) {
             return;
         }
@@ -198,6 +196,9 @@ impl SessionView {
                         "Failed to mark as read: {error:#}",
                         "标记已读失败：{error:#}"
                     ));
+                    cx.emit(SessionUpdated {
+                        refresh_list: false,
+                    });
                 }
                 cx.notify();
             });

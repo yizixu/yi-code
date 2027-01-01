@@ -749,19 +749,7 @@ impl Workspace {
         let display_label = if state.is_busy() {
             t("Switching…", "切换中…").to_owned()
         } else {
-            active_email.clone()
-        };
-        let tip = if state.is_busy() {
-            t(
-                "Switching Antigravity account…",
-                "正在切换 Antigravity 账号…",
-            )
-            .to_owned()
-        } else {
-            tf!(
-                "{active_email} · {count} saved accounts · Click to switch",
-                "{active_email} · 已保存 {count} 个账号 · 点击切换"
-            )
+            active_email
         };
 
         Some(
@@ -775,7 +763,6 @@ impl Workspace {
                     .rounded(px(6.))
                     .dropdown_caret(true)
                     .disabled(busy)
-                    .tooltip(tip)
                     .accessibility_label(tf!(
                         "Switch Antigravity account ({count} saved)",
                         "切换 Antigravity 账号（已保存 {count} 个）"

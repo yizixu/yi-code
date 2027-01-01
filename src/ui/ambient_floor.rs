@@ -47,15 +47,18 @@ struct FloorCache {
     rendered: Option<RenderedParams>,
     last_tick: Option<Instant>,
     time: FloorTime,
+    smoothed_energy: f32,
+    smoothed_pace: f32,
+    initialized: bool,
 }
 
 impl FloorCache {
-    fn frame_delay(&self, now: Instant, energy: f32) -> Duration {
+    fn frame_delay(&self, now: Instant, energy: f32, pace: f32) -> Duration {
         let Some(last) = self.last_tick else {
             return Duration::ZERO;
         };
         let interval = if energy > 0.001 {
-            Duration::from_millis(42)
+            Duration::from_millis(lerp(46.0, 34.0, pace.clamp(0., 1.)).round() as u64)
         } else {
             Duration::from_millis(100)
         };
@@ -63,19 +66,70 @@ impl FloorCache {
     }
 }
 
+/// Maps live generation throughput (`tokens/s`) onto a perceptually balanced
+/// pace factor in `[0.0, 1.0]`.
+///
+/// Uses a logarithmic response (`knee = 18 tok/s`, saturating near `180 tok/s`)
+/// so slow reasoning (`10–25 tok/s`), standard streaming (`40–80 tok/s`), and
+/// high-speed bursts (`120–180+ tok/s`) remain visually distinct.
+pub(super) fn tokens_per_sec_to_pace(tokens_per_sec: f32) -> f32 {
+    if !tokens_per_sec.is_finite() || tokens_per_sec <= 0.0 {
+        return 0.0;
+    }
+    const KNEE: f32 = 18.0;
+    const MAX_TPS: f32 = 180.0;
+    ((1.0 + tokens_per_sec / KNEE).ln() / (1.0 + MAX_TPS / KNEE).ln()).clamp(0.0, 1.0)
+}
+
+/// Resolves target `(energy, pace)` for the ambient floor from turn state and
+/// live `tokens/s`.
+///
+/// - Idle: `(0.0, 0.0)` calm haze.
+/// - Running with `0 tok/s` (thinking silently / running tools): `(0.34, 0.0)`
+///   quiet alive standby glow.
+/// - Active streaming: swells smoothly up to `(1.0, 1.0)` as `tokens/s` rises.
+pub(super) fn floor_drive(running: bool, tokens_per_sec: f32) -> (f32, f32) {
+    if !running {
+        return (0.0, 0.0);
+    }
+    let pace = tokens_per_sec_to_pace(tokens_per_sec);
+    (0.34 + 0.66 * pace, pace)
+}
+
+#[inline]
+fn smooth_towards(current: f32, target: f32, dt: f32, rise_tau: f32, fall_tau: f32) -> f32 {
+    let tau = if target > current { rise_tau } else { fall_tau };
+    let alpha = 1.0 - (-dt / tau.max(0.001)).exp();
+    let next = current + (target - current) * alpha;
+    if (target - next).abs() < 0.0005 {
+        target
+    } else {
+        next
+    }
+}
+
 /// Integrate the extra speed while running. Multiplying total uptime by the
-/// current energy would make a transition jump further the longer the app ran.
+/// current energy or token pace would make transitions jump further the longer
+/// the app ran.
 #[derive(Clone, Copy, Default)]
 struct FloorTime {
     elapsed: f64,
     energized: f64,
+    pace_energized: f64,
+    wave_run: f64,
+    breath_run: f64,
 }
 
 impl FloorTime {
-    fn advance(&mut self, delta: Duration, energy: f32) {
+    fn advance(&mut self, delta: Duration, energy: f32, pace: f32) {
         let seconds = delta.as_secs_f64();
+        let e = f64::from(energy.clamp(0., 1.));
+        let p = f64::from(pace.clamp(0., 1.));
         self.elapsed += seconds;
-        self.energized += seconds * f64::from(energy);
+        self.energized += seconds * e;
+        self.pace_energized += seconds * e * p;
+        self.wave_run += seconds * (0.68 + 1.12 * p);
+        self.breath_run += seconds * (0.62 + 0.66 * p);
     }
 }
 
@@ -98,14 +152,16 @@ impl ThemeKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RenderedParams {
     energy_q: u16,
+    pace_q: u16,
     sink_q: u16,
     aspect_q: u16,
 }
 
 impl RenderedParams {
-    fn new(energy: f32, sink: f32, aspect: f32) -> Self {
+    fn new(energy: f32, pace: f32, sink: f32, aspect: f32) -> Self {
         Self {
             energy_q: (energy.clamp(0., 1.) * 200.).round() as u16,
+            pace_q: (pace.clamp(0., 1.) * 200.).round() as u16,
             sink_q: (sink.clamp(0., 1.) * 200.).round() as u16,
             aspect_q: (aspect.clamp(1.6, 8.0) * 4.).round() as u16,
         }
@@ -166,12 +222,14 @@ pub(super) fn ambient_floor(
     viewport_h: f32,
     accent: Hsla,
     energy: f32,
+    pace: f32,
     dark: bool,
     animate: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let energy = energy.clamp(0., 1.);
+    let pace = pace.clamp(0., 1.);
     let cache = local_view(id, window, cx, |window, cx: &mut Context<FloorCache>| {
         cx.observe_window_visibility(window, |state, visibility, _, cx| {
             state.pending = None;
@@ -208,6 +266,7 @@ pub(super) fn ambient_floor(
                     cache,
                     accent,
                     energy,
+                    pace,
                     dark,
                     animate,
                     layout.sink,
@@ -216,10 +275,12 @@ pub(super) fn ambient_floor(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn floor_canvas(
     cache: Entity<FloorCache>,
     accent: Hsla,
     energy: f32,
+    pace: f32,
     dark: bool,
     animate: bool,
     sink: f32,
@@ -228,7 +289,7 @@ fn floor_canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| {
             paint_floor(
-                bounds, &cache, accent, energy, dark, animate, sink, window, cx,
+                bounds, &cache, accent, energy, pace, dark, animate, sink, window, cx,
             );
         },
     )
@@ -241,6 +302,7 @@ fn paint_floor(
     cache: &Entity<FloorCache>,
     accent: Hsla,
     energy: f32,
+    pace: f32,
     dark: bool,
     animate: bool,
     sink: f32,
@@ -253,15 +315,22 @@ fn paint_floor(
         return;
     }
 
+    let energy = energy.clamp(0., 1.);
+    let pace = pace.clamp(0., 1.);
     let sink = sink.clamp(0., 1.);
     let aspect = (w_px / h_px.max(1.)).clamp(1.6, 8.0);
     let theme_key = ThemeKey::new(dark, accent);
-    let params = RenderedParams::new(energy, sink, aspect);
+    let target_params = RenderedParams::new(energy, pace, sink, aspect);
     let image = cache.update(cx, |state, cx| {
         if !window.is_visible() {
             state.pending = None;
             state.last_tick = None;
             return state.image.clone();
+        }
+        if !state.initialized || !animate {
+            state.smoothed_energy = energy;
+            state.smoothed_pace = pace;
+            state.initialized = true;
         }
         if !animate {
             state.last_tick = None;
@@ -274,28 +343,39 @@ fn paint_floor(
                 let _ = window.drop_image(old);
             }
         }
-        if state.pending.is_none() && (animate || state.rendered != Some(params)) {
+        if state.pending.is_none() && (animate || state.rendered != Some(target_params)) {
             // Pace texture generation independently of input, scrolling and display refresh.
-            let delay = state.frame_delay(cx.background_executor().now(), energy);
+            let active_energy = state.smoothed_energy.max(energy);
+            let active_pace = state.smoothed_pace.max(pace);
+            let delay = state.frame_delay(cx.background_executor().now(), active_energy, active_pace);
             let previous = state.last_tick;
             let mut time = state.time;
+            let mut cur_energy = state.smoothed_energy;
+            let mut cur_pace = state.smoothed_pace;
             state.pending = Some(cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(delay).await;
                 let now = cx.background_executor().now();
                 if let Some(previous) = previous {
-                    time.advance(now - previous, energy);
+                    let delta = now.saturating_duration_since(previous);
+                    let dt = delta.as_secs_f32();
+                    cur_energy = smooth_towards(cur_energy, energy, dt, 0.28, 0.65);
+                    cur_pace = smooth_towards(cur_pace, pace, dt, 0.24, 0.55);
+                    time.advance(delta, cur_energy, cur_pace);
                 }
+                let rendered_params = RenderedParams::new(cur_energy, cur_pace, sink, aspect);
                 let image = cx
                     .background_executor()
                     .spawn(async move {
-                        render_floor_image(w_px, h_px, accent, energy, dark, sink, time)
+                        render_floor_image(w_px, h_px, accent, cur_energy, cur_pace, dark, sink, time)
                     })
                     .await;
                 let _ = this.update_in(cx, |state, window, cx| {
                     state.pending = None;
-                    state.rendered = Some(params);
+                    state.rendered = Some(rendered_params);
                     state.last_tick = animate.then_some(now);
                     state.time = time;
+                    state.smoothed_energy = cur_energy;
+                    state.smoothed_pace = cur_pace;
                     if let Some(old) = state.image.replace(image) {
                         let _ = window.drop_image(old);
                     }
@@ -438,18 +518,20 @@ impl OpticalPalette {
 }
 
 /// Rasterizes the optical horizon ground into a straight-alpha BGRA8 `RenderImage`.
+#[allow(clippy::too_many_arguments)]
 fn render_floor_image(
     logical_w: f32,
     logical_h: f32,
     accent: Hsla,
     energy: f32,
+    pace: f32,
     dark: bool,
     sink: f32,
     time: FloorTime,
 ) -> Arc<RenderImage> {
     let (w, h) = (FIXED_BUF_W, FIXED_BUF_H);
     let pal = OpticalPalette::from_accent(accent, dark);
-    let bgra = rasterize_floor_bgra(w, h, logical_w, logical_h, pal, energy, sink, time);
+    let bgra = rasterize_floor_bgra(w, h, logical_w, logical_h, pal, energy, pace, sink, time);
     let buffer = RgbaImage::from_raw(w, h, bgra).expect("valid floor BGRA buffer");
     Arc::new(RenderImage::new([Frame::new(buffer)]))
 }
@@ -475,43 +557,55 @@ fn rasterize_floor_bgra(
     logical_h: f32,
     pal: OpticalPalette,
     energy: f32,
+    pace: f32,
     sink: f32,
     time: FloorTime,
 ) -> Vec<u8> {
     let t = time.elapsed as f32;
     let energized = time.energized as f32;
+    let pace_energized = time.pace_energized as f32;
+    let breath_t = time.breath_run as f32;
+    let run_t = time.wave_run as f32;
     let wu = w as usize;
     let hu = h as usize;
     let inv_w = 1. / w as f32;
     let inv_h = 1. / h as f32;
     let energy = energy.clamp(0., 1.);
+    let pace = pace.clamp(0., 1.);
     let sink = sink.clamp(0., 1.);
     let dark = pal.dark;
 
     // Organic breathing curves:
     // - At rest: slow, barely-perceptible ~7s breathing.
-    // - Running: deep, living multi-harmonic inhale/exhale (~2.8s + ~4.7s)
-    //   that swells both the floor's reach, luminance, and turbulent waves.
+    // - Running: deep, living multi-harmonic inhale/exhale whose tempo and
+    //   swell depth scale smoothly with live `tokens/s` (`pace`).
     let idle_breath = 0.5 + 0.5 * (t * 0.92).sin();
-    let b1 = 0.5 + 0.5 * (t * 2.25).sin();
-    let b2 = 0.5 + 0.5 * (t * 1.34 + 1.15).sin();
+    let b1 = 0.5 + 0.5 * (breath_t * 2.25).sin();
+    let b2 = 0.5 + 0.5 * (breath_t * 1.34 + 1.15).sin();
     let run_breath = (0.68 * b1 + 0.32 * b2).powf(1.20);
-    let breath_presence = lerp(0.93 + 0.14 * idle_breath, 0.64 + 0.74 * run_breath, energy);
-    let breath_reach = lerp(
-        0.02 * (idle_breath - 0.5),
-        0.18 * (run_breath - 0.30),
+    let breath_presence = lerp(
+        0.93 + 0.14 * idle_breath,
+        lerp(0.76 + 0.48 * run_breath, 0.62 + 0.78 * run_breath, pace),
         energy,
     );
-    let breath_wave = lerp(1.0, 0.72 + 0.56 * run_breath, energy);
+    let breath_reach = lerp(
+        0.02 * (idle_breath - 0.5),
+        (0.12 + 0.10 * pace) * (run_breath - 0.30),
+        energy,
+    );
+    let breath_wave = lerp(
+        1.0,
+        lerp(0.84 + 0.32 * run_breath, 0.70 + 0.62 * run_breath, pace),
+        energy,
+    );
 
     // 1. Precompute per-column organic wave silhouette & random running swells.
     //    At rest: calm, gentle, shallow drift.
-    //    Running: strong, irregular FBM turbulence + wandering energy gusts.
+    //    Running: multi-scale FBM turbulence + wandering energy gusts driven by `pace`.
     let cw = wu.div_ceil(CLOUD_STEP) + 2;
     let ch = hu.div_ceil(CLOUD_STEP) + 2;
     let mut cols = vec![ColumnWave::default(); wu];
     let calm_t = t * 0.40;
-    let run_t = t * 1.25;
     for (x, slot) in cols.iter_mut().enumerate() {
         let uv_x = (x as f32 + 0.5) * inv_w;
         let dx = (uv_x - 0.5).abs();
@@ -532,10 +626,11 @@ fn rasterize_floor_bgra(
             let n_mid = fbm3(uv_x * 7.4 - run_t * 0.70, run_t * 0.54 + 4.3) - 0.5;
             let n_gust = fbm3(uv_x * 2.0 - run_t * 0.30, run_t * 0.46 + 11.7);
             let chop = (uv_x * 10.6 - run_t * 1.85).sin() * (uv_x * 6.3 + run_t * 1.38 + 0.8).sin();
-            let g_env = (0.38 + 1.12 * smoothstep(0.22, 0.82, n_gust)) * breath_wave;
-            let turb_val = (n_big * 1.35 + n_mid * 0.68 + chop * 0.24) * g_env;
+            let pace_gain = 0.72 + 0.52 * pace;
+            let g_env = (0.38 + 1.12 * smoothstep(0.22, 0.82, n_gust)) * breath_wave * pace_gain;
+            let turb_val = (n_big * 1.35 + n_mid * 0.68 + chop * (0.18 + 0.14 * pace)) * g_env;
             let jut_run = jut_calm * 1.2 + turb_val * 0.92;
-            let cu_run = (cu_calm + (0.30 + 0.58 * n_big + 0.26 * chop) * g_env).clamp(0.15, 1.55);
+            let cu_run = (cu_calm + (0.28 + 0.58 * n_big + 0.26 * chop) * g_env).clamp(0.15, 1.65);
             (
                 lerp(cu_calm, cu_run, energy),
                 lerp(jut_calm, jut_run, energy),
@@ -563,7 +658,7 @@ fn rasterize_floor_bgra(
     let mut cloud_n = vec![0_f32; cw * ch];
     let mut prism_n = vec![0_f32; cw * ch];
     let aspect = (logical_w / logical_h.max(1.)).clamp(1.6, 8.0);
-    let flow_t = t * 0.14 + 0.26 * energized;
+    let flow_t = t * 0.14 + 0.20 * energized + 0.30 * pace_energized;
     for gy in 0..ch {
         let uv_y = (1. - (gy * CLOUD_STEP) as f32 * inv_h).clamp(0., 1.);
         let py = (uv_y - 0.5) * 0.62;
@@ -593,21 +688,21 @@ fn rasterize_floor_bgra(
     let denom = 2.0 - sink;
     let ellipse_cy_uv = 0.96 * (1.0 - sink) / denom;
     let ellipse_ry_uv = 0.92 / denom;
-    let dome_ry = (0.48 + 0.28 * energy + breath_reach * 0.85).clamp(0.30, 0.84);
-    let stretch = 0.44 + 0.52 * energy;
+    let dome_ry = (0.48 + 0.22 * energy + 0.14 * pace * energy + breath_reach * 0.85).clamp(0.30, 0.88);
+    let stretch = 0.44 + 0.34 * energy + 0.26 * pace * energy;
     let presence_base = if dark {
-        0.46 + 0.52 * energy
+        0.46 + 0.36 * energy + 0.18 * pace * energy
     } else {
-        0.34 + 0.36 * energy
+        0.34 + 0.24 * energy + 0.14 * pace * energy
     };
     let presence =
         presence_base * breath_presence * lerp(1.0, if dark { 1.10 } else { 1.32 }, ellipse_weight);
     let e_prism = if dark {
-        0.34 + 0.52 * energy
+        0.34 + 0.34 * energy + 0.20 * pace * energy
     } else {
-        0.32 + 0.44 * energy
+        0.32 + 0.28 * energy + 0.18 * pace * energy
     };
-    let breath_bloom = 1. + 0.34 * (run_breath - 0.35) * energy;
+    let breath_bloom = 1. + (0.24 + 0.14 * pace) * (run_breath - 0.35) * energy;
     let dp_ox = (t * 1.7).fract() * 37.;
     let dp_oy = (t * 1.7).fract() * 19.;
 
@@ -731,7 +826,8 @@ fn rasterize_floor_bgra(
 
             // Optical base + prismatic dispersion colors (Obsidian Prism recipe).
             let base_phase = col.x_q * 0.80 + t * 0.09 + 0.16 * pn;
-            let prism_phase = col.x_q * 0.90 - (t * 0.09 + 0.08 * energized)
+            let prism_phase = col.x_q * 0.90
+                - (t * 0.09 + 0.07 * energized + 0.12 * pace_energized)
                 + 0.28 * pn
                 + 0.08 * uv_y * floor_weight
                 + 0.10 * col.jut * floor_weight;
@@ -923,9 +1019,9 @@ mod tests {
     use super::*;
     use ::core::prelude::v1::test;
 
-    fn sample_time(seconds: f32, energy: f32) -> FloorTime {
+    fn sample_time(seconds: f32, energy: f32, pace: f32) -> FloorTime {
         let mut time = FloorTime::default();
-        time.advance(Duration::from_secs_f32(seconds), energy);
+        time.advance(Duration::from_secs_f32(seconds), energy, pace);
         time
     }
 
@@ -934,6 +1030,7 @@ mod tests {
         struct FloorView {
             cache: Entity<FloorCache>,
             energy: f32,
+            pace: f32,
         }
         impl Render for FloorView {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -941,6 +1038,7 @@ mod tests {
                     self.cache.clone(),
                     hsla(0.6, 0.7, 0.5, 1.),
                     self.energy,
+                    self.pace,
                     true,
                     true,
                     1.,
@@ -948,10 +1046,11 @@ mod tests {
             }
         }
 
-        for (energy, interval) in [(0., 100), (1., 42)] {
+        for (energy, pace, interval) in [(0., 0., 100), (1., 0.5, 42)] {
             let window = cx.open_window(size(px(480.), px(200.)), |_, cx| FloorView {
                 cache: cx.new(|_| FloorCache::default()),
                 energy,
+                pace,
             });
             cx.run_until_parked();
             let image_id = |cx: &gpui::TestAppContext| {
@@ -977,11 +1076,120 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn changing_energy_only_advances_waves_by_the_frame_delta() {
-        let mut time = sample_time(3600., 0.);
-        time.advance(Duration::from_millis(16), 0.5);
+        let mut time = sample_time(3600., 0., 0.);
+        time.advance(Duration::from_millis(16), 0.5, 1.0);
         assert!((time.energized - 0.008).abs() < 1e-9);
-        time.advance(Duration::from_millis(16), 0.);
+        assert!((time.pace_energized - 0.008).abs() < 1e-9);
+        time.advance(Duration::from_millis(16), 0., 0.);
         assert!((time.energized - 0.008).abs() < 1e-9);
+        assert!((time.pace_energized - 0.008).abs() < 1e-9);
+    }
+
+    #[::core::prelude::v1::test]
+    fn tokens_per_sec_mapping_is_monotonic_and_separates_speed_tiers() {
+        assert_eq!(tokens_per_sec_to_pace(0.0), 0.0);
+        assert_eq!(tokens_per_sec_to_pace(-10.0), 0.0);
+        assert_eq!(tokens_per_sec_to_pace(f32::NAN), 0.0);
+
+        let slow = tokens_per_sec_to_pace(15.0);
+        let medium = tokens_per_sec_to_pace(55.0);
+        let fast = tokens_per_sec_to_pace(120.0);
+        let peak = tokens_per_sec_to_pace(240.0);
+        assert!(slow > 0.15 && slow < 0.35, "slow={slow}");
+        assert!(medium > slow + 0.20 && medium < 0.70, "medium={medium}");
+        assert!(fast > medium + 0.15 && fast < 0.95, "fast={fast}");
+        assert_eq!(peak, 1.0);
+
+        assert_eq!(floor_drive(false, 120.0), (0.0, 0.0));
+        let (standby_e, standby_p) = floor_drive(true, 0.0);
+        let (fast_e, fast_p) = floor_drive(true, 120.0);
+        assert!(standby_e > 0.25 && standby_e < 0.45);
+        assert_eq!(standby_p, 0.0);
+        assert!(fast_e > standby_e + 0.40 && fast_p > 0.75);
+    }
+
+    #[::core::prelude::v1::test]
+    fn faster_token_throughput_intensifies_glow_and_motion() {
+        let pal = OpticalPalette::from_accent(rgb(0x7aa2f7).into(), true);
+        let (w, h) = (240_u32, 80_u32);
+        let (standby_e, standby_p) = floor_drive(true, 0.0);
+        let (fast_e, fast_p) = floor_drive(true, 150.0);
+
+        let standby_a = rasterize_floor_bgra(
+            w,
+            h,
+            1000.,
+            200.,
+            pal,
+            standby_e,
+            standby_p,
+            1.0,
+            sample_time(3.0, standby_e, standby_p),
+        );
+        let standby_b = rasterize_floor_bgra(
+            w,
+            h,
+            1000.,
+            200.,
+            pal,
+            standby_e,
+            standby_p,
+            1.0,
+            sample_time(3.8, standby_e, standby_p),
+        );
+        let fast_a = rasterize_floor_bgra(
+            w,
+            h,
+            1000.,
+            200.,
+            pal,
+            fast_e,
+            fast_p,
+            1.0,
+            sample_time(3.0, fast_e, fast_p),
+        );
+        let fast_b = rasterize_floor_bgra(
+            w,
+            h,
+            1000.,
+            200.,
+            pal,
+            fast_e,
+            fast_p,
+            1.0,
+            sample_time(3.8, fast_e, fast_p),
+        );
+
+        let mean_alpha = |buf: &[u8]| -> f32 {
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[3] as f32)
+                .sum::<f32>()
+                / (w * h) as f32
+        };
+        let frame_delta = |a: &[u8], b: &[u8]| -> f32 {
+            a.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<4>().0.iter())
+                .map(|(p, q)| (p[3] as f32 - q[3] as f32).abs())
+                .sum::<f32>()
+                / (w * h) as f32
+        };
+
+        assert!(
+            mean_alpha(&fast_a) > mean_alpha(&standby_a) * 1.35,
+            "high tok/s glow ({}) should be noticeably richer than standby ({})",
+            mean_alpha(&fast_a),
+            mean_alpha(&standby_a)
+        );
+        assert!(
+            frame_delta(&fast_a, &fast_b) > frame_delta(&standby_a, &standby_b) * 1.8,
+            "high tok/s wave motion ({}) should be significantly livelier than standby ({})",
+            frame_delta(&fast_a, &fast_b),
+            frame_delta(&standby_a, &standby_b)
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -1000,7 +1208,17 @@ mod tests {
     fn outer_edges_dissolve_completely_to_transparent() {
         let pal = OpticalPalette::from_accent(rgb(0xbeb7ff).into(), true);
         let (w, h) = (240_u32, 80_u32);
-        let bgra = rasterize_floor_bgra(w, h, 1000., 200., pal, 1.0, 1.0, sample_time(3.7, 1.0));
+        let bgra = rasterize_floor_bgra(
+            w,
+            h,
+            1000.,
+            200.,
+            pal,
+            1.0,
+            1.0,
+            1.0,
+            sample_time(3.7, 1.0, 1.0),
+        );
         let alpha = |x: u32, y: u32| bgra[((y * w + x) * 4 + 3) as usize];
 
         for x in 0..w {
@@ -1025,7 +1243,17 @@ mod tests {
     fn centered_mode_feathers_all_four_edges_smoothly() {
         let pal = OpticalPalette::from_accent(rgb(0x72ddbe).into(), false);
         let (w, h) = (240_u32, 100_u32);
-        let bgra = rasterize_floor_bgra(w, h, 1000., 360., pal, 0.0, 0.0, sample_time(2.5, 0.0));
+        let bgra = rasterize_floor_bgra(
+            w,
+            h,
+            1000.,
+            360.,
+            pal,
+            0.0,
+            0.0,
+            0.0,
+            sample_time(2.5, 0.0, 0.0),
+        );
         let alpha = |x: u32, y: u32| bgra[((y * w + x) * 4 + 3) as usize];
 
         for x in 0..w {
@@ -1093,7 +1321,17 @@ mod tests {
         // While the cloud's rounded belly first sinks past the real bottom edge
         // (`sink = 0.25`), the center gently touches the bottom while the outer
         // flanks still curve cleanly above the bottom edge (not a straight bar).
-        let bgra = rasterize_floor_bgra(w, h, 1000., 360., pal, 0.4, 0.25, sample_time(1.5, 0.4));
+        let bgra = rasterize_floor_bgra(
+            w,
+            h,
+            1000.,
+            360.,
+            pal,
+            0.4,
+            0.2,
+            0.25,
+            sample_time(1.5, 0.4, 0.2),
+        );
         let alpha = |x: u32, y: u32| bgra[((y * w + x) * 4 + 3) as usize];
         assert!(
             alpha(w / 2, h - 2) > 0,
@@ -1114,10 +1352,50 @@ mod tests {
     fn running_state_has_stronger_presence_and_variation_than_idle() {
         let pal = OpticalPalette::from_accent(rgb(0xffad82).into(), true);
         let (w, h) = (240_u32, 80_u32);
-        let idle = rasterize_floor_bgra(w, h, 1000., 200., pal, 0.0, 1.0, sample_time(4.2, 0.0));
-        let run_a = rasterize_floor_bgra(w, h, 1000., 200., pal, 1.0, 1.0, sample_time(4.2, 1.0));
-        let run_b = rasterize_floor_bgra(w, h, 1000., 200., pal, 1.0, 1.0, sample_time(5.4, 1.0));
-        let idle_b = rasterize_floor_bgra(w, h, 1000., 200., pal, 0.0, 1.0, sample_time(5.4, 0.0));
+        let idle = rasterize_floor_bgra(
+            w,
+            h,
+            1000.,
+            200.,
+            pal,
+            0.0,
+            0.0,
+            1.0,
+            sample_time(4.2, 0.0, 0.0),
+        );
+        let run_a = rasterize_floor_bgra(
+            w,
+            h,
+            1000.,
+            200.,
+            pal,
+            1.0,
+            1.0,
+            1.0,
+            sample_time(4.2, 1.0, 1.0),
+        );
+        let run_b = rasterize_floor_bgra(
+            w,
+            h,
+            1000.,
+            200.,
+            pal,
+            1.0,
+            1.0,
+            1.0,
+            sample_time(5.4, 1.0, 1.0),
+        );
+        let idle_b = rasterize_floor_bgra(
+            w,
+            h,
+            1000.,
+            200.,
+            pal,
+            0.0,
+            0.0,
+            1.0,
+            sample_time(5.4, 0.0, 0.0),
+        );
 
         let mean_alpha = |buf: &[u8]| -> f32 {
             buf.as_chunks::<4>()
@@ -1151,7 +1429,7 @@ mod tests {
     fn running_breath_oscillates_noticeably_while_idle_stays_calm() {
         let pal = OpticalPalette::from_accent(rgb(0x72ddbe).into(), false);
         let (w, h) = (180_u32, 64_u32);
-        let sample_range = |energy: f32| {
+        let sample_range = |energy: f32, pace: f32| {
             let mut min_a = f32::MAX;
             let mut max_a = 0_f32;
             for step in 0..16 {
@@ -1163,8 +1441,9 @@ mod tests {
                     210.,
                     pal,
                     energy,
+                    pace,
                     1.0,
-                    sample_time(t, energy),
+                    sample_time(t, energy, pace),
                 );
                 let mean = buf
                     .as_chunks::<4>()
@@ -1178,8 +1457,8 @@ mod tests {
             }
             (min_a, max_a)
         };
-        let (idle_min, idle_max) = sample_range(0.0);
-        let (run_min, run_max) = sample_range(1.0);
+        let (idle_min, idle_max) = sample_range(0.0, 0.0);
+        let (run_min, run_max) = sample_range(1.0, 1.0);
         assert!(
             idle_max < idle_min * 1.25,
             "idle breathing should stay calm: {idle_min}..{idle_max}"
@@ -1199,10 +1478,11 @@ mod tests {
         assert_ne!(k1, ThemeKey::new(false, accent));
 
         // Tiny aspect changes caused by dragging a splitter keep RenderedParams stable.
-        let p_a = RenderedParams::new(0.0, 1.0, 4.00);
-        let p_b = RenderedParams::new(0.0, 1.0, 4.08);
+        let p_a = RenderedParams::new(0.0, 0.0, 1.0, 4.00);
+        let p_b = RenderedParams::new(0.0, 0.0, 1.0, 4.08);
         assert_eq!(p_a, p_b);
-        assert_ne!(p_a, RenderedParams::new(0.0, 1.0, 5.0));
+        assert_ne!(p_a, RenderedParams::new(0.0, 0.0, 1.0, 5.0));
+        assert_ne!(p_a, RenderedParams::new(0.0, 0.5, 1.0, 4.00));
     }
 
     #[::core::prelude::v1::test]
@@ -1219,8 +1499,9 @@ mod tests {
                         200.,
                         pal,
                         energy,
+                        energy,
                         1.0,
-                        sample_time(t, energy),
+                        sample_time(t, energy, energy),
                     );
                     for x in (16..w - 16).step_by(8) {
                         // Moving upward from the bottom horizon (h - 2 -> 2),
@@ -1264,7 +1545,17 @@ mod tests {
     fn docked_floor_arches_into_elliptical_dome_without_flat_top_clip() {
         let pal = OpticalPalette::from_accent(rgb(0xbeb7ff).into(), true);
         let (w, h) = (240_u32, 128_u32);
-        let bgra = rasterize_floor_bgra(w, h, 1200., 280., pal, 1.0, 1.0, sample_time(1.0, 1.0));
+        let bgra = rasterize_floor_bgra(
+            w,
+            h,
+            1200.,
+            280.,
+            pal,
+            1.0,
+            1.0,
+            1.0,
+            sample_time(1.0, 1.0, 1.0),
+        );
         let alpha = |x: u32, y: u32| bgra[((y * w + x) * 4 + 3) as usize];
 
         // Upper-center crown must rise higher than the left/right flanks (elliptical dome, not a flat bar).

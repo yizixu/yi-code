@@ -5,7 +5,10 @@ use crate::{
     terminal::{Emulator, Screen, TerminalTheme},
 };
 use anyhow::{Context, Result, ensure};
-use ghostty_vt::key::{Action, Encoder, Event, Key, Mods};
+use ghostty_vt::{
+    key::{Action, Encoder, Event, Key, Mods},
+    selection::gesture::Autoscroll,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
@@ -51,6 +54,23 @@ pub enum Input {
     Scroll(i32),
     ScrollTo(u64),
     ScrollToBottom,
+    SelectPress {
+        x: f32,
+        y: f32,
+        click_count: usize,
+        shift: bool,
+        alt: bool,
+    },
+    SelectDrag {
+        x: f32,
+        y: f32,
+        alt: bool,
+    },
+    SelectRelease {
+        coords: Option<(f32, f32)>,
+    },
+    SelectAll,
+    ClearSelection,
     Paste(String),
     Text(String),
 }
@@ -60,7 +80,9 @@ impl Input {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         let body = normalized.trim_end_matches('\n');
         ensure!(
-            !body.chars().any(|c| c.is_control() && c != '\n'),
+            !body
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
             t(
                 "Pasted text contains terminal control characters",
                 "粘贴文本含有终端控制字符",
@@ -117,7 +139,7 @@ pub struct Session {
     pub shell: TerminalShell,
     pub shell_name: String,
     pub channel: Channel,
-    pub size: watch::Sender<(u16, u16)>,
+    pub size: watch::Sender<Option<(u16, u16)>>,
     pub updates: watch::Receiver<Update>,
     pub theme: watch::Sender<TerminalTheme>,
     stop: Option<oneshot::Sender<StopMode>>,
@@ -169,7 +191,7 @@ impl Session {
         mode: LaunchMode,
     ) -> Self {
         let (input, keys) = mpsc::channel(256);
-        let (size, dimensions) = watch::channel((80, 24));
+        let (size, dimensions) = watch::channel(None);
         let (updates, receiver) = watch::channel(Update::default());
         let (theme, appearance) = watch::channel(theme);
         let (stop, stopped) = oneshot::channel();
@@ -249,7 +271,7 @@ impl Session {
     #[cfg(test)]
     pub fn mock_for_test(worker_id: Uuid, shell_name: &str, update: Update) -> Self {
         let (input, _keys) = mpsc::channel(8);
-        let (size, _dimensions) = watch::channel((80, 24));
+        let (size, _dimensions) = watch::channel(None);
         let (_updates, receiver) = watch::channel(update);
         let (theme, _appearance) = watch::channel(TerminalTheme {
             dark: true,
@@ -279,19 +301,53 @@ impl Drop for Session {
     }
 }
 
+const DEFAULT_TERMINAL_SIZE: (u16, u16) = (80, 24);
+
+fn clamp_dimensions((cols, rows): (u16, u16)) -> (u16, u16) {
+    (cols.max(2), rows.max(2))
+}
+
+/// Replay worker history at the remote dimensions it was recorded with, then
+/// immediately reconcile `emulator` back to the UI's latest `desired_size` so
+/// an older `ServerMsg::History` can never revert a newer `ClientMsg::Resize`.
+/// Returns `Some(target)` when the worker must also be resized to `target`.
+fn reconcile_history_size(
+    emulator: &mut Emulator,
+    emulator_size: &mut (u16, u16),
+    desired_size: Option<(u16, u16)>,
+    remote_cols: u16,
+    remote_rows: u16,
+    data: &[u8],
+) -> Result<Option<(u16, u16)>> {
+    let remote = clamp_dimensions((remote_cols, remote_rows));
+    if !data.is_empty() {
+        if *emulator_size != remote {
+            emulator.resize(remote.0, remote.1)?;
+            *emulator_size = remote;
+        }
+        // 回放历史时不回传 PtyWrite 响应，避免重复触发终端查询输入。
+        let _ = emulator.feed(data);
+    }
+    let target = desired_size.unwrap_or(remote);
+    if *emulator_size != target {
+        emulator.resize(target.0, target.1)?;
+        *emulator_size = target;
+    }
+    Ok((remote != target).then_some(target))
+}
+
 async fn run(
     worker_id: Uuid,
     mode: LaunchMode,
     mut keys: mpsc::Receiver<Input>,
-    mut dimensions: watch::Receiver<(u16, u16)>,
+    mut dimensions: watch::Receiver<Option<(u16, u16)>>,
     mut theme: watch::Receiver<TerminalTheme>,
     updates: &watch::Sender<Update>,
     mut stopped: oneshot::Receiver<StopMode>,
 ) -> Result<RunOutcome> {
-    let mut size = *dimensions.borrow_and_update();
-    let initial_size = size;
     let mut pending_stop: Option<StopMode> = None;
     let pipe = {
+        let dimensions_ref = &mut dimensions;
         let connect_fut = async move {
             match mode {
                 LaunchMode::Spawn {
@@ -304,6 +360,12 @@ async fn run(
                         Some(detected) => detected,
                         None => crate::shells::resolve(preferred)?,
                     };
+                    let mut stream = worker::connect_pipe(worker_id).await?;
+                    // Sample the latest UI viewport measurement right after the worker
+                    // process starts so ConPTY opens directly at the real pane width.
+                    let open_size = (*dimensions_ref.borrow_and_update())
+                        .map(clamp_dimensions)
+                        .unwrap_or(DEFAULT_TERMINAL_SIZE);
                     let open = Open {
                         dir,
                         shell_path: detected.path,
@@ -314,11 +376,12 @@ async fn run(
                             .iter()
                             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                             .collect(),
-                        cols: initial_size.0,
-                        rows: initial_size.1,
+                        cols: open_size.0,
+                        rows: open_size.1,
                         state_path,
                     };
-                    worker::connect_new(worker_id, open).await
+                    worker::send_open(&mut stream, &open).await?;
+                    Ok(stream)
                 }
                 LaunchMode::Attach => worker::connect_existing(worker_id).await,
             }
@@ -353,11 +416,16 @@ async fn run(
         return Ok(RunOutcome::Detached);
     }
 
-    let mut emulator = Emulator::new(size.0, size.1, *theme.borrow_and_update())?;
+    let mut desired_size = (*dimensions.borrow_and_update()).map(clamp_dimensions);
+    let mut emulator_size = desired_size.unwrap_or(DEFAULT_TERMINAL_SIZE);
+    let mut emulator = Emulator::new(emulator_size.0, emulator_size.1, *theme.borrow_and_update())?;
     let mut encoder = Encoder::new()?;
     let mut event = Event::new()?;
     let mut tick = interval(Duration::from_millis(16));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut autoscroll_tick = interval(Duration::from_millis(40));
+    autoscroll_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut active_autoscroll: Option<(f32, f32, bool)> = None;
     let mut dirty = false;
     let mut busy = false;
     let mut services: Vec<LocalService> = Vec::new();
@@ -394,14 +462,22 @@ async fn run(
                 drop(server_msg);
                 match msg {
                     Ok(ServerMsg::History { cols, rows, data }) => {
-                        let remote = (cols.max(2), rows.max(2));
-                        if size != remote {
-                            emulator.resize(remote.0, remote.1)?;
-                            size = remote;
-                        }
-                        if !data.is_empty() {
-                            // 回放历史时不回传 PtyWrite 响应，避免重复触发终端查询输入。
-                            let _ = emulator.feed(&data);
+                        if let Some(target) = reconcile_history_size(
+                            &mut emulator,
+                            &mut emulator_size,
+                            desired_size,
+                            cols,
+                            rows,
+                            &data,
+                        )? {
+                            worker::write_client_msg(
+                                &mut pipe_writer,
+                                &ClientMsg::Resize {
+                                    cols: target.0,
+                                    rows: target.1,
+                                },
+                            )
+                            .await?;
                         }
                         dirty = true;
                     }
@@ -451,10 +527,31 @@ async fn run(
                     dirty = false;
                 }
             }
+            _ = autoscroll_tick.tick(), if active_autoscroll.is_some() => {
+                if let Some((x, y, alt)) = active_autoscroll {
+                    match emulator.select_autoscroll(x, y, alt) {
+                        Ok(Autoscroll::Up | Autoscroll::Down) => {}
+                        _ => active_autoscroll = None,
+                    }
+                    if let Ok(screen) = emulator.screen() {
+                        updates.send_replace(Update {
+                            screen: Some(Arc::new(screen)),
+                            status: Status::Running,
+                            busy,
+                            services: services.clone(),
+                        });
+                        dirty = false;
+                    }
+                }
+            }
             change = dimensions.changed() => {
                 change?;
-                let next = *dimensions.borrow_and_update();
-                if size != next {
+                let Some(raw) = *dimensions.borrow_and_update() else {
+                    continue;
+                };
+                let next = clamp_dimensions(raw);
+                desired_size = Some(next);
+                if emulator_size != next {
                     worker::write_client_msg(
                         &mut pipe_writer,
                         &ClientMsg::Resize {
@@ -464,7 +561,7 @@ async fn run(
                     )
                     .await?;
                     emulator.resize(next.0, next.1)?;
-                    size = next;
+                    emulator_size = next;
                     dirty = true;
                 }
             }
@@ -480,20 +577,132 @@ async fn run(
                 let bytes = match key {
                     Input::Key { keystroke, repeat } => encode_key(&mut encoder, &mut event, &emulator, keystroke, repeat)?,
                     Input::Text(text) => text.into_bytes(),
-                    Input::Paste(text) => emulator.paste(text)?,
+                    Input::Paste(text) => {
+                        active_autoscroll = None;
+                        let _ = emulator.clear_selection();
+                        emulator.paste(text)?
+                    }
                     Input::Scroll(lines) => {
                         emulator.scroll(lines);
-                        dirty = true;
+                        if let Ok(screen) = emulator.screen() {
+                            updates.send_replace(Update {
+                                screen: Some(Arc::new(screen)),
+                                status: Status::Running,
+                                busy,
+                                services: services.clone(),
+                            });
+                            dirty = false;
+                        } else {
+                            dirty = true;
+                        }
                         continue;
                     }
                     Input::ScrollTo(offset) => {
                         emulator.scroll_to_offset(offset);
-                        dirty = true;
+                        if let Ok(screen) = emulator.screen() {
+                            updates.send_replace(Update {
+                                screen: Some(Arc::new(screen)),
+                                status: Status::Running,
+                                busy,
+                                services: services.clone(),
+                            });
+                            dirty = false;
+                        } else {
+                            dirty = true;
+                        }
                         continue;
                     }
                     Input::ScrollToBottom => {
                         emulator.scroll_to_bottom();
+                        if let Ok(screen) = emulator.screen() {
+                            updates.send_replace(Update {
+                                screen: Some(Arc::new(screen)),
+                                status: Status::Running,
+                                busy,
+                                services: services.clone(),
+                            });
+                            dirty = false;
+                        } else {
+                            dirty = true;
+                        }
+                        continue;
+                    }
+                    Input::SelectPress {
+                        x,
+                        y,
+                        click_count,
+                        shift,
+                        alt,
+                    } => {
+                        active_autoscroll = None;
+                        let _ = emulator.select_press(x, y, click_count, shift, alt);
+                        if let Ok(screen) = emulator.screen() {
+                            updates.send_replace(Update {
+                                screen: Some(Arc::new(screen)),
+                                status: Status::Running,
+                                busy,
+                                services: services.clone(),
+                            });
+                            dirty = false;
+                        } else {
+                            dirty = true;
+                        }
+                        continue;
+                    }
+                    Input::SelectDrag { x, y, alt } => {
+                        active_autoscroll = match emulator.select_drag(x, y, alt) {
+                            Ok(Autoscroll::Up | Autoscroll::Down) => Some((x, y, alt)),
+                            _ => None,
+                        };
+                        if let Ok(screen) = emulator.screen() {
+                            updates.send_replace(Update {
+                                screen: Some(Arc::new(screen)),
+                                status: Status::Running,
+                                busy,
+                                services: services.clone(),
+                            });
+                            dirty = false;
+                        } else {
+                            dirty = true;
+                        }
+                        continue;
+                    }
+                    Input::SelectRelease { coords } => {
+                        active_autoscroll = None;
+                        let _ = emulator.select_release(coords);
                         dirty = true;
+                        continue;
+                    }
+                    Input::SelectAll => {
+                        active_autoscroll = None;
+                        let _ = emulator.select_all();
+                        if let Ok(screen) = emulator.screen() {
+                            updates.send_replace(Update {
+                                screen: Some(Arc::new(screen)),
+                                status: Status::Running,
+                                busy,
+                                services: services.clone(),
+                            });
+                            dirty = false;
+                        } else {
+                            dirty = true;
+                        }
+                        continue;
+                    }
+                    Input::ClearSelection => {
+                        active_autoscroll = None;
+                        let _ = emulator.clear_selection();
+                        if let Ok(screen) = emulator.screen() {
+                            updates.send_replace(Update {
+                                screen: Some(Arc::new(screen)),
+                                status: Status::Running,
+                                busy,
+                                services: services.clone(),
+                            });
+                            dirty = false;
+                        } else {
+                            dirty = true;
+                        }
                         continue;
                     }
                 };
@@ -640,5 +849,84 @@ fn key_code(name: &str) -> Key {
         "/" => Key::Slash,
         "`" => Key::Backquote,
         _ => Key::Unidentified,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_theme() -> TerminalTheme {
+        TerminalTheme {
+            dark: true,
+            foreground: 0xffffff,
+            background: 0x101014,
+            cursor: 0xc084fc,
+        }
+    }
+
+    #[test]
+    fn history_reconcile_preserves_newer_ui_resize_and_prevents_multiline_wrap_ghosting()
+    -> Result<()> {
+        // Reproduce the exact startup race:
+        // 1. UI measured 85x28 and resized client emulator + worker to (85, 28).
+        // 2. In-flight initial ServerMsg::History { cols: 80, rows: 24, data: [] } arrives after.
+        let mut emulator_size = (85, 28);
+        let desired_size = Some((85, 28));
+        let mut emulator = Emulator::new(emulator_size.0, emulator_size.1, test_theme())?;
+
+        let worker_resize =
+            reconcile_history_size(&mut emulator, &mut emulator_size, desired_size, 80, 24, &[])?;
+        assert_eq!(emulator_size, (85, 28));
+        assert_eq!(emulator.dimensions(), (85, 28));
+        assert_eq!(worker_resize, Some((85, 28)));
+
+        // Now feed PowerShell's 95-column prompt + PSReadLine prediction (wraps at col 85 -> 10 cols on row 2),
+        // followed by ConPTY's 85-column erase when typing '2' (clears row 1 from col 33 and overwrites 10 spaces on row 2).
+        emulator.feed(
+            b"PS D:\\code\\led-slint-playback> 1..40 | % { Write-Host (\"Row {0}\" -f $_) -ForegroundColor Cyan }",
+        );
+        emulator.feed(b"\x1b[1;33H2\x1b[K\x1b[2;1H          \x1b[1;34H");
+
+        let screen = emulator.screen()?;
+        let lines: Vec<&str> = screen.text.lines().collect();
+        assert_eq!(
+            lines.first().copied(),
+            Some("PS D:\\code\\led-slint-playback> 12")
+        );
+        assert!(
+            lines.get(1).is_none_or(|line| line.trim().is_empty()),
+            "second row must not retain stale wrapped prediction tail, got: {:?}",
+            lines.get(1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn history_reconcile_replays_at_recorded_size_then_reflows_to_ui_viewport() -> Result<()> {
+        let mut emulator_size = (80, 24);
+        let desired_size = Some((80, 24));
+        let mut emulator = Emulator::new(emulator_size.0, emulator_size.1, test_theme())?;
+
+        // Reattaching to a background worker recorded at 110x30 while current UI pane is 80x24.
+        let worker_resize = reconcile_history_size(
+            &mut emulator,
+            &mut emulator_size,
+            desired_size,
+            110,
+            30,
+            b"detached session history\r\nPS D:\\code\\yi-code> ",
+        )?;
+        assert_eq!(emulator_size, (80, 24));
+        assert_eq!(emulator.dimensions(), (80, 24));
+        assert_eq!(worker_resize, Some((80, 24)));
+        assert!(emulator.screen()?.text.contains("detached session history"));
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_paste_allows_tabs_and_newlines_but_rejects_escape_sequences() {
+        assert!(Input::clipboard("col1\tcol2\r\nrow2\n").is_ok());
+        assert!(Input::clipboard("bad\x1b[2J").is_err());
     }
 }

@@ -269,10 +269,7 @@ mod tests {
             id: Uuid::new_v4(),
             name: "协作".into(),
             members: ["秘书", "开发", "开发 助手"]
-                .map(|name| GroupMember {
-                    slug: GroupMember::new_slug(),
-                    name: name.into(),
-                })
+                .map(|name| GroupMember::new(GroupMember::new_slug(), name.into()))
                 .into(),
             host: None,
         };

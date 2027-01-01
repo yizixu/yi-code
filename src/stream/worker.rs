@@ -265,7 +265,7 @@ async fn read_tagged(reader: &mut (impl AsyncReadExt + Unpin)) -> Result<(u8, Ve
     Ok((tag, payload))
 }
 
-pub(super) async fn connect_new(id: Uuid, open: Open) -> Result<ClientStream> {
+pub(super) async fn connect_pipe(id: Uuid) -> Result<ClientStream> {
     let executable = worker_executable(&std::env::current_exe()?)?;
     let mut child = crate::command::worker_command(&executable)
         .arg(WORKER_FLAG)
@@ -278,7 +278,7 @@ pub(super) async fn connect_new(id: Uuid, open: Open) -> Result<ClientStream> {
             "Failed to start background terminal process",
             "无法启动后台终端进程",
         ))?;
-    let mut stream = timeout(START_TIMEOUT, async {
+    let stream = timeout(START_TIMEOUT, async {
         loop {
             match ipc::connect(&pipe(id)).await {
                 Ok(stream) => return Ok(stream),
@@ -305,8 +305,11 @@ pub(super) async fn connect_new(id: Uuid, open: Open) -> Result<ClientStream> {
     ))??;
     #[cfg(target_os = "macos")]
     crate::command::reap_worker(child);
-    write_frame(&mut stream, &serde_json::to_vec(&open)?).await?;
     Ok(stream)
+}
+
+pub(super) async fn send_open(stream: &mut ClientStream, open: &Open) -> Result<()> {
+    write_frame(stream, &serde_json::to_vec(open)?).await
 }
 
 pub(super) async fn connect_existing(id: Uuid) -> Result<ClientStream> {
