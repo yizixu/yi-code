@@ -97,7 +97,7 @@ export function TaskScreen(props: {
                 </View>
                 {state()!.approvals.map((title) => <Text style={type.body}>{title}</Text>)}
                 {pending() ? <Text style={type.muted}>{state()!.status === "awaiting_approval"
-                  ? "在电脑端查看操作详情并确认或拒绝。" : "在电脑端填写智能体的提问表单。"}</Text> : null}
+                  ? "在电脑端查看操作详情并确认或拒绝。" : "可返回会话直接填写提问表单，或在电脑端打开查看。"}</Text> : null}
                 {props.writable && pending() ? <Action label="在电脑打开" primary disabled={disabled()} onPress={() => { void submit("open"); }} /> : null}
                 {props.writable && (running() || pending()) ? <Action label="中断当前轮" danger disabled={disabled()}
                   style={{ backgroundColor: color.neutral }} onPress={() => confirm.set({ action: "cancel" })} /> : null}

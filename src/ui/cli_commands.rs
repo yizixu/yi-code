@@ -190,7 +190,10 @@ impl Workspace {
             watch,
         } = invocation;
         if let Request::Session {
-            action: action @ (cli::Session::Watch { .. } | cli::Session::WatchList { .. }),
+            action:
+                action @ (cli::Session::Watch { .. }
+                | cli::Session::WatchGroup { .. }
+                | cli::Session::WatchList { .. }),
         } = command
         {
             let result = session_commands::subscribe(
@@ -632,7 +635,9 @@ impl Workspace {
                     ),
                 });
             }
-            S::Watch { .. } | S::WatchList { .. } => unreachable!("订阅已在命令入口处理"),
+            S::Watch { .. } | S::WatchGroup { .. } | S::WatchList { .. } => {
+                unreachable!("订阅已在命令入口处理")
+            }
             S::Show { ref id }
             | S::Read { ref id, .. }
             | S::Wait { ref id, .. }

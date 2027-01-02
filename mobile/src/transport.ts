@@ -7,6 +7,14 @@ const disconnected = "工作台离线，正在等待重新连接。";
 const unknownResult = "连接中断或超时，提交结果未知，请刷新确认。";
 const timeout = 20_000;
 
+export class ApiError extends Error {
+  code?: string;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
 function update(previous: Snapshot | undefined, reply: Reply): Snapshot | undefined {
   const { revision, patch, base } = reply;
   if (typeof revision !== "string" || !revision) return;
@@ -92,7 +100,7 @@ export class Transport {
       this.pending.set(id, {
         accept(reply) {
           finish();
-          if (reply.error) reject(new Error(reply.error));
+          if (reply.error) reject(new ApiError(reply.error, reply.code));
           else resolve(reply);
         },
         cancel() {
@@ -105,7 +113,7 @@ export class Transport {
     });
   }
 
-  async request(path: string, body?: Record<string, string | undefined>, limit = timeout) {
+  async request(path: string, body?: Record<string, unknown>, limit = timeout) {
     const channel = await this.open();
     if (body && channel.access.role !== "operator") throw new Error("当前设备仅有查看权限。");
     const id = this.nextId();

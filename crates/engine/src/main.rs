@@ -43,7 +43,8 @@ fn main() -> std::process::ExitCode {
         }
     };
     if let Command::Session {
-        action: action @ (Session::Watch { .. } | Session::WatchList { .. }),
+        action:
+            action @ (Session::Watch { .. } | Session::WatchGroup { .. } | Session::WatchList { .. }),
     } = args.command
     {
         let mut out = std::io::stdout().lock();

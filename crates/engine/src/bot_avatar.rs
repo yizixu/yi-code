@@ -229,7 +229,7 @@ const POP_BLOCK_PALETTES: [PopBlockPalette; 18] = [
 ];
 
 /// Compact 11×11 full-face Pop-Block pixel avatar (28 bytes in memory, `Copy`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BotAvatar {
     /// Bitmasks for `[left_eye (3×3), right_eye (3×3), nose (3×1), mouth (5×2)]`.
     pub masks: [u16; 4],

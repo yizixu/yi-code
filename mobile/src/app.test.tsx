@@ -446,7 +446,7 @@ test("会话状态和关键词组合筛选，前台更新列表，后台与详�
   await app.type("id:session-search", "pi");
   expect(app.shows("发布检查")).toBe(false);
   await app.press("确认方案");
-  await app.waitFor("请在电脑端回答智能体的提问。");
+  await app.waitFor("正在加载智能体提问…");
   await app.wait(16000);
   expect(loads).toBe(3);
   await app.press("label:返回会话列表");
@@ -849,4 +849,384 @@ test("会话静默续订、增量拼接、断线恢复与切页取消", async ()
   const before = app.requests().filter(r => r.url.endsWith(session.id)).length;
   await app.wait(45000);
   expect(app.requests().filter(r => r.url.endsWith(session.id)).length).toBe(before);
+});
+
+const sampleAvatar = {
+  masks: [0x149, 0x149, 0x2, 0x1c7],
+  colors: ["#F0EDFF", "#2D235C", "#2D235C", "#7C6FE0", "#B56A8A"],
+};
+
+test("提问卡片支持多题切换、五类字段校验、收起保留草稿、跳过与冲突自动重同步", async () => {
+  const url = `${workspaceUrl}/sessions/${session.id}`;
+  const firstQuestion = {
+    id: "q-1",
+    source: "Codex",
+    message: "请确认以下发布参数",
+    fields: [
+      {
+        id: "env",
+        label: "目标环境",
+        required: true,
+        kind: {
+          type: "choice",
+          multiple: false,
+          options: [{ value: "staging", label: "预发" }, { value: "prod", label: "生产" }],
+          other: { fieldId: "env_custom", label: "自定义", secret: false, default: "", min: 2 },
+          default: [],
+        },
+      },
+      {
+        id: "checks",
+        label: "检查项",
+        required: true,
+        kind: {
+          type: "choice",
+          multiple: true,
+          options: [{ value: "lint", label: "Lint" }, { value: "test", label: "单测" }],
+          default: ["lint"],
+          min: 1,
+        },
+      },
+      {
+        id: "note",
+        label: "备注",
+        required: true,
+        kind: { type: "text", secret: false, default: "", min: 3, note: true },
+      },
+      {
+        id: "retries",
+        label: "重试次数",
+        required: true,
+        kind: { type: "integer", min: 0, max: 5, default: 1 },
+      },
+      {
+        id: "ratio",
+        label: "灰度比例",
+        required: true,
+        kind: { type: "number", min: 0, max: 1, default: 0.5 },
+      },
+      {
+        id: "confirm",
+        label: "立即通知",
+        required: true,
+        kind: { type: "toggle" },
+      },
+    ],
+  };
+  const secondQuestion = {
+    id: "q-2",
+    source: "Codex",
+    message: "请确认是否继续",
+    fields: [{ id: "go", label: "继续执行", required: true, kind: { type: "toggle" } }],
+  };
+  let stage: "first" | "second" | "done" = "first";
+  const answers: unknown[] = [];
+  const app = await open({
+    width: 360, height: 700, clock: {},
+    network: {
+      [`GET ${directoryUrl}`]: { body: directory },
+      [`GET ${workspaceUrl}`]: { body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [{ ...session, status: "awaiting_answer" }] } },
+      [`GET ${url}`]: () => ({
+        body: {
+          ...session,
+          status: stage === "done" ? "running" : "awaiting_answer",
+          messages: [],
+          ...(stage === "first" ? { question: firstQuestion, pendingQuestions: 2 } : {}),
+          ...(stage === "second" ? { question: secondQuestion, pendingQuestions: 1 } : {}),
+        },
+      }),
+      [`POST ${url}/answer`]: (request) => {
+        const body = JSON.parse(request.body!);
+        answers.push(body);
+        if (body.request === "q-1" && answers.length === 1) {
+          stage = "second";
+          return { status: 409, body: { error: "提问已变化，请刷新" } };
+        }
+        stage = "done";
+        return { body: { accepted: true, requestId: body.request } };
+      },
+    },
+  });
+
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.press(session.name);
+  await app.waitFor("提问 · Codex");
+  await app.press("label:自定义");
+  await app.type("id:question-other-input-env", "qa");
+  await app.press("label:下一题");
+  await app.press("label:单测");
+  await app.press("label:下一题");
+  await app.type("id:question-input-note", "ok");
+  await app.press("label:下一题");
+  await app.clear("id:question-input-retries");
+  await app.type("id:question-input-retries", "2");
+  await app.press("label:下一题");
+  await app.clear("id:question-input-ratio");
+  await app.type("id:question-input-ratio", "0.8");
+  await app.press("label:下一题");
+  await app.press("label:立即通知：是");
+  await app.press("label:收起提问");
+  await app.waitFor("id:message-input");
+  await app.type("id:message-input", "补充说明");
+  await app.press("label:展开回答");
+  await app.press("label:提交答案");
+  await app.waitFor("字符数不能小于 3");
+  await app.type("id:question-input-note", "发布检查");
+  await app.press("label:提交答案");
+  // 409 triggers auto re-sync to q-2.
+  await app.waitFor("请确认是否继续");
+  await app.press("label:跳过");
+  await app.waitFor("处理中");
+  expect(app.value("id:message-input")).toBe("补充说明");
+  expect(answers).toEqual([
+    {
+      request: "q-1",
+      action: "submit",
+      values: { env_custom: "qa", checks: ["lint", "test"], note: "ok发布检查", retries: 2, ratio: 0.8, confirm: true },
+    },
+    { request: "q-2", action: "decline" },
+  ]);
+});
+
+test("目录展示 Bot 像素头像花名册与发起对话，会话配置按需加载扩展并可恢复跟随 Bot", async () => {
+  const botId = "bot-1111";
+  const botSession = { ...session, id: "bot-sess", name: "代码巡检", botId, botName: "小助手", botAvatar: sampleAvatar };
+  let catalogLoads = 0;
+  let extState = { custom: false, hasBot: true, skills: [] as string[], mcpServers: [] as string[], tools: [] as string[] };
+  const extCalls: unknown[] = [];
+  const app = await open({
+    width: 360, height: 700, clock: {},
+    network: {
+      [`GET ${directoryUrl}`]: {
+        body: {
+          projects: [
+            { name: "未关联项目", workspaces: [{ id: "scratch", name: "随手对话", scratch: true }] },
+            ...directory.projects,
+          ],
+          bots: [{ id: botId, name: "小助手", agent: "Codex", avatar: sampleAvatar, status: "running" }],
+          canSchedule: false,
+        },
+      },
+      [`POST ${directoryUrl}/scratch/sessions`]: (request) => {
+        expect(JSON.parse(request.body!)).toEqual({ botId, text: "巡检仓库" });
+        return { status: 201, body: { id: botSession.id } };
+      },
+      [`GET ${directoryUrl}/scratch/sessions/${botSession.id}`]: { body: { ...botSession, messages: [] } },
+      [`GET ${directoryUrl}/scratch/sessions/${botSession.id}/config`]: () => ({
+        body: { ...botSession, version: "cfg-1", editable: true, fields: [], extensions: extState },
+      }),
+      [`GET ${origin}/v1/extensions`]: () => {
+        catalogLoads++;
+        return {
+          body: {
+            skills: [{ key: "git-review", name: "代码评审", description: "评审 diff", disabled: false, requiredTools: ["git"] }],
+            mcpServers: [{ key: "docs", kind: "http", endpoint: "https://mcp.test", enabled: true }],
+            tools: [{ key: "git", name: "Git 工具" }, { key: "shell", name: "终端" }],
+          },
+        };
+      },
+      [`POST ${directoryUrl}/scratch/sessions/${botSession.id}/extensions`]: (request) => {
+        const body = JSON.parse(request.body!);
+        extCalls.push(body);
+        if (body.action === "reset") {
+          extState = { custom: false, hasBot: true, skills: [], mcpServers: [], tools: [] };
+        } else {
+          extState = { custom: true, hasBot: true, skills: body.skills, mcpServers: body.mcpServers, tools: body.tools };
+        }
+        return { body: extState };
+      },
+    },
+  });
+
+  await app.waitFor("小助手");
+  await app.press("label:Bot 小助手");
+  await app.type("label:补充指令", "巡检仓库");
+  await app.press("label:发起新 Bot 对话");
+  await app.waitFor("代码巡检");
+  await app.press("label:会话配置");
+  await app.waitFor("扩展能力");
+  expect(catalogLoads).toBe(0);
+  await app.press("label:调整扩展");
+  await app.waitFor("代码评审");
+  expect(catalogLoads).toBe(1);
+  await app.press("label:代码评审");
+  await app.press("label:应用扩展");
+  await app.waitFor("已保存，将在下一条消息生效。");
+  await app.press("label:调整扩展");
+  await app.press("label:跟随 Bot");
+  await app.waitFor("已恢复跟随 Bot 默认。");
+  expect(extCalls).toEqual([
+    { action: "set", skills: ["git-review"], mcpServers: [], tools: ["git"] },
+    { action: "reset" },
+  ]);
+});
+
+test("工作区内联群聊、自动清除 @我、快捷路由发消息、主持人汇总与成员管理", async () => {
+  const gid = "group-1";
+  const groupUrl = `${workspaceUrl}/groups/${gid}`;
+  const groupMember = { slug: "codex", name: "Codex", agent: "Codex", host: true, state: "idle", botAvatar: sampleAvatar };
+  let detail = {
+    id: gid,
+    workspaceId: "workspace",
+    name: "发布评审群",
+    host: "codex",
+    status: "idle",
+    unreadMention: true,
+    members: [groupMember],
+    rounds: [
+      {
+        id: "r-1",
+        sender: "我",
+        text: "总结进展",
+        sequential: false,
+        summary: true,
+        replies: [{ slug: "codex", name: "Codex", state: "completed", text: "全部绿灯", truncated: false }],
+      },
+    ],
+  };
+  const sends: unknown[] = [];
+  const controls: unknown[] = [];
+  const app = await open({
+    width: 360, height: 700, clock: {},
+    network: {
+      [`GET ${directoryUrl}`]: { body: directory },
+      [`GET ${workspaceUrl}`]: {
+        body: {
+          id: "workspace", name: "移动端", project: "yi-code", sessions: [],
+          groups: [{
+            id: gid, name: "发布评审群", memberCount: 1, hostName: "Codex",
+            status: "idle", unreadMention: true, members: [groupMember],
+          }],
+        },
+      },
+      [`GET ${groupUrl}`]: () => ({ body: detail }),
+      [`POST ${groupUrl}/messages`]: (request) => {
+        sends.push(JSON.parse(request.body!));
+        return { status: 201, body: { roundId: `r-${sends.length + 1}` } };
+      },
+      [`POST ${groupUrl}/control`]: (request) => {
+        const body = JSON.parse(request.body!);
+        controls.push(body);
+        if (body.action === "read") detail = { ...detail, unreadMention: false };
+        if (body.action === "rename") detail = { ...detail, name: body.name };
+        return { body: { accepted: true } };
+      },
+      [`GET ${origin}/v1/providers`]: { body: providers },
+    },
+  });
+
+  await app.waitFor("移动端");
+  await app.press("label:移动端");
+  await app.waitFor("发布评审群");
+  await app.waitFor("@我");
+  await app.press("label:群聊 发布评审群，1 人，有未读 @我");
+  await app.waitFor("主持人汇总");
+  await app.waitFor("全部绿灯");
+  await app.waitUntil(() => controls.some((c) => JSON.stringify(c) === JSON.stringify({ action: "read" })));
+  await app.press("label:@全体");
+  await app.type("id:group-message-input", "同步进度");
+  await app.press("label:发送群消息");
+  await app.waitUntil(() => sends.length === 1);
+  await app.press("label:@讨论");
+  await app.type("id:group-message-input", "方案对比");
+  await app.press("label:发送群消息");
+  await app.waitUntil(() => sends.length === 2);
+  await app.press("label:@Codex");
+  await app.type("id:group-message-input", "检查脚本");
+  await app.press("label:发送群消息");
+  await app.waitUntil(() => sends.length === 3);
+  await app.press("label:群成员与设置");
+  await app.clear("label:群聊名称");
+  await app.type("label:群聊名称", "核心评审群");
+  await app.press("label:保存");
+  await app.waitFor("群聊已重命名");
+  expect(sends).toEqual([
+    { text: "同步进度", mode: "all" },
+    { text: "方案对比", mode: "discuss" },
+    { text: "检查脚本", mode: "auto", to: "codex" },
+  ]);
+  expect(controls).toContainEqual({ action: "rename", name: "核心评审群" });
+});
+
+test("项目工作区查看流程图并一键交接 AI，目录管理定时任务启停与立即执行", async () => {
+  const scheduleActions: unknown[] = [];
+  const app = await open({
+    width: 360, height: 700, clock: {},
+    network: {
+      [`GET ${directoryUrl}`]: {
+        body: { ...directory, bots: [], canSchedule: true, scheduleCount: 1 },
+      },
+      [`GET ${origin}/v1/schedules`]: {
+        body: {
+          schedules: [{
+            id: "sch-1", name: "每日巡检", enabled: true,
+            triggerSummary: "每天 09:00", targetSummary: "yi-code / 移动端", runCount: 3,
+          }],
+        },
+      },
+      [`POST ${origin}/v1/schedules/sch-1`]: (request) => {
+        const body = JSON.parse(request.body!);
+        scheduleActions.push(body);
+        return { body: { accepted: true, enabled: body.action === "enable", runId: body.action === "run" ? "run-1" : undefined } };
+      },
+      [`GET ${workspaceUrl}`]: { body: { id: "workspace", name: "移动端", project: "yi-code", sessions: [] } },
+      [`GET ${workspaceUrl}/flowchart`]: {
+        body: {
+          workspaceId: "workspace",
+          exists: true,
+          demo: false,
+          active: 0,
+          activePage: "主流程",
+          hasChanges: true,
+          pages: [{
+            index: 0,
+            name: "主流程",
+            active: true,
+            source: "src/main.rs",
+            hasChanges: true,
+            nodes: [
+              { id: "A", kind: "terminal", label: "启动", branches: [{ condition: "成功", to: "B" }] },
+              { id: "B", kind: "step", label: "同步", branches: [] },
+            ],
+            mermaid: "flowchart TD\n  A([启动]) -->|成功| B[同步]",
+            addedCount: 1,
+            removedCount: 0,
+            modifiedCount: 0,
+            diff: "+ B[同步]",
+          }],
+          generatePrompt: "生成流程图",
+          refinePrompt: "完善流程图",
+          implementPrompt: "按变更实现",
+        },
+      },
+      [`GET ${origin}/v1/providers`]: { body: providers },
+      [`POST ${workspaceUrl}/sessions`]: (request) => {
+        expect(JSON.parse(request.body!)).toEqual({ agent: "codex", name: "实现流程变更 · 主流程", text: "按变更实现" });
+        return { status: 201, body: { id: "flow-ai" } };
+      },
+      [`GET ${workspaceUrl}/sessions/flow-ai`]: {
+        body: { id: "flow-ai", name: "实现流程变更 · 主流程", agent: "Codex", status: "running", messages: [] },
+      },
+    },
+  });
+
+  await app.waitFor("移动端");
+  await app.press("label:定时任务（1）");
+  await app.waitFor("每日巡检");
+  await app.press("label:暂停");
+  await app.waitFor("已暂停「每日巡检」。");
+  await app.press("label:立即执行");
+  await app.waitFor("已触发「每日巡检」立即执行。");
+  await app.press("label:返回目录");
+  await app.press("label:移动端");
+  await app.press("label:流程图");
+  await app.waitFor("启动");
+  await app.press("label:变更 Diff");
+  await app.waitFor("+ B[同步]");
+  await app.press("label:Mermaid");
+  await app.waitFor("flowchart TD\n  A([启动]) -->|成功| B[同步]");
+  await app.press("label:按变更实现");
+  await app.waitFor("实现流程变更 · 主流程");
+  expect(scheduleActions).toEqual([{ action: "disable" }, { action: "run" }]);
 });

@@ -13,6 +13,7 @@ pub struct Subscriptions {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Topic {
     Session { slug: String, history: bool },
+    Group { id: uuid::Uuid },
     List(ListScope),
 }
 

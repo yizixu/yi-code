@@ -33,6 +33,9 @@ export const color = {
   get warning() { return tone("#93571A", "#EFBC87"); },
   get warningWash() { return tone("#93571A1A", "#EFBC8724"); },
   get warningEdge() { return tone("#93571A38", "#EFBC8744"); },
+  get info() { return tone("#235CAB", "#8DCAFF"); },
+  get infoWash() { return tone("#2A71D018", "#8DCAFF20"); },
+  get infoEdge() { return tone("#2A71D038", "#8DCAFF44"); },
   get shadow() { return tone("#15244918", "#080F234D"); },
 };
 

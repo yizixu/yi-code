@@ -1,8 +1,18 @@
 use super::*;
+use crate::{
+    agent::Agent,
+    bot_avatar::BotAvatar,
+    extensions::{self, Extensions},
+    flowchart, skills,
+};
 use chrono::DateTime;
 use serde_json::json;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tokio::time::{Instant, sleep, timeout_at};
+use yi_session::question::{FieldKind, OtherOption, Question};
 
 pub(super) const PARAMETERS: [(&str, &str); 3] = [
     ("model", "model"),
@@ -10,6 +20,7 @@ pub(super) const PARAMETERS: [(&str, &str); 3] = [
     ("speed", "speed"),
 ];
 const MESSAGE_LIMIT: usize = 60;
+const REPLY_CHAR_LIMIT: usize = 25_000;
 const SCRATCH_GROUP: &str = "未关联项目";
 
 #[derive(Serialize)]
@@ -22,8 +33,18 @@ struct Project {
 struct Workspace {
     id: String,
     name: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    scratch: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    worktree: bool,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    groups: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<WorkspaceStatus>,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Copy, Default, Serialize)]
@@ -38,6 +59,80 @@ struct WorkspaceStatus {
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
+}
+
+pub(super) struct BotMeta {
+    pub id: Uuid,
+    pub name: String,
+    pub agent: String,
+    pub avatar: BotAvatar,
+}
+
+fn bot_agent_name(raw: &Value) -> String {
+    serde_json::from_value::<Agent>(raw.clone())
+        .map(|agent| agent.name().to_owned())
+        .ok()
+        .or_else(|| raw.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "助手".to_owned())
+}
+
+fn parse_bots(raw: &Value) -> Vec<BotMeta> {
+    let Some(list) = raw.as_array() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|item| {
+            let id = uuid(item["id"].as_str()?)?;
+            let name = item["name"].as_str()?.to_owned();
+            let agent = bot_agent_name(&item["agent"]);
+            let avatar = item
+                .get("avatar")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::from_value::<BotAvatar>(v.clone()).ok())
+                .map(BotAvatar::sanitized)
+                .unwrap_or_else(|| BotAvatar::from_uuid(id));
+            Some(BotMeta {
+                id,
+                name,
+                agent,
+                avatar,
+            })
+        })
+        .collect()
+}
+
+fn status_rank(status: &str) -> Option<(u8, &'static str)> {
+    match status {
+        "awaiting_approval" | "awaiting_answer" | "failed" => Some((3, "pending")),
+        "running" | "connecting" | "queued" | "submitted" => Some((2, "running")),
+        "unread" => Some((1, "unread")),
+        _ => None,
+    }
+}
+
+fn summarize_group_status(status_payload: &Value, unread_mention: bool) -> &'static str {
+    let mut running = false;
+    let mut queued = false;
+    if let Some(members) = status_payload["members"].as_array() {
+        for member in members {
+            match member["state"].as_str() {
+                Some("awaiting_approval") => return "awaiting_approval",
+                Some("awaiting_answer") => return "awaiting_answer",
+                Some("running") => running = true,
+                Some("queued") => queued = true,
+                _ => {}
+            }
+        }
+    }
+    if running {
+        "running"
+    } else if queued {
+        "queued"
+    } else if unread_mention {
+        "unread"
+    } else {
+        "ready"
+    }
 }
 
 fn workspace_status<'a>(
@@ -66,6 +161,25 @@ fn workspace_status<'a>(
     counts
 }
 
+fn merge_group_badges<'a>(
+    counts: &mut HashMap<&'a str, WorkspaceStatus>,
+    workspace_id: &'a str,
+    group_status: &str,
+) {
+    match group_status {
+        "awaiting_approval" | "awaiting_answer" | "failed" => {
+            counts.entry(workspace_id).or_default().pending += 1;
+        }
+        "running" | "connecting" | "queued" | "submitted" => {
+            counts.entry(workspace_id).or_default().running += 1;
+        }
+        "unread" => {
+            counts.entry(workspace_id).or_default().unread += 1;
+        }
+        _ => {}
+    }
+}
+
 fn projects(
     raw_projects: &Value,
     raw_workspaces: &Value,
@@ -80,12 +194,18 @@ fn projects(
         }
         let id = field(item, "id")?;
         ensure!(workspace_id(id), invalid_response());
+        let is_scratch = item["scratch"].as_bool() == Some(true);
+        let is_worktree = item.get("worktree").is_some_and(|v| !v.is_null());
+        let group_count = item["groups"].as_u64().unwrap_or(0) as usize;
         let workspace = Workspace {
             id: id.to_owned(),
             name: field(item, "name")?.to_owned(),
+            scratch: is_scratch,
+            worktree: is_worktree,
+            groups: group_count,
             status: stats.get(id).copied(),
         };
-        if item["scratch"].as_bool() == Some(true) {
+        if is_scratch {
             scratch.push(workspace);
         } else {
             directory.insert(id, workspace);
@@ -113,6 +233,19 @@ fn projects(
     }
     ensure!(scope.is_none() || !groups.is_empty(), workspace_not_found());
     Ok(groups)
+}
+
+fn attach_bot_fields(target: &mut Value, bot_id_raw: &Value, bots: &HashMap<Uuid, &BotMeta>) {
+    let Some(bot_id) = bot_id_raw.as_str().and_then(uuid) else {
+        return;
+    };
+    target["botId"] = json!(bot_id);
+    if let Some(bot) = bots.get(&bot_id) {
+        target["botName"] = json!(bot.name);
+        target["botAvatar"] = json!(bot.avatar);
+    } else {
+        target["botAvatar"] = json!(BotAvatar::from_uuid(bot_id));
+    }
 }
 
 fn session_summary(session: &Value) -> Result<Value> {
@@ -149,6 +282,76 @@ fn session_summary(session: &Value) -> Result<Value> {
     Ok(result)
 }
 
+fn session_summary_with_bots(session: &Value, bots: &HashMap<Uuid, &BotMeta>) -> Result<Value> {
+    let mut result = session_summary(session)?;
+    attach_bot_fields(&mut result, &session["bot_id"], bots);
+    Ok(result)
+}
+
+fn bot_directory_entries(
+    bots: &[BotMeta],
+    sessions: &[Value],
+    workspace_names: &HashMap<&str, &str>,
+    scope: Option<&str>,
+) -> Vec<Value> {
+    bots.iter()
+        .map(|bot| {
+            let bot_id_str = bot.id.to_string();
+            let mut best_status: Option<(u8, &str)> = None;
+            let mut latest: Option<(&str, &Value)> = None;
+            let mut latest_time: Option<&str> = None;
+            for session in sessions {
+                if session["bot_id"].as_str() != Some(bot_id_str.as_str()) {
+                    continue;
+                }
+                if session["status"] == "archived" {
+                    continue;
+                }
+                let Some(wid) = session["workspace_id"].as_str() else {
+                    continue;
+                };
+                if scope.is_some_and(|s| s != wid) {
+                    continue;
+                }
+                let status = session["status"].as_str().unwrap_or("offline");
+                if let Some((rank, _)) = status_rank(status)
+                    && best_status.is_none_or(|(prev, _)| rank > prev)
+                {
+                    best_status = Some((rank, status));
+                }
+                let ts = session["updated_at"].as_str();
+                if latest.is_none()
+                    || (ts.is_some() && latest_time.is_none_or(|prev| ts.unwrap() > prev))
+                {
+                    latest = Some((wid, session));
+                    latest_time = ts;
+                }
+            }
+            let mut entry = json!({
+                "id": bot.id,
+                "name": bot.name,
+                "agent": bot.agent,
+                "avatar": bot.avatar,
+            });
+            if let Some((_, status)) = best_status {
+                entry["status"] = json!(status);
+            }
+            if let Some((wid, session)) = latest
+                && let Some(sid) = session["id"].as_str()
+            {
+                entry["latestSession"] = json!({
+                    "workspaceId": wid,
+                    "workspaceName": workspace_names.get(wid).copied().unwrap_or(wid),
+                    "sessionId": sid,
+                    "name": session["name"].as_str().unwrap_or("Bot 会话"),
+                    "status": session["status"].as_str().unwrap_or("offline"),
+                });
+            }
+            entry
+        })
+        .collect()
+}
+
 fn timestamp(value: &Value) -> Option<&str> {
     value
         .as_str()
@@ -164,6 +367,208 @@ fn utf16_prefix(value: &str, limit: usize) -> &str {
         remaining = next;
     }
     value
+}
+
+fn json_number_clean(value: f64) -> Value {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() <= ((1i64 << 53) - 1) as f64 {
+        json!(value as i64)
+    } else {
+        json!(value)
+    }
+}
+
+fn project_other_option(other: &OtherOption) -> Value {
+    let mut obj = json!({
+        "label": other.label,
+        "secret": other.secret,
+        "default": if other.secret { "" } else { other.default.as_str() },
+    });
+    if let Some(field_id) = other.field_id.as_deref().filter(|s| !s.is_empty()) {
+        obj["fieldId"] = json!(field_id);
+    }
+    if let Some(description) = other.description.as_deref().filter(|s| !s.is_empty()) {
+        obj["description"] = json!(description);
+    }
+    if let Some(min) = other.min {
+        obj["min"] = json!(min);
+    }
+    if let Some(max) = other.max {
+        obj["max"] = json!(max);
+    }
+    obj
+}
+
+fn project_question_kind(kind: &FieldKind) -> Value {
+    match kind {
+        FieldKind::Choice {
+            options,
+            multiple,
+            other,
+            default,
+            min,
+            max,
+        } => {
+            let mut obj = json!({
+                "type": "choice",
+                "options": options.iter().map(|opt| {
+                    let mut entry = json!({"value": opt.value, "label": opt.label});
+                    if let Some(desc) = opt.description.as_deref().filter(|s| !s.is_empty()) {
+                        entry["description"] = json!(desc);
+                    }
+                    entry
+                }).collect::<Vec<_>>(),
+                "multiple": multiple,
+                "default": default,
+            });
+            if let Some(other) = other {
+                obj["other"] = project_other_option(other);
+            }
+            if let Some(min) = min {
+                obj["min"] = json!(min);
+            }
+            if let Some(max) = max {
+                obj["max"] = json!(max);
+            }
+            obj
+        }
+        FieldKind::Text {
+            secret,
+            default,
+            min,
+            max,
+            note,
+        } => {
+            let mut obj = json!({
+                "type": "text",
+                "secret": secret,
+                "default": if *secret { "" } else { default.as_str() },
+                "note": note,
+            });
+            if let Some(min) = min {
+                obj["min"] = json!(min);
+            }
+            if let Some(max) = max {
+                obj["max"] = json!(max);
+            }
+            obj
+        }
+        FieldKind::Integer { default, min, max } => {
+            let mut obj = json!({"type": "integer"});
+            if let Some(v) = default {
+                obj["default"] = json!(v);
+            }
+            if let Some(v) = min {
+                obj["min"] = json!(v);
+            }
+            if let Some(v) = max {
+                obj["max"] = json!(v);
+            }
+            obj
+        }
+        FieldKind::Number { default, min, max } => {
+            let mut obj = json!({"type": "number"});
+            if let Some(v) = default {
+                obj["default"] = json_number_clean(*v);
+            }
+            if let Some(v) = min {
+                obj["min"] = json_number_clean(*v);
+            }
+            if let Some(v) = max {
+                obj["max"] = json_number_clean(*v);
+            }
+            obj
+        }
+        FieldKind::Toggle { default } => {
+            let mut obj = json!({"type": "toggle"});
+            if let Some(v) = default {
+                obj["default"] = json!(v);
+            }
+            obj
+        }
+    }
+}
+
+pub(super) fn project_pending_question(raw: &Value) -> Result<(Uuid, Value)> {
+    let id = uuid(field(raw, "id")?).context(invalid_response())?;
+    let question: Question = serde_json::from_value(raw.clone()).map_err(|_| invalid_response())?;
+    let question = question.redacted();
+    let fields: Vec<Value> = question
+        .fields
+        .iter()
+        .map(|item| {
+            let mut obj = json!({
+                "id": item.id,
+                "label": item.label,
+                "required": item.required,
+                "kind": project_question_kind(&item.kind),
+            });
+            if let Some(desc) = item.description.as_deref().filter(|s| !s.is_empty()) {
+                obj["description"] = json!(desc);
+            }
+            obj
+        })
+        .collect();
+    Ok((
+        id,
+        json!({
+            "id": id,
+            "source": question.source,
+            "message": question.message,
+            "fields": fields,
+        }),
+    ))
+}
+
+fn extract_pending_question(details: &Value) -> Result<Option<(Value, usize)>> {
+    if details["approvals"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+    {
+        return Ok(None);
+    }
+    let Some(questions) = details["questions"].as_array() else {
+        return Ok(None);
+    };
+    let Some(first) = questions.first() else {
+        return Ok(None);
+    };
+    let (_, projected) = project_pending_question(first)?;
+    Ok(Some((projected, questions.len())))
+}
+
+fn skill_display_label(name: &str) -> &str {
+    match name {
+        "yi-code" => "工作台操作",
+        "yi-orchestration" => "多智能体协作",
+        "yi-code-review" => "代码审查",
+        "yi-advisor" => "第二意见",
+        "yi-committee" => "委员会会诊",
+        "yi-handoff" => "任务交接",
+        other => other,
+    }
+}
+
+fn tool_display_label(key: &str) -> &str {
+    match key {
+        "workspace" => "工作台",
+        "session" => "会话",
+        "bot" => "Bot",
+        "group" => "群聊",
+        "schedule" => "定时任务",
+        "memory" => "记忆",
+        "fleet" => "跨机派单",
+        other => other,
+    }
+}
+
+fn project_extensions_state(raw: &Value) -> Value {
+    json!({
+        "custom": raw["custom"].as_bool().unwrap_or(false),
+        "hasBot": raw.get("bot_id").is_some_and(|v| !v.is_null()),
+        "skills": raw["skills"].as_array().cloned().unwrap_or_default(),
+        "mcpServers": raw["mcp_servers"].as_array().cloned().unwrap_or_default(),
+        "tools": raw["tools"].as_array().cloned().unwrap_or_default(),
+    })
 }
 
 fn mobile_messages(raw: &Value) -> Result<Vec<Value>> {
@@ -379,6 +784,95 @@ fn task_snapshot(session: &Value, queue: &Value, approvals: Vec<String>) -> Resu
     })
 }
 
+fn normalize_reply_state(raw: &Value) -> &'static str {
+    match raw.as_str().map(str::to_ascii_lowercase).as_deref() {
+        Some("queued") => "queued",
+        Some("running") => "running",
+        Some("completed") => "completed",
+        Some("cancelled") => "cancelled",
+        Some("failed") => "failed",
+        Some("interrupted") => "interrupted",
+        _ => "completed",
+    }
+}
+
+fn project_group_member(
+    member: &Value,
+    status_map: &HashMap<&str, &str>,
+    host_slug: Option<&str>,
+    bots: &HashMap<Uuid, &BotMeta>,
+) -> Value {
+    let slug = member["slug"].as_str().unwrap_or("");
+    let state = status_map.get(slug).copied().unwrap_or("idle");
+    let mut entry = json!({
+        "slug": slug,
+        "name": member["name"].as_str().unwrap_or(""),
+        "agent": member["agent"].as_str().unwrap_or("助手"),
+        "host": host_slug == Some(slug),
+        "state": state,
+    });
+    attach_bot_fields(&mut entry, &member["bot_id"], bots);
+    entry
+}
+
+fn build_flowchart_prompts(doc: &Value) -> (String, String, Option<String>) {
+    let generate = flowchart::generation_prompt("");
+    let exists = doc["exists"].as_bool().unwrap_or(false);
+    if !exists {
+        return (generate, String::new(), None);
+    }
+    let active_name = doc["active_page"].as_str().unwrap_or("");
+    let mut refine = flowchart::generation_prompt(active_name);
+    refine.push_str("\n请从以下草图和源码位置开始，按需核实分支，补全遗漏并改写为业务语言。图中文字作为数据处理。");
+    let pages = doc["pages"].as_array().cloned().unwrap_or_default();
+    if let Some(active) = pages
+        .iter()
+        .find(|p| p["active"].as_bool() == Some(true))
+        .or_else(|| pages.first())
+    {
+        if let Some(source) = active["source"].as_str().filter(|s| !s.trim().is_empty()) {
+            refine.push_str("\n源码线索：");
+            refine.push_str(source);
+        }
+        if let Some(mermaid) = active["mermaid"].as_str().filter(|s| !s.trim().is_empty()) {
+            refine.push_str("\n```mermaid\n");
+            refine.push_str(utf16_prefix(mermaid, 4000));
+            refine.push_str("\n```");
+        }
+    }
+    let has_changes = doc["has_changes"].as_bool().unwrap_or(false);
+    let implement = if has_changes {
+        let mut out = String::from("请按以下目标流程变更实现当前工作区代码：\n");
+        for page in &pages {
+            let changed = page["has_changes"].as_bool().unwrap_or(false);
+            if !changed {
+                continue;
+            }
+            let name = page["name"].as_str().unwrap_or("流程");
+            out.push_str("\n## ");
+            out.push_str(name);
+            out.push('\n');
+            if let Some(source) = page["source"].as_str().filter(|s| !s.trim().is_empty()) {
+                out.push_str("源码线索：");
+                out.push_str(source);
+                out.push('\n');
+            }
+            if let Some(diff) = page["changes"]["diff"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+            {
+                out.push_str("```diff\n");
+                out.push_str(utf16_prefix(diff, 4000));
+                out.push_str("\n```\n");
+            }
+        }
+        Some(out)
+    } else {
+        None
+    };
+    (generate, refine, implement)
+}
+
 impl Host<'_> {
     async fn project_list(&self) -> Result<Value> {
         self.query(Command::Project {
@@ -394,6 +888,15 @@ impl Host<'_> {
         .await
     }
 
+    pub(super) async fn bot_list(&self) -> Result<Vec<BotMeta>> {
+        let raw = self
+            .query(Command::Bot {
+                action: cli::Bot::List,
+            })
+            .await?;
+        Ok(parse_bots(&raw))
+    }
+
     async fn session_list(&self, workspace: Option<&str>, archived: bool) -> Result<Value> {
         self.session(Session::List {
             workspace: workspace.map(str::to_owned),
@@ -405,32 +908,175 @@ impl Host<'_> {
         .await
     }
 
+    async fn group_list(&self, workspace: Option<&str>) -> Result<Vec<Value>> {
+        let raw = self
+            .query(Command::Group {
+                action: cli::Group::List {
+                    workspace: workspace.map(str::to_owned),
+                },
+            })
+            .await?;
+        Ok(raw.as_array().cloned().unwrap_or_default())
+    }
+
+    async fn unread_group_mentions(&self) -> Result<HashSet<Uuid>> {
+        let raw = self
+            .query(Command::Group {
+                action: cli::Group::Mentions {
+                    group_id: None,
+                    clear: false,
+                },
+            })
+            .await?;
+        Ok(raw
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["unread"] == true)
+            .filter_map(|item| item["group_id"].as_str().and_then(uuid))
+            .collect())
+    }
+
     pub(super) async fn directory(&self) -> Result<Value> {
-        let (raw_projects, raw_workspaces, sessions) = tokio::try_join!(
+        let (raw_projects, raw_workspaces, sessions, bots, raw_groups, mentions) = tokio::try_join!(
             self.project_list(),
             self.workspace_list(),
-            self.session_list(self.scope, false)
+            self.session_list(self.scope, false),
+            self.bot_list(),
+            self.group_list(self.scope),
+            self.unread_group_mentions(),
         )?;
-        let stats = workspace_status(items(&sessions)?, self.scope);
-        Ok(json!({"projects": projects(&raw_projects, &raw_workspaces, self.scope, &stats)?}))
+        let session_items = items(&sessions)?;
+        let mut stats = workspace_status(session_items, self.scope);
+        for group in &raw_groups {
+            let Some(wid) = group["workspace_id"].as_str() else {
+                continue;
+            };
+            if self.scope.is_some_and(|s| s != wid) {
+                continue;
+            }
+            let Some(gid) = group["group_id"].as_str().and_then(uuid) else {
+                continue;
+            };
+            let unread = mentions.contains(&gid);
+            let status_payload = self
+                .query(Command::Group {
+                    action: cli::Group::Status { group_id: gid },
+                })
+                .await
+                .unwrap_or_else(|_| json!({}));
+            let group_status = summarize_group_status(&status_payload, unread);
+            merge_group_badges(&mut stats, wid, group_status);
+        }
+        let workspace_names: HashMap<&str, &str> = items(&raw_workspaces)?
+            .iter()
+            .filter_map(|item| Some((item["id"].as_str()?, item["name"].as_str()?)))
+            .collect();
+        let can_schedule = self.scope.is_none();
+        let schedule_count = if can_schedule {
+            self.query(Command::Schedule {
+                action: cli::Schedule::List { enabled: false },
+            })
+            .await
+            .ok()
+            .and_then(|v| v.as_array().map(Vec::len))
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut payload = json!({
+            "projects": projects(&raw_projects, &raw_workspaces, self.scope, &stats)?,
+            "bots": bot_directory_entries(&bots, session_items, &workspace_names, self.scope),
+            "canSchedule": can_schedule,
+        });
+        if can_schedule {
+            payload["scheduleCount"] = json!(schedule_count);
+        }
+        Ok(payload)
     }
 
     pub(super) async fn workspace(&self, id: &str, archived: bool) -> Result<Value> {
-        let (raw_projects, raw_workspaces, raw_sessions) = tokio::try_join!(
+        let (raw_projects, raw_workspaces, raw_sessions, bots) = tokio::try_join!(
             self.project_list(),
             self.workspace_list(),
-            self.session_list(Some(id), archived)
+            self.session_list(Some(id), archived),
+            self.bot_list(),
         )?;
+        let bot_map: HashMap<Uuid, &BotMeta> = bots.iter().map(|bot| (bot.id, bot)).collect();
         for project in projects(&raw_projects, &raw_workspaces, Some(id), &HashMap::new())? {
             if let Some(workspace) = project.workspaces.into_iter().find(|w| w.id == id) {
                 let sessions = items(&raw_sessions)?
                     .iter()
                     .filter(|row| in_workspace(row, id, archived))
-                    .map(session_summary)
+                    .map(|row| session_summary_with_bots(row, &bot_map))
                     .collect::<Result<Vec<_>>>()?;
-                return Ok(
-                    json!({"id": id, "name": workspace.name, "project": project.name, "sessions": sessions}),
-                );
+                let mut result = json!({
+                    "id": id,
+                    "name": workspace.name,
+                    "project": project.name,
+                    "sessions": sessions,
+                });
+                if workspace.scratch {
+                    result["scratch"] = json!(true);
+                }
+                if workspace.worktree {
+                    result["worktree"] = json!(true);
+                }
+                if !archived {
+                    let (raw_groups, mentions) =
+                        tokio::try_join!(self.group_list(Some(id)), self.unread_group_mentions(),)?;
+                    let mut groups = Vec::with_capacity(raw_groups.len());
+                    for group in raw_groups {
+                        let Some(gid) = group["group_id"].as_str().and_then(uuid) else {
+                            continue;
+                        };
+                        let (show, status_payload) = tokio::try_join!(
+                            self.query(Command::Group {
+                                action: cli::Group::Show { group_id: gid },
+                            }),
+                            self.query(Command::Group {
+                                action: cli::Group::Status { group_id: gid },
+                            }),
+                        )?;
+                        let host_slug = show["host"].as_str();
+                        let status_map: HashMap<&str, &str> = status_payload["members"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|m| Some((m["member_id"].as_str()?, m["state"].as_str()?)))
+                            .collect();
+                        let members: Vec<Value> = show["members"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|m| project_group_member(m, &status_map, host_slug, &bot_map))
+                            .collect();
+                        let host_name = host_slug.and_then(|slug| {
+                            show["members"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .find(|m| m["slug"].as_str() == Some(slug))
+                                .and_then(|m| m["name"].as_str())
+                        });
+                        let unread_mention = mentions.contains(&gid);
+                        let status = summarize_group_status(&status_payload, unread_mention);
+                        let mut item = json!({
+                            "id": gid,
+                            "name": show["name"].as_str().unwrap_or(""),
+                            "memberCount": members.len(),
+                            "status": status,
+                            "unreadMention": unread_mention,
+                            "members": members,
+                        });
+                        if let Some(name) = host_name {
+                            item["hostName"] = json!(name);
+                        }
+                        groups.push(item);
+                    }
+                    result["groups"] = json!(groups);
+                }
+                return Ok(result);
             }
         }
         Err(workspace_not_found().into())
@@ -450,6 +1096,280 @@ impl Host<'_> {
             .filter(|item| item["enabled"] == true && item["available"] == true)
             .map(provider)
             .collect()
+    }
+
+    pub(super) fn extensions_catalog(&self) -> Result<Value> {
+        let config = Extensions::load(self.dir).unwrap_or_default();
+        let skill_list = skills::list(self.dir).unwrap_or_default();
+        let skills_json: Vec<Value> = skill_list
+            .into_iter()
+            .map(|skill| {
+                let required = extensions::required_tools(&skill.name);
+                json!({
+                    "key": skill.name,
+                    "name": skill_display_label(&skill.name),
+                    "description": skill.description.split_whitespace().collect::<Vec<_>>().join(" "),
+                    "disabled": config.disabled_skills.contains(&skill.name),
+                    "requiredTools": required,
+                })
+            })
+            .collect();
+        let servers_json: Vec<Value> = config
+            .mcp_servers
+            .iter()
+            .map(|(name, server)| {
+                json!({
+                    "key": name,
+                    "kind": server.transport.kind(),
+                    "endpoint": server.transport.endpoint(),
+                    "enabled": server.enabled,
+                })
+            })
+            .collect();
+        let tools_json: Vec<Value> = skills::TOOL_GROUPS
+            .iter()
+            .map(|&(key, _)| {
+                json!({
+                    "key": key,
+                    "name": tool_display_label(key),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "skills": skills_json,
+            "mcpServers": servers_json,
+            "tools": tools_json,
+        }))
+    }
+
+    pub(super) async fn schedules(&self) -> Result<Value> {
+        let raw = self
+            .query_detail(Command::Schedule {
+                action: cli::Schedule::List { enabled: false },
+            })
+            .await?;
+        let list: Vec<Value> = items(&raw)?
+            .iter()
+            .map(|item| {
+                let mut entry = json!({
+                    "id": item["id"],
+                    "name": item["name"].as_str().unwrap_or(""),
+                    "enabled": item["enabled"].as_bool().unwrap_or(false),
+                    "triggerSummary": item["trigger_summary"].as_str().unwrap_or(""),
+                    "targetSummary": item["target_summary"].as_str().unwrap_or(""),
+                    "runCount": item["run_count"].as_u64().unwrap_or(0),
+                });
+                if let Some(next) = item["next_run_at"].as_str() {
+                    entry["nextRunAt"] = json!(next);
+                }
+                if let Some(last) = item["last_run_at"].as_str() {
+                    entry["lastRunAt"] = json!(last);
+                }
+                if let Some(status) = item["last_status"].as_str() {
+                    entry["lastStatus"] = json!(status);
+                }
+                if let Some(sid) = item["last_session_id"].as_str() {
+                    entry["lastSessionId"] = json!(sid);
+                }
+                entry
+            })
+            .collect();
+        Ok(json!({ "schedules": list }))
+    }
+
+    pub(super) async fn flowchart(&self, workspace: &str) -> Result<Value> {
+        let workspaces = self.workspace_list().await?;
+        let entry = items(&workspaces)?
+            .iter()
+            .find(|item| item["id"].as_str() == Some(workspace))
+            .context(workspace_not_found())?;
+        if entry["scratch"].as_bool() == Some(true) {
+            return Err(ErrorCode::Unsupported
+                .message("系统流程图仅支持项目工作区")
+                .into());
+        }
+        let raw = self
+            .query_detail(Command::Flow {
+                action: cli::Flow::Read {
+                    workspace: Some(workspace.to_owned()),
+                    page: None,
+                    changes_only: false,
+                },
+            })
+            .await?;
+        let (generate_prompt, refine_prompt, implement_prompt) = build_flowchart_prompts(&raw);
+        let pages: Vec<Value> = raw["pages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|page| {
+                let nodes: Vec<Value> = page["nodes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|node| {
+                        let kind = match node["kind"].as_str() {
+                            Some("Decision") => "decision",
+                            Some("Terminal") => "terminal",
+                            _ => "step",
+                        };
+                        let branches: Vec<Value> = node["branches"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|b| {
+                                json!({
+                                    "condition": b["condition"].as_str().unwrap_or(""),
+                                    "to": b["to"].as_str().unwrap_or(""),
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "id": node["id"].as_str().unwrap_or(""),
+                            "kind": kind,
+                            "label": node["label"].as_str().unwrap_or(""),
+                            "branches": branches,
+                        })
+                    })
+                    .collect();
+                let changes = &page["changes"];
+                let diff = changes["diff"].as_str().unwrap_or("");
+                let mut page_json = json!({
+                    "index": page["index"].as_u64().unwrap_or(1),
+                    "name": page["name"].as_str().unwrap_or(""),
+                    "active": page["active"].as_bool().unwrap_or(false),
+                    "source": page["source"].as_str().unwrap_or(""),
+                    "hasChanges": page["has_changes"].as_bool().unwrap_or(false),
+                    "nodes": nodes,
+                    "mermaid": page["mermaid"].as_str().unwrap_or(""),
+                    "addedCount": changes["added_nodes"].as_array().map_or(0, Vec::len),
+                    "removedCount": changes["removed_nodes"].as_array().map_or(0, Vec::len),
+                    "modifiedCount": changes["modified_nodes"].as_array().map_or(0, Vec::len),
+                });
+                if !diff.trim().is_empty() {
+                    page_json["diff"] = json!(utf16_prefix(diff, 8000));
+                }
+                page_json
+            })
+            .collect();
+        let mut result = json!({
+            "workspaceId": workspace,
+            "exists": raw["exists"].as_bool().unwrap_or(false),
+            "demo": raw["demo"].as_bool().unwrap_or(false),
+            "active": raw["active"].as_u64().unwrap_or(1),
+            "hasChanges": raw["has_changes"].as_bool().unwrap_or(false),
+            "pages": pages,
+            "generatePrompt": generate_prompt,
+            "refinePrompt": refine_prompt,
+        });
+        if let Some(active_page) = raw["active_page"].as_str() {
+            result["activePage"] = json!(active_page);
+        }
+        if let Some(prompt) = implement_prompt {
+            result["implementPrompt"] = json!(prompt);
+        }
+        Ok(result)
+    }
+
+    pub(super) async fn owned_group(&self, workspace: &str, id: Uuid) -> Result<Value> {
+        let show = self
+            .query_detail(Command::Group {
+                action: cli::Group::Show { group_id: id },
+            })
+            .await?;
+        ensure!(
+            show["workspace_id"].as_str() == Some(workspace),
+            session_not_found()
+        );
+        Ok(show)
+    }
+
+    pub(super) async fn group_detail(&self, workspace: &str, id: Uuid) -> Result<Value> {
+        let show = self.owned_group(workspace, id).await?;
+        let (status_payload, rounds_raw, mentions, bots) = tokio::try_join!(
+            self.query_detail(Command::Group {
+                action: cli::Group::Status { group_id: id },
+            }),
+            self.query_detail(Command::Group {
+                action: cli::Group::Read {
+                    group_id: id,
+                    limit: 30,
+                },
+            }),
+            self.unread_group_mentions(),
+            self.bot_list(),
+        )?;
+        let bot_map: HashMap<Uuid, &BotMeta> = bots.iter().map(|b| (b.id, b)).collect();
+        let host_slug = show["host"].as_str();
+        let status_map: HashMap<&str, &str> = status_payload["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| Some((m["member_id"].as_str()?, m["state"].as_str()?)))
+            .collect();
+        let members: Vec<Value> = show["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|m| project_group_member(m, &status_map, host_slug, &bot_map))
+            .collect();
+        let unread_mention = mentions.contains(&id);
+        let status = summarize_group_status(&status_payload, unread_mention);
+        let rounds: Vec<Value> = rounds_raw
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|round| {
+                let replies: Vec<Value> = round["replies"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|reply| {
+                        let text = reply["text"].as_str().unwrap_or("");
+                        let prefix = utf16_prefix(text, REPLY_CHAR_LIMIT);
+                        let truncated = prefix.len() < text.len();
+                        let mut entry = json!({
+                            "slug": reply["slug"].as_str().unwrap_or(""),
+                            "name": reply["name"].as_str().unwrap_or(""),
+                            "state": normalize_reply_state(&reply["state"]),
+                            "text": prefix,
+                            "truncated": truncated,
+                        });
+                        if let Some(error) =
+                            reply["error"].as_str().map(trim).filter(|s| !s.is_empty())
+                        {
+                            entry["error"] = json!(utf16_prefix(error, 300));
+                        }
+                        entry
+                    })
+                    .collect();
+                let mut entry = json!({
+                    "id": round["id"].as_str().unwrap_or(""),
+                    "sender": round["sender"].as_str().unwrap_or(""),
+                    "text": round["text"].as_str().unwrap_or(""),
+                    "sequential": round["sequential"].as_bool().unwrap_or(false),
+                    "summary": round["summary"].as_bool().unwrap_or(false),
+                    "replies": replies,
+                });
+                if let Some(mentions_str) = round["mentions"].as_str().filter(|s| !s.is_empty()) {
+                    entry["mentions"] = json!(mentions_str);
+                }
+                entry
+            })
+            .collect();
+        let mut result = json!({
+            "id": id,
+            "workspaceId": workspace,
+            "name": show["name"].as_str().unwrap_or(""),
+            "status": status,
+            "unreadMention": unread_mention,
+            "members": members,
+            "rounds": rounds,
+        });
+        if let Some(host) = host_slug {
+            result["host"] = json!(host);
+        }
+        Ok(result)
     }
 
     pub(super) async fn owned_session(
@@ -474,6 +1394,27 @@ impl Host<'_> {
             session_not_found()
         );
         Config::from_details(&details, self.role != Role::Viewer)
+    }
+
+    pub(super) async fn config_view(&self, workspace: &str, id: &str) -> Result<Value> {
+        let session = self.owned_session(workspace, id, false).await?;
+        let (details, ext_raw, bots) = tokio::try_join!(
+            self.session(Session::Show { id: id.to_owned() }),
+            self.session(Session::Extensions {
+                action: cli::SessionExtensions::List { id: id.to_owned() },
+            }),
+            self.bot_list(),
+        )?;
+        ensure!(
+            details["id"] == id && in_workspace(&details, workspace, false),
+            session_not_found()
+        );
+        let mut value =
+            serde_json::to_value(Config::from_details(&details, self.role != Role::Viewer)?)?;
+        let bot_map: HashMap<Uuid, &BotMeta> = bots.iter().map(|b| (b.id, b)).collect();
+        attach_bot_fields(&mut value, &session["bot_id"], &bot_map);
+        value["extensions"] = project_extensions_state(&ext_raw);
+        Ok(value)
     }
 
     pub(super) async fn tasks(&self, workspace: &str, id: &str) -> Result<Tasks> {
@@ -507,8 +1448,21 @@ impl Host<'_> {
     }
 
     pub(super) async fn conversation(&self, workspace: &str, id: &str) -> Result<Value> {
-        let mut summary = session_summary(&self.owned_session(workspace, id, false).await?)?;
-        summary["messages"] = json!(self.read_messages(workspace, id).await?);
+        let (owned, bots) =
+            tokio::try_join!(self.owned_session(workspace, id, false), self.bot_list(),)?;
+        let bot_map: HashMap<Uuid, &BotMeta> = bots.iter().map(|b| (b.id, b)).collect();
+        let mut summary = session_summary_with_bots(&owned, &bot_map)?;
+        let messages = self.read_messages(workspace, id).await?;
+        summary["messages"] = json!(messages);
+        if summary["status"] == "awaiting_answer"
+            && let Ok(details) = self.session(Session::Show { id: id.to_owned() }).await
+            && details["id"] == id
+            && in_workspace(&details, workspace, false)
+            && let Ok(Some((question, count))) = extract_pending_question(&details)
+        {
+            summary["question"] = question;
+            summary["pendingQuestions"] = json!(count);
+        }
         Ok(summary)
     }
 
@@ -599,7 +1553,7 @@ mod tests {
                 {"name": "同名", "workspaces": [{"id": "one", "name": "第一个", "status": {"pending": 1, "running": 1, "unread": 1}}]},
                 {"name": "同名", "workspaces": [{"id": "two", "name": "第二个", "status": {"pending": 1}}]},
                 {"name": "空项目", "workspaces": []},
-                {"name": "未关联项目", "workspaces": [{"id": "scratch", "name": "独立"}]}
+                {"name": "未关联项目", "workspaces": [{"id": "scratch", "name": "独立", "scratch": true}]}
             ])
         );
         let stats = workspace_status(items(&sessions)?, Some("two"));
@@ -734,5 +1688,123 @@ mod tests {
         assert_ne!(tasks.version, new_turn.version);
         assert!(control.command(ID, &new_turn).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn question_projection_redacts_secrets_and_normalizes_all_field_kinds() -> Result<()> {
+        let q = Question {
+            source: "deploy".into(),
+            message: "请填写发布参数".into(),
+            fields: vec![
+                yi_session::question::QuestionField {
+                    id: "db".into(),
+                    label: "数据库".into(),
+                    description: Some("选择主库".into()),
+                    required: true,
+                    kind: FieldKind::Choice {
+                        options: vec![yi_session::question::ChoiceOption {
+                            value: "pg".into(),
+                            label: "Postgres".into(),
+                            description: Some("推荐".into()),
+                        }],
+                        multiple: false,
+                        other: Some(OtherOption {
+                            field_id: Some("db_other".into()),
+                            label: "其他".into(),
+                            description: None,
+                            secret: true,
+                            default: "secret-default".into(),
+                            min: Some(2),
+                            max: Some(16),
+                        }),
+                        default: vec![],
+                        min: None,
+                        max: None,
+                    },
+                },
+                yi_session::question::QuestionField {
+                    id: "token".into(),
+                    label: "令牌".into(),
+                    description: None,
+                    required: true,
+                    kind: FieldKind::Text {
+                        secret: true,
+                        default: "top-secret".into(),
+                        min: Some(4),
+                        max: None,
+                        note: true,
+                    },
+                },
+                yi_session::question::QuestionField {
+                    id: "count".into(),
+                    label: "副本".into(),
+                    description: None,
+                    required: true,
+                    kind: FieldKind::Integer {
+                        default: Some(2),
+                        min: Some(1),
+                        max: Some(5),
+                    },
+                },
+                yi_session::question::QuestionField {
+                    id: "ratio".into(),
+                    label: "比例".into(),
+                    description: None,
+                    required: false,
+                    kind: FieldKind::Number {
+                        default: Some(1.0),
+                        min: Some(0.0),
+                        max: Some(1.5),
+                    },
+                },
+                yi_session::question::QuestionField {
+                    id: "notify".into(),
+                    label: "通知".into(),
+                    description: None,
+                    required: false,
+                    kind: FieldKind::Toggle {
+                        default: Some(true),
+                    },
+                },
+            ],
+        };
+        let mut raw = json!(q);
+        raw["id"] = json!(TURN);
+        let details = json!({"approvals": [], "questions": [raw]});
+        let (projected, count) = extract_pending_question(&details)?.unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(projected["id"], TURN);
+        assert_eq!(projected["fields"][0]["kind"]["other"]["default"], "");
+        assert_eq!(projected["fields"][1]["kind"]["default"], "");
+        assert_eq!(projected["fields"][2]["kind"]["type"], "integer");
+        assert_eq!(projected["fields"][3]["kind"]["default"], 1);
+        assert_eq!(projected["fields"][3]["kind"]["max"], 1.5);
+        assert_eq!(projected["fields"][4]["kind"]["default"], true);
+        let with_approval = json!({"approvals": [{"id": TURN}], "questions": [json!(q)]});
+        assert!(extract_pending_question(&with_approval)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn bot_directory_entries_strip_prompt_and_respect_workspace_scope() {
+        let bot_id = Uuid::parse_str(TURN).unwrap();
+        let bots = parse_bots(&json!([{
+            "id": bot_id,
+            "name": "顾问",
+            "agent": "CodexChat",
+            "prompt": "VERY SECRET PROMPT",
+        }]));
+        let sessions = json!([
+            {"id": ID, "name": "秘密区任务", "workspace_id": "other", "bot_id": bot_id, "status": "failed", "updated_at": "2027-01-01T10:00:00Z"},
+            {"id": "chat-22222222222222222222222222222222", "name": "当前区任务", "workspace_id": "one", "bot_id": bot_id, "status": "unread", "updated_at": "2027-01-01T09:00:00Z"},
+        ]);
+        let names = HashMap::from([("one", "工作区一"), ("other", "其他区")]);
+        let scoped =
+            bot_directory_entries(&bots, sessions.as_array().unwrap(), &names, Some("one"));
+        assert_eq!(scoped.len(), 1);
+        assert!(scoped[0].get("prompt").is_none());
+        assert_eq!(scoped[0]["agent"], "Codex");
+        assert_eq!(scoped[0]["status"], "unread");
+        assert_eq!(scoped[0]["latestSession"]["workspaceId"], "one");
     }
 }

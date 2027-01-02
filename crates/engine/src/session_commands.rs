@@ -248,10 +248,10 @@ pub fn respond(core: &mut Session, sender: Option<&str>, action: cli::Session) -
                 .questions()
                 .front()
                 .filter(|(id, _)| *id == request)
-                .context(t(
+                .context(ErrorCode::Conflict.message(t(
                     "The current question has changed; please re-read the session",
                     "当前问题已变化，请重新读取会话",
-                ))?;
+                )))?;
             let answer = match (values, decline, cancel) {
                 (Some(values), false, false) => question.answer_from_json(&values)?,
                 (None, true, false) => Answer::Decline,
@@ -267,10 +267,10 @@ pub fn respond(core: &mut Session, sender: Option<&str>, action: cli::Session) -
     };
     ensure!(
         core.send(input, None)?,
-        t(
+        ErrorCode::Conflict.message(t(
             "The request has ended or options have changed; please re-read the session",
             "请求已结束或选项已变化，请重新读取会话"
-        )
+        ))
     );
     Ok(json!({"accepted": true, "request_id": request}))
 }
@@ -292,6 +292,13 @@ pub fn subscribe(
                 history,
             }
         }
+        cli::Session::WatchGroup { id } => {
+            ensure!(
+                library.group(id).is_some(),
+                ErrorCode::SessionNotFound.message(t("Group chat not found", "找不到指定群聊"))
+            );
+            Topic::Group { id }
+        }
         cli::Session::WatchList {
             workspace,
             archived,
@@ -311,12 +318,23 @@ pub fn subscribe(
     Ok(subscriptions.subscribe(topic, client, initial))
 }
 
-pub fn watch_snapshot(
+pub struct GroupMemberWatchState<'a> {
+    pub status: &'static str,
+    pub stream_len: usize,
+    pub pending_approvals: usize,
+    pub pending_questions: usize,
+    pub updated_at: Option<chrono::DateTime<chrono::Local>>,
+    pub error: Option<&'a str>,
+}
+
+pub fn watch_snapshot<'a>(
     topic: &Topic,
     library: &Library,
     session: impl Fn(&Conversation, bool) -> Result<Value>,
     list: impl Fn(&ListScope) -> Result<Value>,
+    group_member: impl Fn(&Conversation) -> GroupMemberWatchState<'a>,
 ) -> Result<Value> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
     match topic {
         Topic::List(scope) => list(scope),
         Topic::Session { slug, history } => {
@@ -329,6 +347,41 @@ pub fn watch_snapshot(
             let mut value = session(task, *history)?;
             value["workspace_id"] = json!(area.id);
             Ok(value)
+        }
+        Topic::Group { id } => {
+            let (area, group) = library.group(*id).context(
+                ErrorCode::SessionNotFound.message(t("Group chat not found", "找不到指定群聊")),
+            )?;
+            let mut revision = DefaultHasher::new();
+            (&area.id, &group.name, &group.host).hash(&mut revision);
+            for member in &group.members {
+                (
+                    &member.slug,
+                    &member.name,
+                    &member.model,
+                    format!("{:?}", member.effort),
+                    &member.fast,
+                )
+                    .hash(&mut revision);
+                if let Some(task) = area.sessions.iter().find(|s| s.slug == member.slug) {
+                    let row = group_member(task);
+                    (
+                        task.bot_id,
+                        row.status,
+                        row.stream_len,
+                        row.pending_approvals,
+                        row.pending_questions,
+                        row.updated_at,
+                        row.error,
+                    )
+                        .hash(&mut revision);
+                }
+            }
+            Ok(json!({
+                "group_id": id,
+                "workspace_id": area.id,
+                "revision": format!("{:016x}", revision.finish()),
+            }))
         }
     }
 }
@@ -360,6 +413,18 @@ pub fn list_snapshot<'a>(
         for bot in &library.global_bots {
             (bot.id, &bot.name, bot.agent).hash(&mut revision);
         }
+    } else if matches!(scope, ListScope::Directory)
+        || matches!(
+            scope,
+            ListScope::Workspace {
+                archived: false,
+                ..
+            }
+        )
+    {
+        for bot in &library.global_bots {
+            (bot.id, &bot.name, bot.agent, &bot.avatar).hash(&mut revision);
+        }
     }
     let mut found = false;
     for project in &library.projects {
@@ -379,6 +444,56 @@ pub fn list_snapshot<'a>(
             (&area.id, &area.name).hash(&mut revision);
             if matches!(scope, ListScope::All) {
                 area.worktree.hash(&mut revision);
+            } else if matches!(scope, ListScope::Directory) {
+                area.worktree.is_some().hash(&mut revision);
+            }
+            if matches!(scope, ListScope::Directory)
+                || matches!(
+                    scope,
+                    ListScope::Workspace {
+                        archived: false,
+                        ..
+                    }
+                )
+            {
+                for group in &area.groups {
+                    if matches!(scope, ListScope::Directory) {
+                        (group.id, &group.name, group.members.len()).hash(&mut revision);
+                        for member in &group.members {
+                            if let Some(task) = area.sessions.iter().find(|s| s.slug == member.slug)
+                            {
+                                let row = state(task);
+                                if !matches!(row.status, "offline" | "ready") {
+                                    row.status.hash(&mut revision);
+                                }
+                            }
+                        }
+                    } else {
+                        (group.id, &group.name, &group.host).hash(&mut revision);
+                        for member in &group.members {
+                            (
+                                &member.slug,
+                                &member.name,
+                                &member.model,
+                                format!("{:?}", member.effort),
+                                &member.fast,
+                            )
+                                .hash(&mut revision);
+                            if let Some(task) = area.sessions.iter().find(|s| s.slug == member.slug)
+                            {
+                                let row = state(task);
+                                (
+                                    task.bot_id,
+                                    row.status,
+                                    row.queue_count,
+                                    row.updated_at,
+                                    row.error,
+                                )
+                                    .hash(&mut revision);
+                            }
+                        }
+                    }
+                }
             }
             for task in &area.sessions {
                 if task.is_group_member() || archived.is_some_and(|value| task.archived != value) {
@@ -403,6 +518,15 @@ pub fn list_snapshot<'a>(
                     row.error,
                 )
                     .hash(&mut revision);
+                if matches!(scope, ListScope::Workspace { .. }) {
+                    (
+                        task.bot_id,
+                        task.extensions
+                            .as_ref()
+                            .map(|ext| (&ext.skills, &ext.mcp_servers, &ext.tools)),
+                    )
+                        .hash(&mut revision);
+                }
                 if matches!(scope, ListScope::All) {
                     // 运行、排队或出错时，状态字符串无法单独反映未读标记。
                     (
@@ -529,6 +653,8 @@ pub fn snapshot<'a>(
         "session_id": task.slug,
         "name": task.name,
         "agent": task.agent.name(),
+        "bot_id": task.bot_id,
+        "extensions": task.extensions,
         "status": status,
         "config_revision": config_revision,
         "configurable": configurable,

@@ -3,7 +3,15 @@ import {
   type JSX, type ListRef, type ViewStyle,
 } from "nsh";
 import { Button, Input, NavPage, Select, TextView } from "nsh/base";
-import type { Choice, Client, ConfigField, Conversation, Project, Provider, Session, SessionConfig, SessionOptions, Workspace, WorkspaceEntry, WorkspaceStatus } from "./api";
+import type {
+  BotSummary, Choice, Client, ConfigField, Conversation, CreateGroupMember, ExtensionsCatalog, ExtensionSelection,
+  GroupSendMode, GroupSummary, PendingQuestion, Project, Provider, QuestionAnswerSubmission,
+  Session, SessionConfig, SessionExtensionsState, SessionOptions, Workspace, WorkspaceEntry, WorkspaceStatus,
+} from "./api";
+import { ApiError } from "./api";
+import { AgentBadge, agentName, BotPixelAvatar, GroupAvatarStack, SegmentedControl } from "./avatars";
+import { ExtensionPickerCard, emptyExtensions } from "./extensions";
+import { createQuestionState, QuestionCard } from "./questions";
 import type { Workbench } from "./channel";
 import { pageSync, type PageReader } from "./sync";
 import { color, field, layout, type } from "./styles";
@@ -42,11 +50,17 @@ const paths = {
     [[4, 8], [12, 8]], [[16, 8], [20, 8]],
     [[4, 16], [8, 16]], [[12, 16], [20, 16]],
   ],
+  question: [[[9.3, 9.2], [9.8, 7.6], [12, 7.1], [14.1, 7.7], [14.5, 9.5], [13.5, 11.1], [12, 12], [12, 13.7]], [[12, 16.6], [12, 16.8]]],
+  branch: [[[6, 3], [6, 15]], [[18, 9], [18, 12], [15, 15], [9, 15]]],
+  flow: [[[4, 6], [10, 6], [10, 11], [4, 11], [4, 6]], [[14, 13], [20, 13], [20, 18], [14, 18], [14, 13]], [[10, 8.5], [17, 8.5], [17, 13]]],
+  stop: [[[7, 7], [17, 7], [17, 17], [7, 17], [7, 7]]],
+  sparkles: [[[12, 3], [14, 9], [20, 11], [14, 13], [12, 19], [10, 13], [4, 11], [10, 9], [12, 3]], [[19, 4], [19, 7]], [[17.5, 5.5], [20.5, 5.5]]],
+  users: [[[4, 20], [4, 17], [6, 15], [12, 15], [14, 17], [14, 20]], [[16, 15], [19, 15], [20.5, 16.5], [20.5, 20]]],
 };
 
 type IconName = keyof typeof paths | "brand";
 
-function Icon(props: { name: IconName; size?: number; tint?: string; spin?: boolean }) {
+export function Icon(props: { name: IconName; size?: number; tint?: string; spin?: boolean }) {
   const spinning = () => props.name === "loader" || props.spin === true;
   return (
     <Canvas
@@ -92,9 +106,19 @@ function Icon(props: { name: IconName; size?: number; tint?: string; spin?: bool
         } else if (props.name === "search") {
           ctx.moveTo(17.5, 10.5);
           ctx.arc(10.5, 10.5, 7, 0, Math.PI * 2);
-        } else if (props.name === "info" || props.name === "alert" || props.name === "checkCircle" || props.name === "clock") {
+        } else if (props.name === "info" || props.name === "alert" || props.name === "checkCircle" || props.name === "clock" || props.name === "question") {
           ctx.moveTo(21.2, 12);
           ctx.arc(12, 12, 9.2, 0, Math.PI * 2);
+        } else if (props.name === "branch") {
+          ctx.moveTo(8.5, 18);
+          ctx.arc(6, 18, 2.5, 0, Math.PI * 2);
+          ctx.moveTo(20.5, 6.5);
+          ctx.arc(18, 6.5, 2.5, 0, Math.PI * 2);
+        } else if (props.name === "users") {
+          ctx.moveTo(12, 8);
+          ctx.arc(9, 8, 3, 0, Math.PI * 2);
+          ctx.moveTo(19, 8.5);
+          ctx.arc(16.7, 8.5, 2.3, 0, Math.PI * 2);
         } else if (props.name === "loader") {
           ctx.lineWidth = 2.2;
           ctx.arc(12, 12, 8.2, -Math.PI * 0.5, Math.PI, false);
@@ -280,7 +304,7 @@ export function ConnectionScreen(props: {
 const statuses = new Map<string, string>([
   ["awaiting_approval", "待审批"], ["awaiting_answer", "待回答"], ["running", "处理中"],
   ["connecting", "连接中"], ["queued", "排队中"], ["submitted", "已发送"], ["unread", "有新回复"],
-  ["ready", "就绪"], ["offline", "未连接"], ["failed", "失败"], ["archived", "已归档"],
+  ["ready", "就绪"], ["idle", "空闲"], ["offline", "未连接"], ["failed", "失败"], ["archived", "已归档"],
 ]);
 
 const filters = ["全部", "进行中", "待处理", "未读"] as const;
@@ -445,10 +469,6 @@ function filterAccent(label: SessionFilter) {
   return color.secondary;
 }
 
-function agentName(agent: string) {
-  return agent.toLowerCase() === "codex" ? "Codex" : agent.trim() || "助手";
-}
-
 function SearchField(props: { id: string; label: string; value: string; onChange: (value: string) => void }) {
   return (
     <View style={{ justifyContent: "center" }}>
@@ -479,18 +499,101 @@ function projectHeaderLabel(name: string, expanded: boolean, occurrence: number,
 
 export function DirectoryScreen(props: {
   name: string; role: Workbench["role"]; online: boolean;
+  writable: boolean;
   projects: Project[] | null;
+  bots: BotSummary[];
+  canSchedule: boolean;
+  scheduleCount?: number;
   currentId: string | null;
   refreshing: boolean;
   error: string;
   onRefresh: () => void;
   onDisconnect: () => void;
+  onOpenSchedules: () => void;
+  onOpenBotSession: (workspaceId: string, workspaceName: string, sessionId: string) => void;
+  onStartBot: (botId: string, workspaceId: string, workspaceName: string, text?: string) => Promise<void>;
   onOpen: (entry: WorkspaceEntry, initialFilter?: SessionFilter) => void;
 }) {
   const query = signal("");
   const statusFilter = signal<SessionFilter>("全部");
   const collapsed = signal<Set<string>>(new Set());
+  const botsCollapsed = signal(false);
+  const selectedBot = signal<BotSummary | null>(null);
+  const botTargetWs = signal("");
+  const botPrompt = signal("");
+  const startingBot = signal(false);
+  const botError = signal("");
   const filtering = () => !!query().trim() || statusFilter() !== "全部";
+
+  const allWorkspaceOptions = () => {
+    const list: { id: string; label: string; name: string; scratch: boolean }[] = [];
+    for (const project of props.projects ?? []) {
+      for (const entry of project.workspaces) {
+        const scratch = entry.scratch === true || project.name === "未关联项目";
+        list.push({
+          id: entry.id,
+          name: entry.name,
+          label: scratch ? `对话 · ${entry.name}` : `${project.name} / ${entry.name}`,
+          scratch,
+        });
+      }
+    }
+    return list.sort((a, b) => Number(b.scratch) - Number(a.scratch));
+  };
+
+  function openBotSheet(bot: BotSummary) {
+    selectedBot.set(bot);
+    botError.set("");
+    botPrompt.set("");
+    const options = allWorkspaceOptions();
+    const preferred = options.find((w) => w.scratch) ?? options[0];
+    botTargetWs.set(preferred?.id ?? "");
+  }
+
+  async function launchBot() {
+    const bot = selectedBot();
+    const ws = allWorkspaceOptions().find((w) => w.id === botTargetWs());
+    if (!bot || !ws || startingBot()) return;
+    startingBot.set(true);
+    botError.set("");
+    try {
+      await props.onStartBot(bot.id, ws.id, ws.name, botPrompt().trim() || undefined);
+      selectedBot.set(null);
+      botPrompt.set("");
+    } catch (reason) {
+      botError.set(reason instanceof Error && reason.message.trim() ? reason.message : "无法启动 Bot 会话。");
+    } finally {
+      startingBot.set(false);
+    }
+  }
+
+  function botDotColor(status?: string) {
+    switch (status) {
+      case "awaiting_approval":
+      case "awaiting_answer": return color.warning;
+      case "failed": return color.danger;
+      case "running":
+      case "connecting":
+      case "queued":
+      case "submitted": return color.accent;
+      case "unread": return color.success;
+      default: return undefined;
+    }
+  }
+
+  function botSubtitle(bot: BotSummary) {
+    if (bot.status && statuses.has(bot.status)) return statuses.get(bot.status)!;
+    return agentName(bot.agent);
+  }
+
+  const matchedBots = () => {
+    const term = query().trim().toLowerCase();
+    return props.bots.filter((bot) => {
+      if (statusFilter() !== "全部" && (!bot.status || statusGroup(bot.status) !== statusFilter())) return false;
+      if (!term) return true;
+      return bot.name.toLowerCase().includes(term) || agentName(bot.agent).toLowerCase().includes(term);
+    });
+  };
 
   function toggleProject(key: string) {
     if (filtering()) return;
@@ -525,7 +628,7 @@ export function DirectoryScreen(props: {
   };
 
   const indexed = (): DirectoryProject[] => {
-    const projects = props.projects ?? [];
+    const projects = (props.projects ?? []).filter((project) => project.name !== "未关联项目");
     const totals = new Map<string, number>();
     for (const project of projects) totals.set(project.name, (totals.get(project.name) ?? 0) + 1);
     const seen = new Map<string, number>();
@@ -540,6 +643,18 @@ export function DirectoryScreen(props: {
         total: totals.get(project.name) ?? 1,
       };
     });
+  };
+
+  const scratchEntries = () => {
+    const term = query().trim().toLowerCase();
+    const activeFilter = statusFilter();
+    return (props.projects ?? [])
+      .filter((project) => project.name === "未关联项目")
+      .flatMap((project) => project.workspaces)
+      .filter((entry) =>
+        workspaceMatchesFilter(entry, activeFilter) &&
+        (!term || "随手对话".includes(term) || entry.name.toLowerCase().includes(term)),
+      );
   };
 
   const filtered = () => {
@@ -571,6 +686,14 @@ export function DirectoryScreen(props: {
               <Text style={{ ...type.small, flexShrink: 0 }}>{props.online ? "· " + roleNames[props.role] : "· 离线 · 只读缓存"}</Text>
             </View>
           </View>
+          {props.canSchedule ? (
+            <Action
+              label={props.scheduleCount ? `定时任务（${props.scheduleCount}）` : "定时任务"}
+              icon="clock"
+              iconOnly
+              onPress={props.onOpenSchedules}
+            />
+          ) : null}
           <Action label={props.refreshing ? "正在刷新" : "刷新目录"} icon="refresh" iconOnly disabled={props.refreshing} busy={props.refreshing} onPress={props.onRefresh} />
           <Action label="切换工作台" icon="leave" iconOnly onPress={props.onDisconnect} />
         </View>
@@ -620,7 +743,115 @@ export function DirectoryScreen(props: {
         contentStyle={{ paddingTop: 12, paddingBottom: 16 + safeArea().bottom }}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
-        empty={() => (
+        header={() => (
+          <View>
+            {(matchedBots().length > 0 || scratchEntries().length > 0) ? (
+              <View style={{ ...layout.column, gap: 12, paddingBottom: 12 }}>
+            {matchedBots().length > 0 ? (
+              <View style={{ gap: 6 }}>
+                <Button
+                  accessibilityLabel={`${botsCollapsed() && !filtering() ? "展开" : "折叠"} Bots`}
+                  expanded={filtering() || !botsCollapsed()}
+                  disabled={filtering()}
+                  onPress={() => botsCollapsed.update((v) => !v)}
+                  style={{ ...layout.row, gap: 6, minHeight: 32, paddingHorizontal: 4, borderRadius: 8 }}
+                  activeStyle={{ backgroundColor: color.accentWash }}
+                >
+                  <Icon name={!filtering() && botsCollapsed() ? "next" : "down"} size={13} tint={color.secondary} />
+                  <Text style={{ ...type.small, fontWeight: 700, color: color.secondary }}>Bots</Text>
+                  <Text style={{ ...type.small, fontSize: 11 }}>{String(matchedBots().length)}</Text>
+                </Button>
+                {filtering() || !botsCollapsed() ? (
+                  <View style={{ ...layout.row, flexWrap: "wrap", gap: 8 }}>
+                    {matchedBots().map((bot) => (
+                      <Button
+                        accessibilityLabel={`Bot ${bot.name}`}
+                        onPress={() => openBotSheet(bot)}
+                        style={{
+                          ...layout.row,
+                          gap: 8,
+                          width: "48%",
+                          flexGrow: 1,
+                          minWidth: 132,
+                          minHeight: 52,
+                          paddingHorizontal: 10,
+                          paddingVertical: 8,
+                          borderRadius: 12,
+                          backgroundColor: color.panel,
+                          borderWidth: 1,
+                          borderColor: color.line,
+                        }}
+                        activeStyle={{ backgroundColor: color.accentWash }}
+                        focusVisibleStyle={layout.focus}
+                      >
+                        <BotPixelAvatar
+                          avatar={bot.avatar}
+                          size={30}
+                          radius={8}
+                          dotColor={botDotColor(bot.status)}
+                          ringColor={color.page}
+                        />
+                        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                          <Text style={{ ...type.label, fontSize: 13.5, lineHeight: 18, numberOfLines: 1 }}>{bot.name}</Text>
+                          <Text style={{
+                            ...type.small, fontSize: 11, lineHeight: 15, numberOfLines: 1,
+                            color: botDotColor(bot.status) ?? color.secondary,
+                          }}>{botSubtitle(bot)}</Text>
+                        </View>
+                      </Button>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
+            {scratchEntries().length > 0 ? (
+              <View style={{ gap: 4 }}>
+                <Text style={{ ...type.small, fontWeight: 700, paddingHorizontal: 4 }}>随手对话</Text>
+                <View style={{ ...layout.card, paddingVertical: 4, paddingHorizontal: 6, gap: 2 }}>
+                  {scratchEntries().map((entry) => {
+                    const current = props.currentId === entry.id;
+                    return (
+                      <View style={{
+                        ...layout.row,
+                        gap: 6,
+                        minHeight: 48,
+                        paddingRight: 8,
+                        borderRadius: 10,
+                        backgroundColor: current ? color.accentWash : undefined,
+                      }}>
+                        <Button
+                          onPress={() => props.onOpen(entry, statusFilter())}
+                          accessibilityLabel={`${entry.name}${current ? "，当前工作区" : ""}`}
+                          style={{ ...layout.row, flex: 1, minWidth: 0, gap: 9, minHeight: 48, paddingLeft: 8, paddingRight: 4, paddingVertical: 8, borderRadius: 10 }}
+                          activeStyle={{ backgroundColor: color.accentWash }}
+                        >
+                          <Icon name="chat" size={18} tint={current ? color.accent : color.secondary} />
+                          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                            <Text style={{ ...type.body, color: color.ink, fontWeight: current ? 600 : 500, numberOfLines: 1 }}>{entry.name}</Text>
+                            <View style={{ ...layout.row, gap: 6 }}>
+                              {current ? <Text style={{ ...type.small, fontSize: 11, color: color.accent }}>当前工作区</Text> : null}
+                              {(entry.groups ?? 0) > 0 ? <Text style={{ ...type.small, fontSize: 11, color: color.info }}>{`${entry.groups} 个群聊`}</Text> : null}
+                            </View>
+                          </View>
+                        </Button>
+                        <WorkspaceStatusPills
+                          status={entry.status}
+                          workspaceName={entry.name}
+                          onSelect={(selected) => props.onOpen(entry, selected)}
+                        />
+                        <Icon name="next" size={16} tint={color.secondary} />
+                      </View>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+              </View>
+            ) : null}
+          </View>
+        )}
+        empty={() => (matchedBots().length > 0 || scratchEntries().length > 0) ? <View style={{ height: 0 }} /> : (
           <View style={layout.column}>
             <EmptyState icon="folder" title={props.projects === null
               ? props.error ? "暂时无法加载项目与工作区" : "正在加载项目与工作区…"
@@ -687,10 +918,16 @@ export function DirectoryScreen(props: {
                           style={{ ...layout.row, flex: 1, minWidth: 0, gap: 9, minHeight: 48, paddingLeft: 9, paddingRight: 4, paddingVertical: 8, borderRadius: 10 }}
                           activeStyle={{ backgroundColor: color.accentWash }} focusVisibleStyle={layout.focus}
                         >
-                          <Icon name="layers" size={18} tint={current ? color.accent : color.secondary} />
+                          <Icon name={entry.worktree ? "branch" : "layers"} size={18} tint={current ? color.accent : entry.worktree ? color.info : color.secondary} />
                           <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
                             <Text style={{ ...type.body, numberOfLines: 2, fontWeight: current ? 600 : 400 }}>{entry.name}</Text>
-                            {current ? <Text style={{ ...type.small, fontSize: 11, lineHeight: 15, color: color.accent }}>当前工作区</Text> : null}
+                            {(current || entry.worktree || (entry.groups ?? 0) > 0) ? (
+                              <View style={{ ...layout.row, flexWrap: "wrap", gap: 6 }}>
+                                {current ? <Text style={{ ...type.small, fontSize: 11, lineHeight: 15, color: color.accent }}>当前工作区</Text> : null}
+                                {entry.worktree ? <Text style={{ ...type.small, fontSize: 11, lineHeight: 15, color: color.info }}>工作树</Text> : null}
+                                {(entry.groups ?? 0) > 0 ? <Text style={{ ...type.small, fontSize: 11, lineHeight: 15, color: color.secondary }}>{`${entry.groups} 个群聊`}</Text> : null}
+                              </View>
+                            ) : null}
                           </View>
                         </Button>
                         <WorkspaceStatusPills
@@ -708,6 +945,93 @@ export function DirectoryScreen(props: {
           );
         }}
       </List>
+      {selectedBot() ? (
+        <View style={{
+          ...layout.dock,
+          backgroundColor: color.floating,
+          borderTopWidth: 1,
+          borderColor: color.accentEdge,
+          boxShadow: `0 -6px 20px ${color.shadow}`,
+        }}>
+          <View style={{
+            ...layout.column,
+            gap: 10,
+            paddingTop: 12,
+            paddingBottom: 12 + (keyboardFrame().height > 0 ? 0 : safeArea().bottom),
+          }}>
+            <View style={{ ...layout.row, gap: 10 }}>
+              <BotPixelAvatar avatar={selectedBot()!.avatar} size={40} radius={11} dotColor={botDotColor(selectedBot()!.status)} ringColor={color.floating} />
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={{ ...type.heading, fontSize: 16, numberOfLines: 1 }}>{selectedBot()!.name}</Text>
+                <Text style={type.small}>{agentName(selectedBot()!.agent)}</Text>
+              </View>
+              <Action label="关闭 Bot 面板" icon="close" iconOnly onPress={() => selectedBot.set(null)} />
+            </View>
+            {botError() ? <Notice message={botError()} /> : null}
+            {selectedBot()!.latestSession ? (
+              <Button
+                accessibilityLabel={`打开最近话题 ${selectedBot()!.latestSession!.name}`}
+                onPress={() => {
+                  const latest = selectedBot()!.latestSession!;
+                  selectedBot.set(null);
+                  props.onOpenBotSession(latest.workspaceId, latest.workspaceName, latest.sessionId);
+                }}
+                style={{
+                  ...layout.row, gap: 8, minHeight: 46, paddingHorizontal: 12, borderRadius: 11,
+                  backgroundColor: color.accentWash, borderWidth: 1, borderColor: color.accentEdge,
+                }}
+                activeStyle={{ backgroundColor: color.selected }}
+              >
+                <Icon name="chat" size={16} tint={color.accent} />
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={{ ...type.label, fontSize: 13.5, numberOfLines: 1 }}>{`继续：${selectedBot()!.latestSession!.name}`}</Text>
+                  <Text style={{ ...type.small, fontSize: 11 }}>{selectedBot()!.latestSession!.workspaceName}</Text>
+                </View>
+                <Status value={selectedBot()!.latestSession!.status} />
+              </Button>
+            ) : null}
+            {props.writable && allWorkspaceOptions().length > 0 ? (
+              <View style={{ gap: 8 }}>
+                <Select
+                  accessibilityLabel="目标工作区"
+                  items={allWorkspaceOptions().map((w) => ({ value: w.id, title: w.label }))}
+                  value={botTargetWs()}
+                  onChange={({ value }) => { if (value) botTargetWs.set(value); }}
+                  popupStyle={{ ...layout.card, backgroundColor: color.floating, padding: 8 }}
+                  backdropStyle={{ backgroundColor: "#0B0E1F66" }}
+                  itemStyle={{ ...type.body, minHeight: 44, paddingHorizontal: 12, borderRadius: 10 }}
+                  trigger={
+                    <View style={{
+                      ...layout.row, justifyContent: "space-between", minHeight: 42,
+                      paddingHorizontal: 12, borderRadius: 10, backgroundColor: color.inset,
+                      borderWidth: 1, borderColor: color.line,
+                    }}>
+                      <Text style={{ ...type.small, flexShrink: 0 }}>目标工作区</Text>
+                      <Text style={{ ...type.body, fontSize: 13.5, color: color.accent, numberOfLines: 1 }}>
+                        {allWorkspaceOptions().find((w) => w.id === botTargetWs())?.label ?? "选择工作区"}
+                      </Text>
+                    </View>
+                  }
+                />
+                <Input
+                  accessibilityLabel="补充指令"
+                  placeholder="补充指令（选填，留空直接按 Bot 提示启动）"
+                  value={botPrompt()}
+                  onChange={({ value }) => botPrompt.set(value)}
+                  style={{ ...field, minHeight: 42, paddingVertical: 9, fontSize: 14 }}
+                />
+                <Action
+                  label={startingBot() ? "正在启动…" : "发起新 Bot 对话"}
+                  primary
+                  disabled={startingBot() || !botTargetWs()}
+                  busy={startingBot()}
+                  onPress={() => { void launchBot(); }}
+                />
+              </View>
+            ) : null}
+          </View>
+        </View>
+      ) : null}
     </Screen>
   );
 }
@@ -858,6 +1182,8 @@ export function WorkspaceScreen(props: {
   onBack: () => void;
   onDisconnect: () => void;
   onOpen: (id: string) => void;
+  onOpenGroup: (id: string) => void;
+  onOpenFlowchart?: () => void;
   onNew: () => void;
 }) {
   const query = signal("");
@@ -942,8 +1268,11 @@ export function WorkspaceScreen(props: {
     }
   }
 
+  const groups = () => props.archived ? [] : (props.workspace?.groups ?? []);
+  const hasGroups = () => groups().length > 0;
   const hasSessions = () => !!props.workspace?.sessions.length;
-  const showSearch = () => hasSessions() || !!query() || (!props.archived && filter() !== "全部");
+  const hasItems = () => hasSessions() || hasGroups();
+  const showSearch = () => hasItems() || !!query() || (!props.archived && filter() !== "全部");
   const currentTarget = () => {
     const target = menuSession();
     if (!target) return null;
@@ -959,17 +1288,33 @@ export function WorkspaceScreen(props: {
       return props.error ? "暂时无法加载工作区" : "正在加载工作区…";
     }
     if (props.archived) return hasSessions() ? "没有匹配的已归档会话" : "暂无已归档会话";
-    return hasSessions() ? "没有匹配的会话" : "还没有会话";
+    return hasItems() ? "没有匹配的会话" : "还没有会话";
+  };
+  const groupMatchesFilter = (group: GroupSummary, label: SessionFilter) => {
+    if (label === "全部") return true;
+    if (label === "未读") return group.unreadMention || statusGroup(group.status) === "未读";
+    return statusGroup(group.status) === label;
   };
   const filterCount = (label: SessionFilter) => {
     if (label === "全部" || props.archived) return 0;
-    return (props.workspace?.sessions ?? []).filter((session) => statusGroup(session.status) === label).length;
+    const sessionCount = (props.workspace?.sessions ?? []).filter((session) => statusGroup(session.status) === label).length;
+    const groupCount = groups().filter((group) => groupMatchesFilter(group, label)).length;
+    return sessionCount + groupCount;
+  };
+  const filteredGroups = () => {
+    if (props.archived) return [];
+    const term = query().trim().toLowerCase();
+    return groups().filter((group) =>
+      groupMatchesFilter(group, filter()) &&
+      (!term || group.name.toLowerCase().includes(term) || "群聊".includes(term) ||
+        group.members.some((m) => m.name.toLowerCase().includes(term) || agentName(m.agent).toLowerCase().includes(term))));
   };
   const filtered = () => {
     const term = query().trim().toLowerCase();
     return (props.workspace?.sessions ?? []).filter((session) =>
       (props.archived || filter() === "全部" || statusGroup(session.status) === filter()) &&
-      (!term || session.name.toLowerCase().includes(term) || session.agent.toLowerCase().includes(term)));
+      (!term || session.name.toLowerCase().includes(term) || session.agent.toLowerCase().includes(term) ||
+        (session.botName?.toLowerCase().includes(term) ?? false)));
   };
 
   return (
@@ -981,7 +1326,9 @@ export function WorkspaceScreen(props: {
             <View style={{ ...layout.row, gap: 4 }}>
               <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>{props.online ? props.workspace?.project ?? "工作区" : "离线 · 只读缓存"}</Text>
               {props.workspace && (
-                <Text style={type.small}>{`· ${props.workspace.sessions.length} ${props.archived ? "个已归档" : "个会话"}`}</Text>
+                <Text style={type.small}>
+                  {`· ${props.workspace.sessions.length} ${props.archived ? "个已归档" : "个会话"}${!props.archived && hasGroups() ? ` · ${groups().length} 个群聊` : ""}`}
+                </Text>
               )}
             </View>
           </View>
@@ -990,32 +1337,50 @@ export function WorkspaceScreen(props: {
           <Action label="切换工作台" icon="leave" iconOnly onPress={props.onDisconnect} />
         </View>
         <View style={{ ...layout.column, gap: 8, paddingBottom: 10 }}>
-          <View style={{ ...layout.row, gap: 2, backgroundColor: color.neutral, borderRadius: 12, padding: 3 }}>
-            {[false, true].map((archived) => {
-              const selected = () => props.archived === archived;
-              const label = archived ? "已归档" : "当前会话";
-              return (
-                <Button
-                  accessibilityLabel={label}
-                  selected={selected()}
-                  disabled={archiving()}
-                  onPress={() => { if (!selected()) props.onArchivedChange(archived); }}
-                  style={{
-                    ...layout.row, ...layout.center, gap: 6, minHeight: 40, flex: 1, borderRadius: 9,
-                    backgroundColor: selected() ? color.selected : undefined,
-                    boxShadow: selected() ? `0 2px 5px ${color.shadow}` : undefined,
-                  }}
-                  activeStyle={{ backgroundColor: color.accentWash }}
-                  focusVisibleStyle={layout.focus}
-                >
-                  <Icon name={archived ? "archive" : "chat"} size={15} tint={selected() ? color.accent : color.secondary} />
-                  <Text style={{
-                    ...type.label, fontSize: 14, fontWeight: selected() ? 600 : 400,
-                    color: selected() ? color.ink : color.secondary,
-                  }}>{label}</Text>
-                </Button>
-              );
-            })}
+          <View style={{ ...layout.row, gap: 8 }}>
+            <View style={{ ...layout.row, flex: 1, minWidth: 0, gap: 2, backgroundColor: color.neutral, borderRadius: 12, padding: 3 }}>
+              {[false, true].map((archived) => {
+                const selected = () => props.archived === archived;
+                const label = archived ? "已归档" : "当前会话";
+                return (
+                  <Button
+                    accessibilityLabel={label}
+                    selected={selected()}
+                    disabled={archiving()}
+                    onPress={() => { if (!selected()) props.onArchivedChange(archived); }}
+                    style={{
+                      ...layout.row, ...layout.center, gap: 6, minHeight: 40, flex: 1, borderRadius: 9,
+                      backgroundColor: selected() ? color.selected : undefined,
+                      boxShadow: selected() ? `0 2px 5px ${color.shadow}` : undefined,
+                    }}
+                    activeStyle={{ backgroundColor: color.accentWash }}
+                    focusVisibleStyle={layout.focus}
+                  >
+                    <Icon name={archived ? "archive" : "chat"} size={15} tint={selected() ? color.accent : color.secondary} />
+                    <Text style={{
+                      ...type.label, fontSize: 14, fontWeight: selected() ? 600 : 400,
+                      color: selected() ? color.ink : color.secondary,
+                    }}>{label}</Text>
+                  </Button>
+                );
+              })}
+            </View>
+            {!props.archived && props.workspace && !props.workspace.scratch && props.onOpenFlowchart ? (
+              <Action
+                label="流程图"
+                icon="flow"
+                onPress={props.onOpenFlowchart}
+                style={{
+                  minHeight: 46,
+                  paddingHorizontal: 11,
+                  borderRadius: 12,
+                  gap: 5,
+                  backgroundColor: color.accentWash,
+                  borderWidth: 1,
+                  borderColor: color.accentEdge,
+                }}
+              />
+            ) : null}
           </View>
           {showSearch() ? (
             <SearchField
@@ -1065,10 +1430,73 @@ export function WorkspaceScreen(props: {
         onRefresh={props.onRefresh}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
-        empty={() => (
+        header={() => (
+          <View>
+            {filteredGroups().length > 0 ? (
+              <View style={{ ...layout.column, gap: 6, paddingTop: 6, paddingBottom: 8 }}>
+            <Text style={{ ...type.small, fontWeight: 700, paddingHorizontal: 4 }}>协作群聊</Text>
+            {filteredGroups().map((group) => {
+              const meta = () => statusMeta(group.status);
+              return (
+                <Button
+                  accessibilityLabel={`群聊 ${group.name}，${group.memberCount} 人${group.unreadMention ? "，有未读 @我" : ""}`}
+                  onPress={() => {
+                    closePanel();
+                    props.onOpenGroup(group.id);
+                  }}
+                  style={{
+                    ...layout.row,
+                    gap: 10,
+                    minHeight: 62,
+                    paddingHorizontal: 12,
+                    paddingVertical: 10,
+                    borderRadius: 12,
+                    backgroundColor: group.unreadMention ? color.infoWash : color.panel,
+                    borderWidth: 1,
+                    borderColor: group.unreadMention ? color.infoEdge : color.line,
+                  }}
+                  activeStyle={{ backgroundColor: color.accentWash }}
+                  focusVisibleStyle={layout.focus}
+                >
+                  <GroupAvatarStack members={group.members} size={34} />
+                  <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                    <View style={{ ...layout.row, gap: 6 }}>
+                      <Text style={{ ...type.label, flexShrink: 1, numberOfLines: 1, fontWeight: group.unreadMention ? 700 : 600 }}>
+                        {group.name}
+                      </Text>
+                      {group.unreadMention ? (
+                        <View style={{
+                          paddingHorizontal: 6, paddingVertical: 1, borderRadius: 6,
+                          backgroundColor: color.info,
+                        }}>
+                          <Text style={{ ...type.small, fontSize: 11, lineHeight: 14, color: color.white, fontWeight: 700 }}>@我</Text>
+                        </View>
+                      ) : null}
+                    </View>
+                    <Text style={{ ...type.small, numberOfLines: 1 }}>
+                      {`群聊 · ${group.memberCount} 人${group.hostName ? ` · 主持：${group.hostName}` : ""}`}
+                    </Text>
+                  </View>
+                  {group.status && group.status !== "idle" && group.status !== "ready" ? (
+                    <Status value={group.status} />
+                  ) : (
+                    <View style={{ ...layout.row, gap: 4, flexShrink: 0 }}>
+                      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: meta().fg }} />
+                      <Text style={{ ...type.small, color: meta().fg }}>空闲</Text>
+                    </View>
+                  )}
+                  <Icon name="next" size={16} tint={color.secondary} />
+                </Button>
+              );
+            })}
+              </View>
+            ) : null}
+          </View>
+        )}
+        empty={() => filteredGroups().length > 0 ? <View style={{ height: 0 }} /> : (
           <View style={layout.column}>
             <EmptyState icon={props.archived ? "archive" : "chat"} title={emptyTitle()} />
-            {hasSessions() || (!props.archived && filter() !== "全部") ? (
+            {hasItems() || (!props.archived && filter() !== "全部") ? (
               <Action label={props.archived ? "清除搜索" : "清除筛选"} onPress={() => {
                 query.set("");
                 if (!props.archived) filter.set("全部");
@@ -1114,17 +1542,24 @@ export function WorkspaceScreen(props: {
                   activeStyle={{ backgroundColor: color.accentWash }}
                   focusVisibleStyle={{ backgroundColor: color.neutral }}
                 >
-                  <View style={{
-                    ...layout.center,
-                    backgroundColor: tileBg(),
-                    width: 32, height: 32, borderRadius: 10, flexShrink: 0,
-                  }}>
-                    <Icon
-                      name={props.archived ? "archive" : session().agent.toLowerCase() === "codex" ? "terminal" : "chat"}
-                      size={18}
+                  {props.archived ? (
+                    <View style={{
+                      ...layout.center,
+                      backgroundColor: tileBg(),
+                      width: 34, height: 34, borderRadius: 10, flexShrink: 0,
+                    }}>
+                      <Icon name="archive" size={18} tint={tileTint()} />
+                    </View>
+                  ) : (
+                    <AgentBadge
+                      agent={session().agent}
+                      botAvatar={session().botAvatar}
+                      size={34}
+                      background={tileBg()}
                       tint={tileTint()}
+                      dotColor={session().botAvatar && statusValue() !== "ready" && statusValue() !== "offline" ? meta().fg : undefined}
                     />
-                  </View>
+                  )}
                   <View style={{ ...layout.row, flex: 1, minWidth: 0, gap: 8 }}>
                     <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
                       <Text style={{
@@ -1134,7 +1569,11 @@ export function WorkspaceScreen(props: {
                         numberOfLines: 2,
                       }}>{title()}</Text>
                       <View style={{ ...layout.row, flexWrap: "wrap", gap: 6 }}>
-                        <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>{agentName(session().agent)}</Text>
+                        <Text style={{ ...type.small, flexShrink: 1, numberOfLines: 1 }}>
+                          {session().botName && session().botName !== agentName(session().agent)
+                            ? `${session().botName} · ${agentName(session().agent)}`
+                            : agentName(session().agent)}
+                        </Text>
                         {updatedLabel() ? <Text style={type.small}>{updatedLabel()}</Text> : null}
                         {!props.archived && session().queued ? (
                           <Text style={{ ...type.small, color: color.accent }}>{`待发 ${session().queued}`}</Text>
@@ -1295,13 +1734,18 @@ function Composer(props: ComposerProps & { creating?: boolean; disabled?: boolea
 }
 
 function RoomHeader(props: {
-  title: string; subtitle: string; status?: string; onBack: () => void; onRefresh?: () => void; busy?: boolean;
+  title: string; subtitle: string; status?: string;
+  agent?: string; botAvatar?: Session["botAvatar"];
+  onBack: () => void; onRefresh?: () => void; busy?: boolean;
   onConfig?: () => void; onTasks?: () => void; queued?: number;
 }) {
   return (
     <View style={layout.header}>
       <View style={{ ...layout.column, ...layout.row, minHeight: 58, gap: 6, paddingHorizontal: 8, paddingVertical: 6 }}>
         <Action label="返回会话列表" icon="back" iconOnly onPress={props.onBack} />
+        {(props.agent || props.botAvatar) ? (
+          <AgentBadge agent={props.agent ?? ""} botAvatar={props.botAvatar} size={32} />
+        ) : null}
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <Text role="header" style={{ ...type.heading, fontSize: 16, lineHeight: 22, numberOfLines: 2 }}>{props.title}</Text>
           <View style={{ ...layout.row, flexWrap: "wrap", gap: 6 }}>
@@ -1401,13 +1845,39 @@ const parameters = [ ["model", "模型"], ["effort", "思考强度"], ["speed", 
 
 export function NewSessionScreen(props: Omit<ComposerProps, "onSend"> & {
   writable: boolean;
-  workspaceName: string; providers: Client["providers"]; initial?: SessionOptions;
-  onChange: (options: SessionOptions) => void; onSend: (options: SessionOptions) => void; onBack: () => void;
+  workspaceName: string;
+  providers: Client["providers"];
+  bots: BotSummary[];
+  extensionsCatalog: Client["extensionsCatalog"];
+  initial?: SessionOptions;
+  onChange: (options: SessionOptions) => void;
+  onSend: (options: SessionOptions) => void;
+  onRunBot: (botId: string, text?: string) => Promise<void>;
+  onCreateGroup: (payload: { name: string; members: CreateGroupMember[]; text?: string; mode?: GroupSendMode }) => Promise<void>;
+  onBack: () => void;
 }) {
   const providers = signal<Provider[]>([]);
   const loading = signal(false);
   const error = signal("");
   const options = signal<SessionOptions>(props.initial ?? { agent: "" });
+  const createKind = signal<"session" | "group">("session");
+  const sessionMode = signal<"agent" | "bot">("agent");
+  const extDraft = signal<ExtensionSelection>(untracked(() => ({
+    skills: [...(props.initial?.extensions?.skills ?? [])],
+    mcpServers: [...(props.initial?.extensions?.mcpServers ?? [])],
+    tools: [...(props.initial?.extensions?.tools ?? [])],
+  })));
+  const selectedBotId = signal(untracked(() => props.bots[0]?.id ?? ""));
+  const activeBotId = () => props.bots.some((b) => b.id === selectedBotId()) ? selectedBotId() : (props.bots[0]?.id ?? "");
+  const botPrompt = signal("");
+  const botSubmitting = signal(false);
+  const botError = signal("");
+  const groupName = signal("");
+  const groupMembers = signal<CreateGroupMember[]>([]);
+  const groupMode = signal<GroupSendMode>("auto");
+  const groupText = signal("");
+  const groupSubmitting = signal(false);
+  const groupError = signal("");
   const selected = () => providers().find((item) => item.agent === options().agent);
   let disposed = false;
   cleanup(() => { disposed = true; });
@@ -1415,6 +1885,76 @@ export function NewSessionScreen(props: Omit<ComposerProps, "onSend"> & {
   function update(next: SessionOptions) {
     options.set(next);
     props.onChange(next);
+  }
+
+  function hasExtensions(sel: ExtensionSelection) {
+    return sel.skills.length > 0 || sel.mcpServers.length > 0 || sel.tools.length > 0;
+  }
+
+  function buildSubmitOptions(): SessionOptions {
+    const ext = extDraft();
+    return hasExtensions(ext) ? { ...options(), extensions: ext } : { ...options(), extensions: undefined };
+  }
+
+  function toggleGroupMember(member: CreateGroupMember) {
+    groupError.set("");
+    const list = groupMembers();
+    const matchIndex = list.findIndex((item) =>
+      member.botId ? item.botId === member.botId : (!item.botId && item.agent === member.agent));
+    if (matchIndex >= 0) {
+      groupMembers.set(list.filter((_, idx) => idx !== matchIndex));
+      return;
+    }
+    if (list.length >= 8) {
+      groupError.set("单个群聊最多支持 8 位成员。");
+      return;
+    }
+    groupMembers.set([...list, member]);
+  }
+
+  function toggleGroupHost(index: number) {
+    groupMembers.update((list) => list.map((item, idx) => ({
+      ...item,
+      host: idx === index ? !item.host : false,
+    })));
+  }
+
+  async function submitBot() {
+    const botId = activeBotId();
+    if (!props.writable || !botId || botSubmitting()) return;
+    botSubmitting.set(true);
+    botError.set("");
+    try {
+      await props.onRunBot(botId, botPrompt().trim() || undefined);
+    } catch (reason) {
+      if (!disposed) botError.set(reason instanceof Error && reason.message.trim() ? reason.message : "无法发起 Bot 对话。");
+    } finally {
+      if (!disposed) botSubmitting.set(false);
+    }
+  }
+
+  async function submitGroup() {
+    if (!props.writable || groupSubmitting()) return;
+    const members = groupMembers();
+    if (!members.length) {
+      groupError.set("请至少选择 1 位群成员。");
+      return;
+    }
+    groupSubmitting.set(true);
+    groupError.set("");
+    try {
+      const text = groupText().trim() || undefined;
+      await props.onCreateGroup({
+        name: groupName().trim(),
+        members,
+        text,
+        mode: text ? groupMode() : undefined,
+      });
+    } catch (reason) {
+      if (!disposed) groupError.set(reason instanceof Error && reason.message.trim() ? reason.message : "无法创建群聊。");
+    } finally {
+      if (!disposed) groupSubmitting.set(false);
+    }
   }
 
   async function load() {
@@ -1441,38 +1981,285 @@ export function NewSessionScreen(props: Omit<ComposerProps, "onSend"> & {
   }
   void load();
 
+  const headerTitle = () => createKind() === "group" ? "新建协作群聊" : "新建会话";
+
   return (
-    <Screen title="新建会话" avoidKeyboard>
-      <RoomHeader title="新建会话" subtitle={props.workspaceName} onBack={props.onBack} />
+    <Screen title={headerTitle()} avoidKeyboard>
+      <RoomHeader title={headerTitle()} subtitle={props.workspaceName} onBack={props.onBack} />
       <Scroll style={layout.flex} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
-        <View style={{ ...layout.column, gap: 8, paddingVertical: 16 }}>
-          <Text style={type.label}>会话名称</Text>
-          <Input testID="session-name" accessibilityLabel="会话名称" placeholder="新会话（选填）" style={field} focusStyle={layout.focus}
-            value={options().name ?? ""} maxLength={80} disabled={props.sending()}
-            onChange={({ value }) => update({ ...options(), name: value || undefined })} />
-          <View style={{ ...layout.row, justifyContent: "space-between", marginTop: 4 }}>
-            <Text style={type.label}>会话配置</Text>
-            <Action label={loading() ? "加载中…" : "刷新选项"} icon="refresh" style={{ paddingHorizontal: 4, gap: 4 }} disabled={loading() || props.sending()} busy={loading()} onPress={() => { void load(); }} />
-          </View>
-          {error() ? <Notice message={error()} /> : !props.writable ? <Notice message="工作台离线，点刷新选项重新连接。" /> : null}
-          {selected() ? (
-            <View style={layout.card}>
-              <SessionSelect label="智能体" items={providers().map((item) => ({ value: item.agent, title: item.name }))}
-                value={options().agent} disabled={loading() || props.sending()}
-                onChange={(agent) => { if (agent && agent !== options().agent) update({ agent, name: options().name }); }} />
-              {parameters.map(([key, label]) => selected()?.[key].length ? (
-                <View style={{ borderTopWidth: 1, borderColor: color.line }}>
-                  <SessionSelect label={label} value={options()[key]} disabled={loading() || props.sending()}
-                    items={[{ value: "", title: "工作台默认" }, ...selected()![key]]}
-                    onChange={(value) => update({ ...options(), [key]: value || undefined })} />
-                </View>
-              ) : null)}
-            </View>
+        <View style={{ ...layout.column, gap: 10, paddingVertical: 14 }}>
+          {props.writable ? (
+            <SegmentedControl
+              options={[
+                { value: "session" as const, label: "单聊会话" },
+                { value: "group" as const, label: "协作群聊" },
+              ]}
+              value={createKind()}
+              onChange={(next) => createKind.set(next)}
+              disabled={props.sending() || botSubmitting() || groupSubmitting()}
+            />
           ) : null}
-          {selected() && !selected()!.model.length ? <Text style={type.muted}>工作台暂未提供模型列表，将使用默认模型。</Text> : null}
+
+          {createKind() === "session" ? (
+            <View style={{ gap: 8 }}>
+              {props.bots.length > 0 ? (
+                <SegmentedControl
+                  options={[
+                    { value: "agent" as const, label: "智能体" },
+                    { value: "bot" as const, label: "Bot", badge: props.bots.length },
+                  ]}
+                  value={sessionMode()}
+                  onChange={(next) => {
+                    sessionMode.set(next);
+                    if (next === "bot" && !props.bots.some((b) => b.id === selectedBotId())) {
+                      selectedBotId.set(props.bots[0]?.id ?? "");
+                    }
+                  }}
+                  disabled={props.sending() || botSubmitting()}
+                />
+              ) : null}
+
+              {sessionMode() === "agent" || props.bots.length === 0 ? (
+                <View style={{ gap: 8 }}>
+                  <Text style={type.label}>会话名称</Text>
+                  <Input testID="session-name" accessibilityLabel="会话名称" placeholder="新会话（选填）" style={field} focusStyle={layout.focus}
+                    value={options().name ?? ""} maxLength={80} disabled={props.sending()}
+                    onChange={({ value }) => update({ ...options(), name: value || undefined })} />
+                  <View style={{ ...layout.row, justifyContent: "space-between", marginTop: 4 }}>
+                    <Text style={type.label}>会话配置</Text>
+                    <Action label={loading() ? "加载中…" : "刷新选项"} icon="refresh" style={{ paddingHorizontal: 4, gap: 4 }} disabled={loading() || props.sending()} busy={loading()} onPress={() => { void load(); }} />
+                  </View>
+                  {error() ? <Notice message={error()} /> : !props.writable ? <Notice message="工作台离线，点刷新选项重新连接。" /> : null}
+                  {selected() ? (
+                    <View style={layout.card}>
+                      <SessionSelect label="智能体" items={providers().map((item) => ({ value: item.agent, title: item.name }))}
+                        value={options().agent} disabled={loading() || props.sending()}
+                        onChange={(agent) => { if (agent && agent !== options().agent) update({ agent, name: options().name }); }} />
+                      {parameters.map(([key, label]) => selected()?.[key].length ? (
+                        <View style={{ borderTopWidth: 1, borderColor: color.line }}>
+                          <SessionSelect label={label} value={options()[key]} disabled={loading() || props.sending()}
+                            items={[{ value: "", title: "工作台默认" }, ...selected()![key]]}
+                            onChange={(value) => update({ ...options(), [key]: value || undefined })} />
+                        </View>
+                      ) : null)}
+                    </View>
+                  ) : null}
+                  {selected() && !selected()!.model.length ? <Text style={type.muted}>工作台暂未提供模型列表，将使用默认模型。</Text> : null}
+                  <ExtensionPickerCard
+                    title="扩展能力（选填）"
+                    current={extDraft()}
+                    writable={props.writable}
+                    disabled={props.sending()}
+                    loadCatalog={props.extensionsCatalog}
+                    onDraftChange={(next) => extDraft.set(next)}
+                  />
+                </View>
+              ) : (
+                <View style={{ gap: 10 }}>
+                  {botError() ? <Notice message={botError()} /> : null}
+                  <Text style={type.label}>选择一个 Bot</Text>
+                  <View style={{ gap: 8 }}>
+                    {props.bots.map((bot) => {
+                      const active = () => activeBotId() === bot.id;
+                      return (
+                        <Button
+                          accessibilityLabel={`选择 Bot ${bot.name}`}
+                          selected={active()}
+                          disabled={botSubmitting()}
+                          onPress={() => selectedBotId.set(bot.id)}
+                          style={{
+                            ...layout.row,
+                            gap: 10,
+                            minHeight: 58,
+                            paddingHorizontal: 12,
+                            paddingVertical: 10,
+                            borderRadius: 12,
+                            borderWidth: 1,
+                            borderColor: active() ? color.accent : color.line,
+                            backgroundColor: active() ? color.accentWash : color.panel,
+                          }}
+                          activeStyle={{ backgroundColor: color.accentWash }}
+                        >
+                          <BotPixelAvatar avatar={bot.avatar} size={36} radius={10} />
+                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                            <Text style={{ ...type.label, numberOfLines: 1 }}>{bot.name}</Text>
+                            <Text style={type.small}>{agentName(bot.agent)}</Text>
+                          </View>
+                          {active() ? <Icon name="check" size={18} tint={color.accent} /> : null}
+                        </Button>
+                      );
+                    })}
+                  </View>
+                  <Input
+                    accessibilityLabel="补充指令"
+                    placeholder="补充指令（选填，留空直接按 Bot 配置启动）"
+                    value={botPrompt()}
+                    disabled={botSubmitting()}
+                    onChange={({ value }) => botPrompt.set(value)}
+                    style={{ ...field, minHeight: 46 }}
+                    focusStyle={layout.focus}
+                  />
+                </View>
+              )}
+            </View>
+          ) : (
+            <View style={{ gap: 10 }}>
+              {groupError() ? <Notice message={groupError()} /> : null}
+              <Text style={type.label}>群聊名称</Text>
+              <Input
+                testID="group-name"
+                accessibilityLabel="群聊名称"
+                placeholder="协作群聊名称（选填）"
+                value={groupName()}
+                maxLength={80}
+                disabled={groupSubmitting()}
+                onChange={({ value }) => groupName.set(value)}
+                style={field}
+                focusStyle={layout.focus}
+              />
+              <View style={{ ...layout.row, justifyContent: "space-between", marginTop: 2 }}>
+                <Text style={type.label}>{`选择成员（已选 ${groupMembers().length}/8）`}</Text>
+                <Text style={type.small}>可点选 1–8 位</Text>
+              </View>
+              {providers().length > 0 ? (
+                <View style={{ gap: 6 }}>
+                  <Text style={type.small}>智能体</Text>
+                  <View style={{ ...layout.row, flexWrap: "wrap", gap: 8 }}>
+                    {providers().map((provider) => {
+                      const picked = () => groupMembers().some((m) => !m.botId && m.agent === provider.agent);
+                      return (
+                        <Button
+                          accessibilityLabel={`成员 ${provider.name}`}
+                          selected={picked()}
+                          disabled={groupSubmitting()}
+                          onPress={() => toggleGroupMember({ agent: provider.agent, name: provider.name })}
+                          style={{
+                            ...layout.row, gap: 7, minHeight: 40, paddingHorizontal: 11, borderRadius: 11,
+                            borderWidth: 1,
+                            borderColor: picked() ? color.accent : color.line,
+                            backgroundColor: picked() ? color.accentWash : color.panel,
+                          }}
+                          activeStyle={{ backgroundColor: color.accentWash }}
+                        >
+                          <AgentBadge agent={provider.agent} size={22} />
+                          <Text style={{ ...type.label, fontSize: 13.5, color: picked() ? color.accent : color.ink }}>{provider.name}</Text>
+                          {picked() ? <Icon name="check" size={14} tint={color.accent} /> : null}
+                        </Button>
+                      );
+                    })}
+                  </View>
+                </View>
+              ) : null}
+              {props.bots.length > 0 ? (
+                <View style={{ gap: 6 }}>
+                  <Text style={type.small}>Bots</Text>
+                  <View style={{ ...layout.row, flexWrap: "wrap", gap: 8 }}>
+                    {props.bots.map((bot) => {
+                      const picked = () => groupMembers().some((m) => m.botId === bot.id);
+                      return (
+                        <Button
+                          accessibilityLabel={`Bot 成员 ${bot.name}`}
+                          selected={picked()}
+                          disabled={groupSubmitting()}
+                          onPress={() => toggleGroupMember({ botId: bot.id, name: bot.name })}
+                          style={{
+                            ...layout.row, gap: 7, minHeight: 40, paddingHorizontal: 11, borderRadius: 11,
+                            borderWidth: 1,
+                            borderColor: picked() ? color.info : color.line,
+                            backgroundColor: picked() ? color.infoWash : color.panel,
+                          }}
+                          activeStyle={{ backgroundColor: color.infoWash }}
+                        >
+                          <BotPixelAvatar avatar={bot.avatar} size={22} radius={6} />
+                          <Text style={{ ...type.label, fontSize: 13.5, color: picked() ? color.info : color.ink }}>{bot.name}</Text>
+                          {picked() ? <Icon name="check" size={14} tint={color.info} /> : null}
+                        </Button>
+                      );
+                    })}
+                  </View>
+                </View>
+              ) : null}
+              {groupMembers().length > 0 ? (
+                <View style={{ ...layout.card, padding: 12, gap: 8 }}>
+                  <Text style={type.small}>点击成员可设为/取消主持人</Text>
+                  <View style={{ ...layout.row, flexWrap: "wrap", gap: 6 }}>
+                    {groupMembers().map((member, index) => (
+                      <Button
+                        accessibilityLabel={`${member.name}${member.host ? "，主持人" : "，设为主持人"}`}
+                        disabled={groupSubmitting()}
+                        onPress={() => toggleGroupHost(index)}
+                        style={{
+                          ...layout.row, gap: 5, minHeight: 32, paddingHorizontal: 10, borderRadius: 999,
+                          borderWidth: 1,
+                          borderColor: member.host ? color.warningEdge : color.line,
+                          backgroundColor: member.host ? color.warningWash : color.inset,
+                        }}
+                      >
+                        <Text style={{ ...type.small, fontSize: 12, color: member.host ? color.warning : color.ink, fontWeight: member.host ? 650 : 500 }}>
+                          {member.host ? `主持 · ${member.name}` : member.name}
+                        </Text>
+                      </Button>
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+              <Text style={type.label}>开场消息（选填）</Text>
+              <Input
+                testID="group-initial-message"
+                accessibilityLabel="开场消息"
+                placeholder="输入首轮讨论议题（选填）"
+                multiline
+                value={groupText()}
+                disabled={groupSubmitting()}
+                onChange={({ value }) => groupText.set(value)}
+                style={{ ...field, minHeight: 56 }}
+                focusStyle={layout.focus}
+              />
+              {groupText().trim() ? (
+                <SegmentedControl
+                  options={[
+                    { value: "auto" as const, label: "自动" },
+                    { value: "all" as const, label: "@全体" },
+                    { value: "discuss" as const, label: "@讨论" },
+                  ]}
+                  value={groupMode()}
+                  onChange={(next) => groupMode.set(next)}
+                  disabled={groupSubmitting()}
+                />
+              ) : null}
+            </View>
+          )}
         </View>
       </Scroll>
-      <Composer {...props} creating onSend={() => props.onSend(options())} disabled={!props.writable || !selected() || loading() || !!error()} />
+      {createKind() === "group" ? (
+        <View style={layout.dock}>
+          <View style={{ ...layout.column, paddingTop: 10, paddingBottom: 10 + (keyboardFrame().height > 0 ? 0 : safeArea().bottom) }}>
+            <Action
+              label={groupSubmitting() ? "正在创建…" : groupText().trim() ? "创建并开聊" : "创建群聊"}
+              primary
+              disabled={!props.writable || groupSubmitting() || groupMembers().length === 0}
+              busy={groupSubmitting()}
+              onPress={() => { void submitGroup(); }}
+              style={{ width: "100%", minHeight: 46, borderRadius: 12 }}
+            />
+          </View>
+        </View>
+      ) : sessionMode() === "bot" && props.bots.length > 0 ? (
+        <View style={layout.dock}>
+          <View style={{ ...layout.column, paddingTop: 10, paddingBottom: 10 + (keyboardFrame().height > 0 ? 0 : safeArea().bottom) }}>
+            <Action
+              label={botSubmitting() ? "正在启动…" : "发起 Bot 对话"}
+              primary
+              disabled={!props.writable || botSubmitting() || !activeBotId()}
+              busy={botSubmitting()}
+              onPress={() => { void submitBot(); }}
+              style={{ width: "100%", minHeight: 46, borderRadius: 12 }}
+            />
+          </View>
+        </View>
+      ) : (
+        <Composer {...props} creating onSend={() => props.onSend(buildSubmitOptions())} disabled={!props.writable || !selected() || loading() || !!error()} />
+      )}
     </Screen>
   );
 }
@@ -1647,6 +2434,7 @@ export function SessionScreen(props: ComposerProps & {
   summary?: Session;
   active: () => boolean;
   read: PageReader<Conversation>;
+  onAnswer: (submission: QuestionAnswerSubmission) => Promise<void>;
   onConfig: () => void;
   onTasks: () => void;
   onRead: (conversation: Conversation) => void;
@@ -1659,6 +2447,9 @@ export function SessionScreen(props: ComposerProps & {
   const refreshing = signal(false);
   const following = signal(true);
   const hasNewMessages = signal(false);
+  const pendingQuestion = signal<PendingQuestion | undefined>(undefined);
+  const pendingQuestionCount = signal(0);
+  const questionState = createQuestionState();
   let list: ListRef | undefined;
   let rowKey = 0;
   let markingRead = false;
@@ -1692,7 +2483,7 @@ export function SessionScreen(props: ComposerProps & {
   const watcher = pageSync(props.read,
     (conversation, isCached) => {
       cached.set(isCached);
-      const { messages, ...session } = conversation;
+      const { messages, question, pendingQuestions, ...session } = conversation;
       const previous = rows();
       const next = updateRows(previous, messages, () => String(++rowKey));
       const last = previous.at(-1)?.message;
@@ -1705,6 +2496,8 @@ export function SessionScreen(props: ComposerProps & {
       readError.set("");
       stateRevision++;
       summary.set(session);
+      pendingQuestion.set(question);
+      pendingQuestionCount.set(pendingQuestions ?? (question ? 1 : 0));
       props.onRead(conversation);
     },
     (error) => {
@@ -1714,6 +2507,36 @@ export function SessionScreen(props: ComposerProps & {
     refreshing.set,
   );
 
+  async function handleAnswer(submission: QuestionAnswerSubmission) {
+    if (questionState.submitting() || disposed) return;
+    questionState.submitting.set(true);
+    questionState.submitError.set("");
+    try {
+      await props.onAnswer(submission);
+      if (disposed) return;
+      const remaining = Math.max(0, pendingQuestionCount() - 1);
+      pendingQuestionCount.set(remaining);
+      if (remaining === 0) {
+        pendingQuestion.set(undefined);
+        summary.update((item) => item ? { ...item, status: "running" } : item);
+      }
+      watcher.start(false);
+    } catch (error) {
+      if (disposed) return;
+      const msg = error instanceof Error && error.message.trim() ? error.message : "提交失败，请重试。";
+      questionState.submitError.set(msg);
+      if (error instanceof ApiError && error.code === "conflict") {
+        watcher.start(false);
+      }
+    } finally {
+      if (!disposed) questionState.submitting.set(false);
+    }
+  }
+
+  effect(() => {
+    const activeQuestion = props.writable && !cached() ? pendingQuestion() : undefined;
+    untracked(() => questionState.sync(activeQuestion));
+  });
   effect(() => {
     if (!props.active()) return;
     untracked(() => watcher.start(!summary()));
@@ -1728,12 +2551,17 @@ export function SessionScreen(props: ComposerProps & {
     disposed = true;
   });
 
+  const showQuestionCard = () => props.writable && !cached() && !!pendingQuestion();
+  const showComposer = () => props.writable && !cached() && (!pendingQuestion() || questionState.collapsed());
+
   return (
     <Screen title="会话" avoidKeyboard>
       <RoomHeader
         title={latestSummary()?.name || "会话"}
         subtitle={agentName(latestSummary()?.agent ?? "")}
         status={status()}
+        agent={latestSummary()?.agent}
+        botAvatar={latestSummary()?.botAvatar}
         onConfig={props.onConfig}
         onTasks={props.onTasks}
         queued={latestSummary()?.queued}
@@ -1745,9 +2573,13 @@ export function SessionScreen(props: ComposerProps & {
         <View style={{ ...layout.column, paddingTop: 10 }}>
           <Notice message={`加载失败 · ${readError()}`} />
         </View>
-      ) : status() === "awaiting_approval" || status() === "awaiting_answer" ? (
+      ) : status() === "awaiting_approval" ? (
         <View style={{ ...layout.column, paddingTop: 10 }}>
-          <Notice message={status() === "awaiting_approval" ? "请在电脑端确认待审批操作。" : "请在电脑端回答智能体的提问。"} />
+          <Notice message="请在电脑端确认待审批操作。" />
+        </View>
+      ) : status() === "awaiting_answer" && !pendingQuestion() ? (
+        <View style={{ ...layout.column, paddingTop: 10 }}>
+          <Notice message={props.writable && !cached() ? "正在加载智能体提问…" : "请在电脑端回答智能体的提问。"} />
         </View>
       ) : status() === "failed" ? (
         <View style={{ ...layout.column, paddingTop: 10 }}>
@@ -1816,9 +2648,21 @@ export function SessionScreen(props: ComposerProps & {
           />
         )}
       </View>
-      {props.writable && !cached() ? <Composer {...props} /> : <View style={{ ...layout.column, paddingVertical: 12, paddingBottom: 12 + safeArea().bottom }}>
-        <Text style={{ ...type.muted, textAlign: "center" }}>{props.online && !cached() ? "当前设备仅有查看权限" : "离线 · 只读缓存"}</Text>
-      </View>}
+      {showQuestionCard() ? (
+        <QuestionCard
+          question={pendingQuestion()!}
+          pendingCount={Math.max(1, pendingQuestionCount())}
+          state={questionState}
+          onSubmit={handleAnswer}
+        />
+      ) : null}
+      {showComposer() ? (
+        <Composer {...props} />
+      ) : !showQuestionCard() ? (
+        <View style={{ ...layout.column, paddingVertical: 12, paddingBottom: 12 + safeArea().bottom }}>
+          <Text style={{ ...type.muted, textAlign: "center" }}>{props.online && !cached() ? "当前设备仅有查看权限" : "离线 · 只读缓存"}</Text>
+        </View>
+      ) : null}
     </Screen>
   );
 }
@@ -1830,7 +2674,7 @@ function configStatusHint(current: SessionConfig) {
     case "queued":
     case "running": return "任务结束后即可调整参数。";
     case "awaiting_approval": return "请先在电脑端完成审批。";
-    case "awaiting_answer": return "请先在电脑端回答提问。";
+    case "awaiting_answer": return "请先返回会话回答智能体的提问。";
     case "failed": return "会话异常，请在电脑端检查后刷新。";
   }
   if (!current.fields.length) return "当前智能体没有提供可配置的选项。";
@@ -1844,14 +2688,28 @@ export function SessionConfigScreen(props: {
   read: PageReader<SessionConfig>;
   apply: (version: string, field: ConfigField, value: string) => Promise<SessionConfig>;
   connect: () => Promise<SessionConfig>;
+  loadExtensionsCatalog: Client["extensionsCatalog"];
+  applyExtensions: (payload: { action: "reset" } | ({ action: "set" } & ExtensionSelection)) => Promise<SessionExtensionsState>;
   onSync?: (config: SessionConfig) => void;
 }) {
   const config = signal<SessionConfig | null>(null);
+  const extState = signal<SessionExtensionsState>(emptyExtensions());
   const pending = signal("");
   const error = signal("");
   const notice = signal("");
   let revision = 0;
+  let catalogCache: Promise<ExtensionsCatalog> | null = null;
+  const loadCatalogOnce = () => {
+    if (!catalogCache) {
+      catalogCache = props.loadExtensionsCatalog().catch((reason) => {
+        catalogCache = null;
+        throw reason;
+      });
+    }
+    return catalogCache;
+  };
   const busy = () => !!pending();
+  const hasConfig = () => config() !== null;
   const visibleFields = () => parameters.flatMap(([key, label]) => {
     const entry = config()?.fields.find((item) => item.field === key);
     return entry ? [{ ...entry, label }] : [];
@@ -1859,6 +2717,7 @@ export function SessionConfigScreen(props: {
 
   const watcher = pageSync(props.read, (next) => {
     config.set(next);
+    extState.set(next.extensions ?? emptyExtensions());
     props.onSync?.(next);
     error.set("");
   }, (reason) => error.set(reason instanceof Error ? reason.message : "无法获取会话配置。"),
@@ -1874,8 +2733,14 @@ export function SessionConfigScreen(props: {
     try {
       const next = await operation();
       if (request !== revision) return;
-      config.set(next);
-      props.onSync?.(next);
+      config.update((prev) => ({
+        ...next,
+        botId: next.botId ?? prev?.botId,
+        botName: next.botName ?? prev?.botName,
+        botAvatar: next.botAvatar ?? prev?.botAvatar,
+        extensions: next.extensions ?? prev?.extensions,
+      }));
+      props.onSync?.(config() ?? next);
       notice.set(success);
     } catch (reason) {
       if (request === revision) error.set(reason instanceof Error ? reason.message : "操作失败，请刷新配置。");
@@ -1916,13 +2781,18 @@ export function SessionConfigScreen(props: {
       >
         <View style={{ ...layout.column, gap: 12 }}>
           {error() ? <Notice message={error()} /> : null}
-          {config() ? (
+          {hasConfig() ? (
             <View style={{ gap: 12 }}>
               <View style={{ ...layout.glass, gap: 10, padding: 14 }}>
-                <View style={{ ...layout.row, justifyContent: "space-between", gap: 8 }}>
+                <View style={{ ...layout.row, justifyContent: "space-between", gap: 10 }}>
+                  <AgentBadge agent={config()!.agent} botAvatar={config()!.botAvatar} size={34} />
                   <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                     <Text style={{ ...type.label, numberOfLines: 1 }}>{config()!.name || "未命名会话"}</Text>
-                    <Text style={{ ...type.small, numberOfLines: 1 }}>{agentName(config()!.agent)}</Text>
+                    <Text style={{ ...type.small, numberOfLines: 1 }}>
+                      {config()!.botName && config()!.botName !== agentName(config()!.agent)
+                        ? `${config()!.botName} · ${agentName(config()!.agent)}`
+                        : agentName(config()!.agent)}
+                    </Text>
                   </View>
                   <Status value={config()!.status} />
                 </View>
@@ -1958,6 +2828,23 @@ export function SessionConfigScreen(props: {
                   ))}
                 </View>
               ) : null}
+              <ExtensionPickerCard
+                title="扩展能力"
+                current={extState()}
+                hasBot={extState().hasBot || !!config()?.botId}
+                custom={extState().custom}
+                writable={props.writable}
+                disabled={busy() || !props.online}
+                loadCatalog={loadCatalogOnce}
+                onApply={async (selection) => {
+                  const next = await props.applyExtensions({ action: "set", ...selection });
+                  extState.set(next);
+                }}
+                onReset={async () => {
+                  const next = await props.applyExtensions({ action: "reset" });
+                  extState.set(next);
+                }}
+              />
               {pending() || notice() ? (
                 <Text accessibilityLiveRegion="polite" style={{ ...type.muted, color: busy() ? color.accent : color.success }}>
                   {pending() || notice()}

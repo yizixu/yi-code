@@ -379,6 +379,19 @@ impl Chats {
             library,
             |task, history| self.session_snapshot(task, history),
             |scope| self.list_snapshot(library, scope, settings),
+            |task| {
+                let chat = self.tasks.get(&task.slug);
+                crate::session_commands::GroupMemberWatchState {
+                    status: self.session_status_str(task),
+                    stream_len: chat
+                        .and_then(|c| Self::messages(c).next_back())
+                        .map_or(0, |m| m.text.len()),
+                    pending_approvals: chat.map_or(0, |c| c.core.permissions().len()),
+                    pending_questions: chat.map_or(0, |c| c.core.questions().len()),
+                    updated_at: chat.and_then(|c| c.last_activity_at),
+                    error: chat.and_then(|c| c.error.as_deref().or(c.queue_error.as_deref())),
+                }
+            },
         )
     }
 

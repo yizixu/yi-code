@@ -26,7 +26,8 @@ const dial: Dial = async (device, invite, reply, close, lifetime) => {
     }
     const data = await response.json();
     if (!response.ok) {
-      reply({ id, error: data.error, code: response.status === 403 ? "forbidden" : "error" });
+      const code = response.status === 403 ? "forbidden" : response.status === 409 ? "conflict" : "error";
+      reply({ id, error: data.error, code });
       return;
     }
     if (!subscription) {

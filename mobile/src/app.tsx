@@ -1,10 +1,16 @@
 import { cleanup, Clipboard, effect, host, Keyboard, lifecycle, platform, signal, untracked, UrlScheme } from "nsh";
 import { createNavStack, NavStack } from "nsh/base";
-import { connect, type Project, type WorkspaceEntry, type WorkspaceStatus, type Workspace, type Session, type Conversation, type Client, type SessionOptions } from "./api";
+import {
+  connect, type DirectoryData, type GroupSummary, type WorkspaceEntry, type WorkspaceStatus,
+  type Workspace, type Session, type Conversation, type Client, type SessionOptions,
+} from "./api";
 import { pair, type Access, type Dial, type Workbench } from "./channel";
 import { Transport } from "./transport";
 import { clearPages, observeDevices, remember, savedDevices } from "./storage";
 import { ConnectionScreen, DirectoryScreen, NewSessionScreen, SessionConfigScreen, SessionScreen, WorkspaceScreen, type SessionFilter } from "./screens";
+import { FlowchartScreen } from "./flowchart";
+import { GroupScreen } from "./groups";
+import { SchedulesScreen } from "./schedules";
 import { pageSync } from "./sync";
 import { TaskScreen } from "./tasks";
 
@@ -20,12 +26,12 @@ function createWorkspaceRoute(entry: WorkspaceEntry, initialFilter: SessionFilte
   };
 }
 
-function summarizeWorkspaceStatus(sessions: Session[]): WorkspaceStatus | undefined {
+function summarizeWorkspaceStatus(sessions: Session[], groups?: GroupSummary[]): WorkspaceStatus | undefined {
   let pending = 0;
   let running = 0;
   let unread = 0;
-  for (const session of sessions) {
-    switch (session.status) {
+  const countStatus = (status: string) => {
+    switch (status) {
       case "awaiting_approval":
       case "awaiting_answer":
       case "failed":
@@ -41,6 +47,11 @@ function summarizeWorkspaceStatus(sessions: Session[]): WorkspaceStatus | undefi
         unread++;
         break;
     }
+  };
+  for (const session of sessions) countStatus(session.status);
+  for (const group of groups ?? []) {
+    if (group.unreadMention) unread++;
+    else countStatus(group.status);
   }
   if (!pending && !running && !unread) return undefined;
   return {
@@ -57,9 +68,11 @@ function sameWorkspaceStatus(first?: WorkspaceStatus, second?: WorkspaceStatus) 
 }
 
 type WorkspaceRoute = ReturnType<typeof createWorkspaceRoute>;
-type Route = { page: "connect" } | { page: "directory" } | WorkspaceRoute
+type Route = { page: "connect" } | { page: "directory" } | { page: "schedules" } | WorkspaceRoute
   | { page: "new"; workspace: WorkspaceRoute }
   | { page: "session"; workspace: WorkspaceRoute; id: string }
+  | { page: "group"; workspace: WorkspaceRoute; id: string }
+  | { page: "flowchart"; workspace: WorkspaceRoute }
   | { page: "config"; workspace: WorkspaceRoute; id: string }
   | { page: "tasks"; workspace: WorkspaceRoute; id: string };
 
@@ -78,7 +91,7 @@ type Connection = { client: Client; drafts: Map<string, Map<string | null, Draft
 export function App(dial: Dial) {
   const nav = createNavStack<Route>([{ page: "connect" }]);
   const draftsByDevice = new Map<string, Connection["drafts"]>();
-  const projects = signal<Project[] | null>(null);
+  const directory = signal<DirectoryData | null>(null);
   const selectedId = signal<string | null>(null);
   const connecting = signal(false);
   const connectionError = signal("");
@@ -115,7 +128,7 @@ export function App(dial: Dial) {
     connection = null;
     access.set(undefined);
     connectionError.set(message);
-    projects.set(null);
+    directory.set(null);
     selectedId.set(null);
     directoryError.set("");
     directoryRefreshing.set(false);
@@ -232,38 +245,53 @@ export function App(dial: Dial) {
     return saved.devices.find((item) => item.host === saved.active) ?? null;
   });
 
-  const directorySync = pageSync<Project[]>(
+  const directorySync = pageSync<DirectoryData>(
     (sync) => connection!.client.projects(sync),
     (next) => {
-      projects.set(next);
+      directory.set(next);
       directoryError.set("");
     },
     (reason) => directoryError.set(errorMessage(reason, "无法加载项目与工作区。")),
     directoryRefreshing.set,
   );
 
-  function syncWorkspaceStatus(wid: string, sessions: Session[]) {
-    const nextStatus = summarizeWorkspaceStatus(sessions);
-    projects.update((list) => {
-      if (!list) return list;
+  function syncWorkspaceStatus(wid: string, sessions: Session[], groups?: GroupSummary[]) {
+    const nextStatus = summarizeWorkspaceStatus(sessions, groups);
+    directory.update((current) => {
+      if (!current) return current;
       let changed = false;
-      const updated = list.map((project) => {
+      const updated = current.projects.map((project) => {
         let projectChanged = false;
         const workspaces = project.workspaces.map((entry) => {
           if (entry.id !== wid || sameWorkspaceStatus(entry.status, nextStatus)) return entry;
           projectChanged = true;
           changed = true;
-          return nextStatus ? { ...entry, status: nextStatus } : { id: entry.id, name: entry.name };
+          const { status: _prev, ...rest } = entry;
+          return nextStatus ? { ...rest, status: nextStatus } : rest;
         });
         return projectChanged ? { ...project, workspaces } : project;
       });
-      return changed ? updated : list;
+      return changed ? { ...current, projects: updated } : current;
     });
   }
 
   function openWorkspace(entry: WorkspaceEntry, initialFilter: SessionFilter = "全部") {
     Keyboard.dismiss();
     nav.push(createWorkspaceRoute(entry, initialFilter));
+  }
+
+  function openSessionFromDirectory(workspaceId: string, workspaceName: string, sessionId: string) {
+    Keyboard.dismiss();
+    const wsRoute = createWorkspaceRoute({ id: workspaceId, name: workspaceName });
+    nav.setRoutes([...nav.routes(), wsRoute, { page: "session", workspace: wsRoute, id: sessionId }]);
+  }
+
+  async function startBotFromDirectory(botId: string, workspaceId: string, workspaceName: string, text?: string) {
+    const current = connection;
+    if (!current || !canWrite()) return;
+    const { id } = await current.client.runBot(workspaceId, botId, text);
+    if (connection !== current || disposed) return;
+    openSessionFromDirectory(workspaceId, workspaceName, id);
   }
 
   let refreshWorkspace: (() => void) | undefined;
@@ -341,7 +369,7 @@ export function App(dial: Dial) {
       if (data?.sessions.some(item => item.id === id)) {
         const sessions = data.sessions.filter(item => item.id !== id);
         route.data.set({ ...data, sessions });
-        if (archived) syncWorkspaceStatus(wid, sessions);
+        if (archived) syncWorkspaceStatus(wid, sessions, data.groups);
       }
     }
     return warning;
@@ -350,8 +378,10 @@ export function App(dial: Dial) {
   function patchSession(route: WorkspaceRoute, patch: Partial<Session> & { id: string }, prependIfMissing = false) {
     if (route.archived()) return;
     let synced: Session[] | null = null;
+    let syncedGroups: GroupSummary[] | undefined;
     route.data.update((current) => {
       if (!current) return current;
+      syncedGroups = current.groups;
       const existing = current.sessions.find((item) => item.id === patch.id);
       if (!existing) {
         if (!prependIfMissing || !patch.name || !patch.agent || !patch.status) return current;
@@ -363,6 +393,9 @@ export function App(dial: Dial) {
           queued: patch.queued,
           updatedAt: patch.updatedAt,
           error: patch.error,
+          botId: patch.botId,
+          botName: patch.botName,
+          botAvatar: patch.botAvatar,
         };
         synced = [created, ...current.sessions];
         return { ...current, sessions: synced };
@@ -374,18 +407,19 @@ export function App(dial: Dial) {
         error: "error" in patch ? patch.error : (patch.status && patch.status !== "failed" ? undefined : existing.error),
       };
       if (existing.name === next.name && existing.agent === next.agent && existing.status === next.status
-        && existing.queued === next.queued && existing.updatedAt === next.updatedAt && existing.error === next.error) {
+        && existing.queued === next.queued && existing.updatedAt === next.updatedAt && existing.error === next.error
+        && existing.botId === next.botId && existing.botName === next.botName) {
         return current;
       }
       synced = current.sessions.map((item) => item.id === patch.id ? next : item);
       return { ...current, sessions: synced };
     });
-    if (synced) syncWorkspaceStatus(route.entry.id, synced);
+    if (synced) syncWorkspaceStatus(route.entry.id, synced, syncedGroups);
   }
 
   function updateSession(route: WorkspaceRoute, conversation: Conversation) {
-    const { id, name, agent, status, queued, updatedAt, error } = conversation;
-    patchSession(route, { id, name, agent, status, queued, updatedAt, error }, true);
+    const { id, name, agent, status, queued, updatedAt, error, botId, botName, botAvatar } = conversation;
+    patchSession(route, { id, name, agent, status, queued, updatedAt, error, botId, botName, botAvatar }, true);
   }
 
   async function markSessionRead(route: WorkspaceRoute, id: string): Promise<string | null> {
@@ -412,7 +446,7 @@ export function App(dial: Dial) {
     const current = connection;
     if (lifecycle() !== "active" || !current || !top) return;
     if (top.page === "directory") {
-      untracked(() => directorySync.start(!projects()));
+      untracked(() => directorySync.start(!directory()));
       cleanup(directorySync.stop);
     } else if (top.page === "workspace") {
       const archived = top.archived();
@@ -420,7 +454,7 @@ export function App(dial: Dial) {
         (sync) => current.client.workspace(top.entry.id, archived, sync),
         (updated) => {
           top.data.set(updated);
-          if (!archived) syncWorkspaceStatus(updated.id, updated.sessions);
+          if (!archived) syncWorkspaceStatus(updated.id, updated.sessions, updated.groups);
           selectedId.set(updated.id);
           top.error.set("");
         },
@@ -449,10 +483,38 @@ export function App(dial: Dial) {
         if (route.page === "directory") {
           const device = connection!.device;
           return <DirectoryScreen
-            name={access()?.name ?? device.name} role={access()?.role ?? device.role} online={!!access()}
-            projects={projects()} currentId={selectedId()} refreshing={directoryRefreshing()} error={directoryError()}
-            onRefresh={() => directorySync.start()} onDisconnect={switchDevice}
+            name={access()?.name ?? device.name}
+            role={access()?.role ?? device.role}
+            online={!!access()}
+            writable={canWrite()}
+            projects={directory()?.projects ?? null}
+            bots={directory()?.bots ?? []}
+            canSchedule={directory()?.canSchedule ?? false}
+            scheduleCount={directory()?.scheduleCount}
+            currentId={selectedId()}
+            refreshing={directoryRefreshing()}
+            error={directoryError()}
+            onRefresh={() => directorySync.start()}
+            onDisconnect={switchDevice}
+            onOpenSchedules={() => {
+              if (!isTop(route)) return;
+              Keyboard.dismiss();
+              nav.push({ page: "schedules" });
+            }}
+            onOpenBotSession={(wid, wName, sessionId) => {
+              if (isTop(route)) openSessionFromDirectory(wid, wName, sessionId);
+            }}
+            onStartBot={(botId, wid, wName, text) => startBotFromDirectory(botId, wid, wName, text)}
             onOpen={(entry, initialFilter) => { if (isTop(route)) openWorkspace(entry, initialFilter); }}
+          />;
+        }
+        if (route.page === "schedules") {
+          const current = connection!;
+          return <SchedulesScreen
+            writable={canWrite() && !!access()}
+            load={() => current.client.schedules()}
+            onAction={(id, action) => current.client.scheduleAction(id, action)}
+            onBack={() => goBack(route)}
           />;
         }
         if (route.page === "workspace") {
@@ -483,6 +545,16 @@ export function App(dial: Dial) {
                 Keyboard.dismiss();
                 nav.push({ page: "session", workspace: route, id });
               }}
+              onOpenGroup={(id) => {
+                if (!isTop(route) || route.archived()) return;
+                Keyboard.dismiss();
+                nav.push({ page: "group", workspace: route, id });
+              }}
+              onOpenFlowchart={() => {
+                if (!isTop(route) || route.archived() || route.data()?.scratch) return;
+                Keyboard.dismiss();
+                nav.push({ page: "flowchart", workspace: route });
+              }}
               onNew={() => {
                 if (!isTop(route) || route.archived()) return;
                 Keyboard.dismiss();
@@ -494,11 +566,70 @@ export function App(dial: Dial) {
         const current = connection!;
         const wid = route.workspace.entry.id;
         const active = () => connection === current && isTop(route) && lifecycle() === "active";
+        if (route.page === "flowchart") {
+          return <FlowchartScreen
+            workspaceName={route.workspace.data()?.name ?? route.workspace.entry.name}
+            writable={canWrite() && !!access()}
+            load={() => current.client.flowchart(wid)}
+            onStartAi={async (name, prompt) => {
+              const entries = await current.client.providers();
+              const chosen = entries.find((item) => item.agent === "codex") ?? entries[0];
+              if (!chosen) throw new Error("请先在桌面工作台启用智能体。");
+              const { id } = await current.client.create(wid, { agent: chosen.agent, name }, prompt);
+              if (connection === current && isTop(route)) {
+                Keyboard.dismiss();
+                nav.replace({ page: "session", workspace: route.workspace, id });
+              }
+            }}
+            onBack={() => goBack(route)}
+          />;
+        }
+        if (route.page === "group") {
+          const groupDraft = getDraft(current, wid, `group:${route.id}`);
+          return <GroupScreen
+            writable={canWrite()}
+            online={!!access()}
+            active={active}
+            draft={groupDraft.text}
+            setDraft={(text) => groupDraft.text.set(text)}
+            bots={directory()?.bots ?? []}
+            read={(sync) => current.client.group(wid, route.id, sync)}
+            providers={() => current.client.providers()}
+            onSend={async (text, mode, to) => {
+              await current.client.sendGroup(wid, route.id, text, mode, to);
+            }}
+            onControl={async (req) => {
+              const res = await current.client.controlGroup(wid, route.id, req);
+              if (connection === current) {
+                if (req.action === "read") {
+                  route.workspace.data.update((ws) => {
+                    if (!ws?.groups) return ws;
+                    const groups = ws.groups.map((g) => g.id === route.id ? { ...g, unreadMention: false } : g);
+                    syncWorkspaceStatus(wid, ws.sessions, groups);
+                    return { ...ws, groups };
+                  });
+                } else if (req.action === "delete") {
+                  route.workspace.data.update((ws) => {
+                    if (!ws?.groups) return ws;
+                    const groups = ws.groups.filter((g) => g.id !== route.id);
+                    syncWorkspaceStatus(wid, ws.sessions, groups);
+                    return { ...ws, groups };
+                  });
+                }
+              }
+              return res;
+            }}
+            onDeleted={() => goBack(route)}
+            onBack={() => goBack(route)}
+          />;
+        }
         if (route.page === "config") {
           return <SessionConfigScreen writable={canWrite()} online={!!access()} active={active} onBack={() => goBack(route)}
             read={(sync) => current.client.readConfig(wid, route.id, sync)}
             connect={() => current.client.config(wid, route.id, { action: "connect" })}
             apply={(version, field, value) => current.client.config(wid, route.id, { version, field, value })}
+            loadExtensionsCatalog={() => current.client.extensionsCatalog()}
+            applyExtensions={(payload) => current.client.setExtensions(wid, route.id, payload)}
             onSync={(config) => patchSession(route.workspace, { id: config.id, name: config.name, agent: config.agent, status: config.status })} />;
         }
         if (route.page === "tasks") {
@@ -526,8 +657,24 @@ export function App(dial: Dial) {
             writable={canWrite()}
             workspaceName={route.workspace.data()?.name ?? route.workspace.entry.name}
             providers={current.client.providers}
+            bots={directory()?.bots ?? []}
+            extensionsCatalog={() => current.client.extensionsCatalog()}
             initial={draft.options}
             onChange={(options) => { draft.options = options; }}
+            onRunBot={async (botId, text) => {
+              const { id } = await current.client.runBot(wid, botId, text);
+              if (connection === current && isTop(route)) {
+                Keyboard.dismiss();
+                nav.replace({ page: "session", workspace: route.workspace, id });
+              }
+            }}
+            onCreateGroup={async (payload) => {
+              const { id } = await current.client.createGroup(wid, payload);
+              if (connection === current && isTop(route)) {
+                Keyboard.dismiss();
+                nav.replace({ page: "group", workspace: route.workspace, id });
+              }
+            }}
             onBack={() => goBack(route)}
           />;
         }
@@ -542,6 +689,7 @@ export function App(dial: Dial) {
             {...composer}
             summary={route.workspace.data()?.sessions.find((item) => item.id === route.id)}
             active={active}
+            onAnswer={(submission) => current.client.answer(wid, route.id, submission)}
             onTasks={() => openPanel("tasks")}
             onConfig={() => openPanel("config")}
             read={(sync) => current.client.read(wid, route.id, sync)}

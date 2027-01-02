@@ -22,20 +22,39 @@ enum Resource {
     Conversation,
     Tasks,
     Config,
+    Extensions,
+    Answer,
     Archive,
     Read,
     Messages,
 }
 
 #[derive(Clone, Copy)]
+enum GroupResource {
+    Detail,
+    Messages,
+    Control,
+}
+
+#[derive(Clone, Copy)]
 enum Route<'a> {
     Directory,
     Providers,
+    Extensions,
+    Schedules,
+    ScheduleAction(Uuid),
     Workspace {
         id: &'a str,
         archived: bool,
     },
+    Flowchart(&'a str),
     Create(&'a str),
+    CreateGroup(&'a str),
+    Group {
+        workspace: &'a str,
+        id: Uuid,
+        resource: GroupResource,
+    },
     Session {
         workspace: &'a str,
         id: &'a str,
@@ -48,17 +67,59 @@ fn route<'a>(scope: Option<&str>, view: &'a View) -> Result<Route<'a>> {
     let route = match parts.as_slice() {
         ["", "v1", "workspaces"] => Route::Directory,
         ["", "v1", "providers"] => Route::Providers,
+        ["", "v1", "extensions"] => Route::Extensions,
+        ["", "v1", "schedules"] => {
+            ensure!(
+                scope.is_none(),
+                ErrorCode::Forbidden.message("当前设备仅授权访问指定工作区")
+            );
+            Route::Schedules
+        }
+        ["", "v1", "schedules", raw_id] => {
+            ensure!(
+                scope.is_none(),
+                ErrorCode::Forbidden.message("当前设备仅授权访问指定工作区")
+            );
+            let id = uuid(raw_id).context(rejected("找不到指定定时任务"))?;
+            Route::ScheduleAction(id)
+        }
         ["", "v1", "workspaces", id] => Route::Workspace {
             id,
             archived: false,
         },
         ["", "v1", "workspaces", id, "archived"] => Route::Workspace { id, archived: true },
+        ["", "v1", "workspaces", id, "flowchart"] => Route::Flowchart(id),
         ["", "v1", "workspaces", id, "sessions"] => Route::Create(id),
+        ["", "v1", "workspaces", id, "groups"] => Route::CreateGroup(id),
+        [
+            "",
+            "v1",
+            "workspaces",
+            workspace,
+            "groups",
+            raw_id,
+            rest @ ..,
+        ] => {
+            let resource = match rest {
+                [] => GroupResource::Detail,
+                ["messages"] => GroupResource::Messages,
+                ["control"] => GroupResource::Control,
+                _ => return Err(rejected("找不到接口").into()),
+            };
+            let id = uuid(raw_id).context(session_not_found())?;
+            Route::Group {
+                workspace,
+                id,
+                resource,
+            }
+        }
         ["", "v1", "workspaces", workspace, "sessions", id, rest @ ..] => {
             let resource = match rest {
                 [] => Resource::Conversation,
                 ["tasks"] => Resource::Tasks,
                 ["config"] => Resource::Config,
+                ["extensions"] => Resource::Extensions,
+                ["answer"] => Resource::Answer,
                 ["archive"] => Resource::Archive,
                 ["read"] => Resource::Read,
                 ["messages"] => Resource::Messages,
@@ -74,9 +135,13 @@ fn route<'a>(scope: Option<&str>, view: &'a View) -> Result<Route<'a>> {
         _ => return Err(rejected("找不到接口").into()),
     };
     let target = match route {
-        Route::Workspace { id, .. } | Route::Create(id) => Some(id),
-        Route::Session { workspace, .. } => Some(workspace),
-        Route::Directory | Route::Providers => None,
+        Route::Workspace { id, .. }
+        | Route::Flowchart(id)
+        | Route::Create(id)
+        | Route::CreateGroup(id) => Some(id),
+        Route::Group { workspace, .. } | Route::Session { workspace, .. } => Some(workspace),
+        Route::Directory | Route::Providers | Route::Extensions | Route::Schedules => None,
+        Route::ScheduleAction(_) => None,
     };
     ensure!(
         scope.is_none_or(workspace_id)
@@ -86,7 +151,14 @@ fn route<'a>(scope: Option<&str>, view: &'a View) -> Result<Route<'a>> {
     let allowed = match route {
         Route::Directory
         | Route::Providers
+        | Route::Extensions
+        | Route::Schedules
         | Route::Workspace { .. }
+        | Route::Flowchart(_)
+        | Route::Group {
+            resource: GroupResource::Detail,
+            ..
+        }
         | Route::Session {
             resource: Resource::Conversation,
             ..
@@ -95,7 +167,11 @@ fn route<'a>(scope: Option<&str>, view: &'a View) -> Result<Route<'a>> {
             resource: Resource::Tasks | Resource::Config,
             ..
         } => matches!(view.method.as_str(), "GET" | "POST"),
-        Route::Create(_) | Route::Session { .. } => view.method == "POST",
+        Route::ScheduleAction(_)
+        | Route::Create(_)
+        | Route::CreateGroup(_)
+        | Route::Group { .. }
+        | Route::Session { .. } => view.method == "POST",
     };
     ensure!(
         allowed,
@@ -137,7 +213,15 @@ pub(super) async fn call(
     match route {
         Route::Directory => host.directory().await,
         Route::Providers => Ok(Value::Array(host.providers().await?)),
+        Route::Extensions => host.extensions_catalog(),
+        Route::Schedules => host.schedules().await,
         Route::Workspace { id, archived } => host.workspace(id, archived).await,
+        Route::Flowchart(id) => host.flowchart(id).await,
+        Route::Group {
+            workspace,
+            id,
+            resource: GroupResource::Detail,
+        } => host.group_detail(workspace, id).await,
         Route::Session {
             workspace,
             id,
@@ -152,7 +236,7 @@ pub(super) async fn call(
             workspace,
             id,
             resource: Resource::Config,
-        } => serde_json::to_value(host.config(workspace, id).await?).map_err(Into::into),
+        } => host.config_view(workspace, id).await,
         _ => unreachable!("GET 路由已经校验"),
     }
 }
@@ -176,6 +260,11 @@ pub(super) fn subscription(workspace: Option<&str>, view: &View) -> Result<Sessi
             archived,
             all: false,
         }),
+        Route::Group {
+            id,
+            resource: GroupResource::Detail,
+            ..
+        } => Ok(Session::WatchGroup { id }),
         Route::Session { id, resource, .. } => Ok(Session::Watch {
             id: id.to_owned(),
             history: matches!(resource, Resource::Conversation),
@@ -190,6 +279,32 @@ struct Host<'a> {
     scope: Option<&'a str>,
 }
 
+fn contains_local_path(message: &str) -> bool {
+    message.contains("\\\\")
+        || message
+            .as_bytes()
+            .windows(3)
+            .any(|w| w[0].is_ascii_alphabetic() && w[1] == b':' && (w[2] == b'\\' || w[2] == b'/'))
+}
+
+fn map_error_code(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::WorkspaceNotFound => "找不到指定工作区",
+        ErrorCode::SessionNotFound => "找不到指定会话",
+        ErrorCode::ProviderUnavailable => "会话供应商暂不可用",
+        ErrorCode::StaleTurn => "指定轮次已过期，请重新读取会话",
+        ErrorCode::Conflict => "任务或队列状态已变化，请刷新后确认",
+        ErrorCode::Busy => "工作台正忙，请稍后重试",
+        ErrorCode::Disconnected => "工作台连接已断开",
+        ErrorCode::Timeout => "等待工作台响应超时",
+        ErrorCode::Unsupported => "当前宿主不支持此操作",
+        ErrorCode::Forbidden => "当前会话无权执行此操作",
+        ErrorCode::HistoryLoading => "会话历史仍在加载，请稍后重试",
+        ErrorCode::HistoryNotLoaded => "会话历史尚未加载",
+        ErrorCode::Rejected => "工作台未能完成操作",
+    }
+}
+
 impl Host<'_> {
     async fn query(&self, command: Command) -> Result<Value> {
         cli::dispatch(self.dir, command, false)
@@ -198,22 +313,36 @@ impl Host<'_> {
                 let code = error
                     .downcast_ref::<CommandError>()
                     .map_or(ErrorCode::Rejected, |e| e.code);
-                let message = match code {
-                    ErrorCode::WorkspaceNotFound => "找不到指定工作区",
-                    ErrorCode::SessionNotFound => "找不到指定会话",
-                    ErrorCode::ProviderUnavailable => "会话供应商暂不可用",
-                    ErrorCode::StaleTurn => "指定轮次已过期，请重新读取会话",
-                    ErrorCode::Conflict => "任务或队列状态已变化，请刷新后确认",
-                    ErrorCode::Busy => "工作台正忙，请稍后重试",
-                    ErrorCode::Disconnected => "工作台连接已断开",
-                    ErrorCode::Timeout => "等待工作台响应超时",
-                    ErrorCode::Unsupported => "当前宿主不支持此操作",
-                    ErrorCode::Forbidden => "当前会话无权执行此操作",
-                    ErrorCode::HistoryLoading => "会话历史仍在加载，请稍后重试",
-                    ErrorCode::HistoryNotLoaded => "会话历史尚未加载",
-                    ErrorCode::Rejected => "工作台未能完成操作",
-                };
-                code.message(message).into()
+                code.message(map_error_code(code)).into()
+            })
+    }
+
+    async fn query_detail(&self, command: Command) -> Result<Value> {
+        cli::dispatch(self.dir, command, false)
+            .await
+            .map_err(|error| {
+                if let Some(err) = error.downcast_ref::<CommandError>() {
+                    if matches!(
+                        err.code,
+                        ErrorCode::Rejected | ErrorCode::Conflict | ErrorCode::Forbidden
+                    ) && !err.error.trim().is_empty()
+                        && !contains_local_path(&err.error)
+                    {
+                        return err.code.message(err.error.clone()).into();
+                    }
+                    return err.code.message(map_error_code(err.code)).into();
+                }
+                let text = error.to_string();
+                let cleaned = trim(&text);
+                if !cleaned.is_empty()
+                    && cleaned.chars().count() <= 200
+                    && !contains_local_path(cleaned)
+                {
+                    return ErrorCode::Rejected.message(cleaned).into();
+                }
+                ErrorCode::Rejected
+                    .message(map_error_code(ErrorCode::Rejected))
+                    .into()
             })
     }
 

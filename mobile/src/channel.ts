@@ -12,7 +12,7 @@ export type Reply = {
   error?: string;
   code?: string;
 };
-export type View = { method: "GET" | "POST"; path: string; body?: Record<string, string | undefined> };
+export type View = { method: "GET" | "POST"; path: string; body?: Record<string, unknown> };
 export type Request = { id: number; view: View; watch?: boolean; base?: string } | { cancel: number } | { ack: number };
 export type Channel = { access: Access; send: (request: Request) => void; close: () => void };
 export type Dial = (device: Device, invite: string | undefined, onReply: (reply: Reply) => void,

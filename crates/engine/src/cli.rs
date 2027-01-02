@@ -626,6 +626,8 @@ pub enum Session {
         #[arg(long)]
         history: bool,
     },
+    /// Subscribe to changes of a group chat and its member states
+    WatchGroup { id: Uuid },
     /// Watch the project directory, one workspace's session list, or all lists
     WatchList {
         #[arg(long)]
@@ -2059,7 +2061,9 @@ impl Command {
         matches!(
             self,
             Command::Session {
-                action: Session::Watch { .. } | Session::WatchList { .. }
+                action: Session::Watch { .. }
+                    | Session::WatchGroup { .. }
+                    | Session::WatchList { .. }
             }
         )
     }

@@ -102,6 +102,18 @@ pub(super) fn watch_snapshot(
                 },
             )
         },
+        |task| {
+            let chat = chats.get(&task.slug);
+            let queue_count = queues.get(&task.slug).map_or(0, |q| q.len());
+            commands::GroupMemberWatchState {
+                status: status(task, chat, queue_count > 0),
+                stream_len: chat.map_or(0, |c| c.turn.reply_text().len()),
+                pending_approvals: chat.map_or(0, |c| c.core.permissions().len()),
+                pending_questions: chat.map_or(0, |c| c.core.questions().len()),
+                updated_at: chat.and_then(|c| c.updated_at),
+                error: chat.and_then(|c| c.turn.last_error.as_deref()),
+            }
+        },
     )
 }
 

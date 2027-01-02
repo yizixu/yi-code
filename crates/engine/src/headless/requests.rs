@@ -94,7 +94,10 @@ impl Host {
                 action: Action::Archive { ids },
             } => self.archive(ids),
             Command::Session {
-                action: action @ (Action::Watch { .. } | Action::WatchList { .. }),
+                action:
+                    action @ (Action::Watch { .. }
+                    | Action::WatchGroup { .. }
+                    | Action::WatchList { .. }),
             } => {
                 let library = &self.store.library;
                 let chats = &self.chats;
