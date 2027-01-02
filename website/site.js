@@ -49,7 +49,7 @@ const I18N = {
     'hero.sub': '基于 Rust 与 GPUI 原生构建。直连本机官方 CLI / ACP，复用自有账号配额，零第三方中转。',
     'hero.winBtn': '下载 Windows 版',
     'hero.macBtn': '下载 macOS 版',
-    'hero.mux': '共享进程多路复用 · 协助会话编排 · Apache-2.0 开源',
+    'hero.mux': '共享进程多路复用 · 实时 tok/s 速率监测 · Apache-2.0 开源',
     'orb.mux': '协助会话 · 独立挂载扩展',
     'orb.e2ee': '会话轮询 · 零遗漏通知',
     'stage.zoom': '放大原图',
@@ -65,7 +65,7 @@ const I18N = {
     'caps.1.kbd': 'Bot · @讨论',
     'caps.1.tag': '@讨论 / @全体',
     'caps.1.title': '全局 Bot 与多模型群聊',
-    'caps.1.desc': '定制专属人设、默认模型、预设扩展与跨项目 Bot 记忆；既可一键单跑或定时触发，也可组建异构模型圆桌群聊开展盲审与顺位辩论。',
+    'caps.1.desc': '定制潮玩像素头像、专属人设、默认模型与跨项目 Bot 记忆；支持一键单跑、定时触发，或带图文附件组建异构模型圆桌群聊。',
     'caps.2.kbd': '/skill · 扩展',
     'caps.2.title': '会话级挂载 MCP · Skill · Tool',
     'caps.2.desc': '任意普通或协助会话均可单独勾选挂载 MCP 服务、SKILL.md 技能与工作台工具组，按需隔离不污染全局上下文。',
@@ -74,7 +74,7 @@ const I18N = {
     'caps.4.title': 'Git 工作树隔离审查',
     'caps.4.desc': '每个需求绑定独立 Git Worktree 零冲突并行，同屏逐行对比暂存差异，事务级钩子防止误提交。',
     'caps.5.title': '可编辑系统流程图',
-    'caps.5.desc': '增量扫描代码生成正交架构流程图与四维体检热力图，拖拽编辑节点后直接交给 AI 按模块落地。',
+    'caps.5.desc': '本地扫描或通过 yi flow 命令读写正交系统流程图与体检热力图，拖拽编辑节点后直接交回 AI 按模块落地。',
     'caps.6.title': '网页框选与原生终端',
     'caps.6.desc': '内置浏览器支持吸附 DOM 元素与框选涂鸦一键带入对话；Ghostty VT 驱动低延迟原生终端。',
     'caps.7.kbd': '@ · 记忆',
@@ -84,11 +84,11 @@ const I18N = {
     'engine.title': '关窗不断线，<br>跨电脑与手机实时接力。',
     'engine.desc': '零 GUI 依赖的 yi-engine 独立托管全部会话、轮询队列与 Cron 调度。通过 Noise_IK 端到端加密中继，多台电脑与手机网页可随时安全接管并跨机派单。',
     'engine.li0.t': '无窗口常驻与共享多路复用',
-    'engine.li0.d': '单一常驻进程复用各供应商运行时，关窗续跑，50ms 合并推送 NDJSON 状态流。',
+    'engine.li0.d': '单实例复用各供应商运行时，自动持久化模型与思考档位，实时计量流式 tok/s 生成速率。',
     'engine.li1.t': '持久化会话轮询与零遗漏通知',
     'engine.li1.d': '关窗或断线期间的完成回执、审批请求与 @我 提醒全程落盘保留，重连即刻追平置顶。',
     'engine.li2.t': '多机协同与手机扫码续聊',
-    'engine.li2.d': '120 秒一次性二维码配对 <a href="https://mobile.yicode.dev" target="_blank" rel="noopener noreferrer">mobile.yicode.dev</a> 或自托管中继，支持跨主机智能体派单。',
+    'engine.li2.d': '120 秒一次性二维码配对 <a href="https://mobile.yicode.dev" target="_blank" rel="noopener noreferrer">mobile.yicode.dev</a> 或自托管中继，手机端同步支持群聊、流程图、扩展挂载与跨机派单。',
     'cli.tab.batch': '协助会话',
     'cli.tab.mount': 'Bot 与挂载',
     'cli.tab.sync': '多机同步',
@@ -130,7 +130,7 @@ const I18N = {
     'hero.sub': 'Built natively with Rust & GPUI. Drives your local official CLIs directly—your accounts, your quotas, zero middleman proxy.',
     'hero.winBtn': 'Download for Windows',
     'hero.macBtn': 'Download for macOS',
-    'hero.mux': 'Shared Process Multiplexer · Helper Sessions · Apache-2.0',
+    'hero.mux': 'Shared Process Multiplexer · Live tok/s Telemetry · Apache-2.0',
     'orb.mux': 'Helper Sessions · Scoped Mounts',
     'orb.e2ee': 'Session Polling · Zero-Miss Alerts',
     'stage.zoom': 'Inspect Full-Res',
@@ -146,7 +146,7 @@ const I18N = {
     'caps.1.kbd': 'Bot · @discuss',
     'caps.1.tag': '@discuss / @all',
     'caps.1.title': 'Global Bots & Roundtable',
-    'caps.1.desc': 'Craft reusable Bots with custom persona, default model, extensions, and cross-project Bot memory—run solo, on Cron, or in multi-model roundtables.',
+    'caps.1.desc': 'Customize pixel avatars, persona, default model, and cross-project Bot memory—run solo, on Cron, or in media-rich multi-model roundtables.',
     'caps.2.kbd': '/skill · Mount',
     'caps.2.title': 'Per-Session MCP, Skill & Tool',
     'caps.2.desc': 'Mount MCP servers, SKILL.md skills, and workbench tool groups independently on any regular or helper session without polluting global context.',
@@ -155,7 +155,7 @@ const I18N = {
     'caps.4.title': 'Isolated Worktree Review',
     'caps.4.desc': 'Bind each task to its own Git Worktree with side-by-side staged diffs and transaction-safe commit guards.',
     'caps.5.title': 'Editable System Flow',
-    'caps.5.desc': 'Scan local code into orthogonal architecture graphs and health heatmaps, drag to refine nodes, and hand straight to AI.',
+    'caps.5.desc': 'Drive orthogonal architecture graphs via local scan or yi flow CLI; drag to edit nodes and hand changes straight back to AI.',
     'caps.6.title': 'DOM Annotate & Ghostty',
     'caps.6.desc': 'Snap & annotate live DOM elements directly into chat, paired with a low-latency native Ghostty VT terminal.',
     'caps.7.kbd': '@ · Memory',
@@ -165,11 +165,11 @@ const I18N = {
     'engine.title': 'Close the Window.<br>Continue on Any Device.',
     'engine.desc': 'Zero-GUI yi-engine hosts every session, polling queue, and Cron schedule independently. Pair desktops and mobile web over Noise_IK E2EE.',
     'engine.li0.t': 'Headless Daemon & Shared Multiplexer',
-    'engine.li0.d': 'One warm runtime per provider eliminates cold starts and streams 50ms coalesced NDJSON snapshots.',
+    'engine.li0.d': 'One warm runtime per provider persists model & effort settings while metering live streaming tok/s throughput.',
     'engine.li1.t': 'Persistent Session Polling & Zero-Miss Alerts',
     'engine.li1.d': 'Completions, approval requests, and @me alerts persist to disk while offline and surface immediately on reconnect.',
     'engine.li2.t': 'Multi-Host Fleet & Mobile Continuation',
-    'engine.li2.d': 'Scan a 120s one-time QR to pair <a href="https://mobile.yicode.dev" target="_blank" rel="noopener noreferrer">mobile.yicode.dev</a> or your own relay, and dispatch across hosts.',
+    'engine.li2.d': 'Pair <a href="https://mobile.yicode.dev" target="_blank" rel="noopener noreferrer">mobile.yicode.dev</a> via 120s QR with full mobile support for group chats, flowcharts, mounts, and fleet dispatch.',
     'cli.tab.batch': 'Helper Sessions',
     'cli.tab.mount': 'Bots & Mounts',
     'cli.tab.sync': 'Multi-Host Sync',
@@ -281,9 +281,10 @@ yi host invite --role operator
 
 yi-code --connect --cloud office
 yi fleet new office $ws --agent codex --text "运行全量回归测试"`,
-    headless: `# 无窗口引擎常驻轮询全部会话与定时调度，零遗漏推送 50ms 合并状态流
+    headless: `# 无窗口引擎常驻轮询全部会话与流程图，零遗漏推送 50ms 合并状态流
 yi serve --json
 yi session watch $sid --json
+yi flow read --changes-only --json
 yi schedule save --name "晨间巡检" --cron "0 9 * * 1-5" --agent codex --workspace $ws --text "核查提交"`,
   },
   en: {
@@ -303,9 +304,10 @@ yi host invite --role operator
 
 yi-code --connect --cloud office
 yi fleet new office $ws --agent codex --text "Run full regression suite"`,
-    headless: `# Zero-GUI daemon with continuous session polling, Cron & 50ms NDJSON stream
+    headless: `# Zero-GUI daemon with continuous session polling, flowcharts & Cron
 yi serve --json
 yi session watch $sid --json
+yi flow read --changes-only --json
 yi schedule save --name "Audit" --cron "0 9 * * 1-5" --agent codex --workspace $ws --text "Check commits"`,
   },
 };

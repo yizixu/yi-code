@@ -1266,12 +1266,10 @@ pub fn parse_flow_input(raw: &str, name: Option<&str>, source: Option<&str>) -> 
             None
         };
         let mut page = Page::parse(&block, title)?;
-        if let Some(src) = explicit_source {
-            if page.source.is_empty() {
-                page.source = src.to_owned();
-            } else if single || !page.source.contains(src) {
-                page.source = src.to_owned();
-            }
+        if let Some(src) = explicit_source
+            && (page.source.is_empty() || single || !page.source.contains(src))
+        {
+            page.source = src.to_owned();
         }
         ensure!(
             names.insert(page.name.clone()),
@@ -1348,10 +1346,8 @@ mod tests {
         assert_eq!(reparsed[0].source, "src/pay.rs:12");
         assert_eq!(reparsed[0].nodes.len(), 3);
 
-        let fenced = format!(
-            "说明文本\n```mermaid\nflowchart TD\n%% 总览\nA([入口]) --> B[下单]\n```\n```mermaid\nflowchart TD\n%% 下单\nC([开始]) --> D[提交订单]\n```"
-        );
-        let multi = parse_flow_input(&fenced, None, None)?;
+        let fenced = "说明文本\n```mermaid\nflowchart TD\n%% 总览\nA([入口]) --> B[下单]\n```\n```mermaid\nflowchart TD\n%% 下单\nC([开始]) --> D[提交订单]\n```";
+        let multi = parse_flow_input(fenced, None, None)?;
         assert_eq!(multi.len(), 2);
         assert_eq!(multi[0].name, "总览");
         assert_eq!(multi[1].name, "下单");

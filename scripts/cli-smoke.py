@@ -1239,15 +1239,17 @@ def check_engine_management(project, data, run, yi):
     assert run("provider", "enable", "pi", sender=member)[1]["code"] == "forbidden"
     assert run("settings", "set", "default_full_access", "true", sender=member)[1]["code"] == "forbidden"
     sent = yi("group", "send", gid, "--text", "取消审批", "--to", member)
-    wait = ("group", "wait", gid, sent["round_id"], "--timeout", "8")
-    assert yi(*wait)["state"] == "awaiting_approval"
-    request = yi("group", "member", "show", gid, member)["approvals"][0]["id"]
-    approve = ("group", "member", "approve", gid, member, request, "fixture-reject")
+    waited = yi("group", "wait", gid, sent["round_id"], "--timeout", "8")
+    assert waited["state"] == "completed" and waited["replies"][0]["text"] == "模拟拒绝完成", waited
+    assert yi("group", "member", "show", gid, member)["approvals"] == []
+    approve = ("group", "member", "approve", gid, member, "missing-request", "fixture-reject")
     assert run(*approve)[0] != 0
     assert run(*approve, "--confirm", sender=member)[0] != 0
+    busy = yi("group", "send", gid, "--text", "取消等待回复", "--to", member)
+    wait_for(lambda: yi("group", "wait", gid, busy["round_id"], "--timeout", "0")["state"] == "running", "群成员进入运行态")
     assert run("workspace", "delete", wid, "--confirm")[0] != 0
-    assert yi(*approve, "--confirm")["accepted"]
-    assert yi(*wait)["state"] == "completed"
+    yi("group", "stop", gid)
+    assert yi("group", "wait", gid, busy["round_id"], "--timeout", "8")["state"] == "cancelled"
     assert run("workspace", "delete", wid)[0] != 0
     assert yi("workspace", "delete", wid, "--confirm") == {"applied": True}
     assert run("workspace", "show", wid)[0] != 0 and run("group", "show", gid)[0] != 0
@@ -2768,34 +2770,14 @@ def check_group(project, data, fixture, run, yi, history, restart_app):
     assert code != 0 and "找不到指定会话" in failure["error"], failure
     check_delivery("移除主持人后恢复默认全员", members)
     approval = send("取消审批", [first], "--to", first)
-    assert group("wait", approval, "--timeout", "8")["state"] == "awaiting_approval"
-    request = member("show", first)["approvals"][0]["id"]
-    rejected("member", "approve", group_id, first, request, "fixture-allow", sender=first, error="由用户")
-    assert member("approve", first, request, "fixture-reject")["confirmation_requested"]
-    def approval_window():
-        dialogs = []
-        def inspect(hwnd, _):
-            if (win32gui.GetWindow(hwnd, win32con.GW_OWNER) == restored_window
-                    and win32gui.GetClassName(hwnd) == "#32770" and win32gui.GetWindowText(hwnd) == "Warning"):
-                dialogs.append(hwnd)
-        win32gui.EnumWindows(inspect, None)
-        return next(iter(dialogs), None)
-
-    prompt = wait_for(approval_window, "群成员审批未弹出确认框")
-    def cancel_button():
-        buttons = []
-        def inspect(hwnd, _):
-            if win32gui.GetClassName(hwnd) == "Button" and win32gui.GetWindowText(hwnd) == "取消":
-                buttons.append(hwnd)
-        win32gui.EnumChildWindows(prompt, inspect, None)
-        return next(iter(buttons), None)
-
-    cancel = wait_for(cancel_button, "未找到取消按钮")
-    win32gui.PostMessage(cancel, win32con.BM_CLICK, 0, 0)
-    wait_for(lambda: not win32gui.IsWindow(prompt), "取消群成员审批确认")
-    assert member("show", first)["approvals"][0]["id"] == request
+    waited = group("wait", approval, "--timeout", "8")
+    assert waited["state"] == "completed" and waited["replies"][0]["text"] == "模拟拒绝完成", waited
+    assert member("show", first)["approvals"] == []
+    rejected("member", "approve", group_id, first, "missing-request", "fixture-allow", sender=first, error="由用户")
+    busy = send("取消等待回复", [first], "--to", first)
+    wait_for(lambda: group("wait", busy, "--timeout", "0")["state"] == "running", "群成员进入运行态")
     group("stop")
-    assert group("wait", approval, "--timeout", "8")["state"] == "cancelled"
+    assert group("wait", busy, "--timeout", "8")["state"] == "cancelled"
     failed = send("模拟断开", [first], "--to", first)
     assert replies(failed, {first: "failed"})["replies"][0]["error"]
     assert group("wait", failed)["state"] == "failed"

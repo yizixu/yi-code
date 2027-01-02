@@ -102,6 +102,12 @@ pub enum Command {
         PermissionMode,
         uuid::Uuid,
     ),
+    SaveSessionConfig(
+        String,
+        Agent,
+        Option<SavedSession>,
+        crate::store::SavedSessionConfig,
+    ),
     CommitDraft(String, Option<String>),
     ConfigureSession(String, Agent),
     AssignSessionBot(String, Option<uuid::Uuid>),
@@ -673,6 +679,10 @@ impl Backend {
             Command::SavePermissionMode(slug, agent, session, mode, _) => {
                 self.store
                     .save_permission_mode(&slug, agent, session.as_ref(), mode)?;
+            }
+            Command::SaveSessionConfig(slug, agent, session, config) => {
+                self.store
+                    .save_session_config(&slug, agent, session.as_ref(), config)?;
             }
             Command::CommitDraft(slug, name) => self.store.commit_draft(&slug, name)?,
             Command::ConfigureSession(slug, agent) => self.store.configure_session(&slug, agent)?,

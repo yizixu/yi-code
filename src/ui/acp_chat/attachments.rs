@@ -27,6 +27,12 @@ pub(super) struct DraftAttachment {
     pub(super) kind: DraftKind,
 }
 
+#[derive(Clone)]
+pub(super) enum DraftOwner {
+    Chat(String),
+    Group(Uuid),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum ImageSaveFormat {
     Original,
@@ -1149,32 +1155,39 @@ impl Workspace {
         };
         let full_text = browser_pane::merge_composer_text(&context.content, &comment);
         if let Some(group_id) = self.view.library.active_group() {
-            let existing = self.groups.input.read(cx).value().to_string();
-            let merged = browser_pane::merge_composer_text(&existing, &full_text);
-            self.groups.input.update(cx, |input, cx| {
-                input.set_value(merged.clone(), window, cx);
-                input.focus(window, cx);
-            });
-            if merged.trim().is_empty() {
-                self.ui_state.group_drafts.remove(&group_id);
+            if !comment.trim().is_empty() {
+                let existing = self.groups.input.read(cx).value().to_string();
+                let merged = browser_pane::merge_composer_text(&existing, &comment);
+                self.groups.input.update(cx, |input, cx| {
+                    input.set_value(merged.clone(), window, cx);
+                    input.focus(window, cx);
+                });
+                if merged.trim().is_empty() {
+                    self.ui_state.group_drafts.remove(&group_id);
+                } else {
+                    self.ui_state.group_drafts.insert(group_id, merged);
+                }
+                self.schedule_ui_state_save(cx);
             } else {
-                self.ui_state.group_drafts.insert(group_id, merged);
+                self.groups.input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                });
             }
-            self.schedule_ui_state_save(cx);
+            let has_image = screenshot_png.is_some();
+            let mut sources = Vec::with_capacity(2);
             if let Some(bytes) = screenshot_png {
-                cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(
-                    GpuiImageFormat::Png,
-                    bytes,
-                )));
-                return Ok(tf!(
-                    "Added {label} to group input (selection screenshot copied to clipboard)",
-                    "已将{label}带入群聊输入框（选区截图已复制到剪贴板）"
-                ));
+                sources.push(AttachmentSource::EncodedImage(bytes, ImageFormat::Png));
             }
-            return Ok(tf!(
-                "Added {label} to group input",
-                "已将{label}带入群聊输入框"
-            ));
+            sources.push(AttachmentSource::Context(context));
+            self.import_group_attachments(group_id, std::future::ready(Ok(sources)), cx);
+            return Ok(if has_image {
+                tf!(
+                    "Added {label} and screenshot to group input",
+                    "已将{label}与截图带入群聊输入框"
+                )
+            } else {
+                tf!("Added {label} to group input", "已将{label}带入群聊输入框")
+            });
         }
 
         if task(&self.view).is_some() {
@@ -1330,14 +1343,138 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn choose_group_attachments(&mut self, group_id: Uuid, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(t("Attach files", "添加附件").into()),
+        });
+        self.import_group_attachments(
+            group_id,
+            async move {
+                let paths = paths
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or_default();
+                Ok(paths.into_iter().map(AttachmentSource::File).collect())
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn paste_group_attachments(
+        &mut self,
+        group_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let clipboard = cx.read_from_clipboard();
+        let sources = clipboard_sources(clipboard.as_ref()).map_err(|error| error.to_string());
+        if sources.as_ref().is_ok_and(Vec::is_empty) {
+            return false;
+        }
+        self.import_group_attachments(group_id, std::future::ready(sources), cx);
+        true
+    }
+
+    pub(super) fn import_group_attachments(
+        &mut self,
+        group_id: Uuid,
+        sources: impl Future<Output = std::result::Result<Vec<AttachmentSource>, String>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view.library.group(group_id).is_none() {
+            return;
+        }
+        let draft = self.groups.attachment_drafts.entry(group_id).or_default();
+        if draft.importing.is_some() {
+            draft.error = Some(t("Attaching files, please wait", "正在添加附件，请稍候").into());
+            cx.notify();
+            return;
+        }
+        let import = Uuid::new_v4();
+        draft.importing = Some(import);
+        draft.error = None;
+        let existing = draft.items.len();
+        let directory = self.chats.attachment_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let (prepared, error) = match sources.await {
+                Ok(sources) if sources.is_empty() => (Vec::new(), None),
+                Ok(sources) => {
+                    cx.background_executor()
+                        .spawn(async move { prepare(sources, &directory, existing) })
+                        .await
+                }
+                Err(error) => (Vec::new(), Some(error)),
+            };
+            let _ = this.update(cx, |s, cx| {
+                if let Some(draft) = s
+                    .groups
+                    .attachment_drafts
+                    .get_mut(&group_id)
+                    .filter(|d| d.importing == Some(import))
+                {
+                    draft.importing = None;
+                    draft.items.extend(prepared);
+                    draft.error = error;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn draft_attachment(
         &self,
         draft: &DraftAttachment,
         slug: &str,
         cx: &Context<Self>,
     ) -> AnyElement {
+        self.draft_attachment_for(draft, DraftOwner::Chat(slug.to_owned()), cx)
+    }
+
+    pub(super) fn group_draft_attachment(
+        &self,
+        draft: &DraftAttachment,
+        group_id: Uuid,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        self.draft_attachment_for(draft, DraftOwner::Group(group_id), cx)
+    }
+
+    fn remove_owner_draft_attachment(
+        &mut self,
+        owner: &DraftOwner,
+        id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        match owner {
+            DraftOwner::Chat(slug) => {
+                if let Some(chat) = self.chats.tasks.get_mut(slug) {
+                    chat.draft_attachments.retain(|a| a.id != id);
+                    chat.attachment_error = None;
+                    cx.notify();
+                }
+            }
+            DraftOwner::Group(group_id) => {
+                if let Some(draft) = self.groups.attachment_drafts.get_mut(group_id) {
+                    draft.items.retain(|a| a.id != id);
+                    draft.error = None;
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn draft_attachment_for(
+        &self,
+        draft: &DraftAttachment,
+        owner: DraftOwner,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let id = draft.id;
-        let slug = slug.to_owned();
         let theme = cx.theme();
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let name = match &draft.kind {
@@ -1354,8 +1491,8 @@ impl Workspace {
                     image.width,
                     image.height
                 );
-                let remove_slug = slug.clone();
-                let preview_slug = slug.clone();
+                let remove_owner = owner.clone();
+                let preview_owner = owner;
                 let preview_id = id;
                 div()
                     .id(SharedString::from(format!("draft-attachment-{id}")))
@@ -1382,12 +1519,21 @@ impl Workspace {
                             .hover(|s| s.border_color(theme.ring))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                let Some(chat) = s.chats.tasks.get(&preview_slug) else {
-                                    return;
+                                let drafts: &[DraftAttachment] = match &preview_owner {
+                                    DraftOwner::Chat(slug) => s
+                                        .chats
+                                        .tasks
+                                        .get(slug)
+                                        .map_or(&[], |c| c.draft_attachments.as_slice()),
+                                    DraftOwner::Group(group_id) => s
+                                        .groups
+                                        .attachment_drafts
+                                        .get(group_id)
+                                        .map_or(&[], |d| d.items.as_slice()),
                                 };
                                 let mut items = Vec::new();
                                 let mut active_index = 0usize;
-                                for item in &chat.draft_attachments {
+                                for item in drafts {
                                     if let DraftKind::Image(img_meta, render) = &item.kind {
                                         if item.id == preview_id {
                                             active_index = items.len();
@@ -1460,12 +1606,7 @@ impl Workspace {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 cx.stop_propagation();
-                                if let Some(chat) = s.chats.tasks.get_mut(&remove_slug) {
-                                    chat.draft_attachments
-                                        .retain(|attachment| attachment.id != id);
-                                    chat.attachment_error = None;
-                                    cx.notify();
-                                }
+                                s.remove_owner_draft_attachment(&remove_owner, id, cx);
                             }))
                             .child(Icon::new(gpui::assets::IconName::X).with_size(px(10.))),
                     )
@@ -1473,7 +1614,7 @@ impl Workspace {
             }
             DraftKind::File(..) => {
                 let tip = name.clone();
-                let remove_slug = slug.clone();
+                let remove_owner = owner;
                 div()
                     .id(SharedString::from(format!("draft-attachment-{id}")))
                     .role(Role::Group)
@@ -1534,12 +1675,7 @@ impl Workspace {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 cx.stop_propagation();
-                                if let Some(chat) = s.chats.tasks.get_mut(&remove_slug) {
-                                    chat.draft_attachments
-                                        .retain(|attachment| attachment.id != id);
-                                    chat.attachment_error = None;
-                                    cx.notify();
-                                }
+                                s.remove_owner_draft_attachment(&remove_owner, id, cx);
                             }))
                             .child(Icon::new(gpui::assets::IconName::X).with_size(px(11.))),
                     )
@@ -1557,7 +1693,7 @@ impl Workspace {
                 } else {
                     IconName::FileText
                 };
-                let remove_slug = slug.clone();
+                let remove_owner = owner;
                 div()
                     .id(SharedString::from(format!("draft-attachment-{id}")))
                     .role(Role::Group)
@@ -1625,12 +1761,7 @@ impl Workspace {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 cx.stop_propagation();
-                                if let Some(chat) = s.chats.tasks.get_mut(&remove_slug) {
-                                    chat.draft_attachments
-                                        .retain(|attachment| attachment.id != id);
-                                    chat.attachment_error = None;
-                                    cx.notify();
-                                }
+                                s.remove_owner_draft_attachment(&remove_owner, id, cx);
                             }))
                             .child(Icon::new(gpui::assets::IconName::X).with_size(px(11.))),
                     )

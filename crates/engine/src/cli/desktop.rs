@@ -207,6 +207,7 @@ pub fn project(catalog: Value, sessions: Value) -> Result<Desktop> {
             schedule_id: None,
             acp: None,
             permission_mode: None,
+            session_config: Default::default(),
             extensions: None,
         };
         ensure!(

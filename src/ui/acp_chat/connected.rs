@@ -530,6 +530,8 @@ impl Chat {
                     finished: None,
                 });
                 self.token_speed.reset();
+            } else if !snapshot.approvals.is_empty() || !snapshot.questions.is_empty() {
+                self.token_speed.pause_for_human(Instant::now());
             } else if let Some(delta) = delta_text {
                 self.token_speed.record_text(&delta, Instant::now());
             }

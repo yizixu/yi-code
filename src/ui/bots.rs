@@ -15,59 +15,51 @@ pub(in crate::ui) fn avatar_rgb_hsla(color: RgbColor) -> Hsla {
 }
 
 /// Renders a crisp 11×11 Pop-Block pixel avatar snapped to physical device pixels.
-pub(in crate::ui) fn bot_pixel_avatar(
-    avatar: BotAvatar,
-    box_size: Pixels,
-    radius: Pixels,
-) -> Div {
+pub(in crate::ui) fn bot_pixel_avatar(avatar: BotAvatar, box_size: Pixels, radius: Pixels) -> Div {
     let avatar = avatar.sanitized();
     let runs = avatar.horizontal_runs();
     let bg = avatar_rgb_hsla(avatar.bg());
     let border = Hsla::from(rgba(0x18213b26));
     let grid_f = AVATAR_GRID_SIZE as f32;
 
-    div()
-        .relative()
-        .size(box_size)
-        .flex_shrink_0()
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _| {
-                    let scale = window.scale_factor().max(1.0);
-                    let snap = |v: f32| (v * scale).round() / scale;
-                    let ox = f32::from(bounds.origin.x);
-                    let oy = f32::from(bounds.origin.y);
-                    let w = f32::from(bounds.size.width);
-                    let h = f32::from(bounds.size.height);
+    div().relative().size(box_size).flex_shrink_0().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let scale = window.scale_factor().max(1.0);
+                let snap = |v: f32| (v * scale).round() / scale;
+                let ox = f32::from(bounds.origin.x);
+                let oy = f32::from(bounds.origin.y);
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
 
-                    let mut bg_quad = gpui::fill(bounds, bg);
-                    bg_quad.corner_radii = Corners::all(radius);
-                    window.paint_quad(bg_quad);
+                let mut bg_quad = gpui::fill(bounds, bg);
+                bg_quad.corner_radii = Corners::all(radius);
+                window.paint_quad(bg_quad);
 
-                    for &(gx, gy, run_w, color) in &runs {
-                        let x0 = snap(ox + w * (gx as f32 / grid_f));
-                        let x1 = snap(ox + w * ((gx + run_w) as f32 / grid_f));
-                        let y0 = snap(oy + h * (gy as f32 / grid_f));
-                        let y1 = snap(oy + h * ((gy + 1) as f32 / grid_f));
-                        let pw = (x1 - x0).max(1.0 / scale);
-                        let ph = (y1 - y0).max(1.0 / scale);
-                        let rect = Bounds::new(point(px(x0), px(y0)), size(px(pw), px(ph)));
-                        window.paint_quad(gpui::fill(rect, avatar_rgb_hsla(color)));
-                    }
+                for &(gx, gy, run_w, color) in &runs {
+                    let x0 = snap(ox + w * (gx as f32 / grid_f));
+                    let x1 = snap(ox + w * ((gx + run_w) as f32 / grid_f));
+                    let y0 = snap(oy + h * (gy as f32 / grid_f));
+                    let y1 = snap(oy + h * ((gy + 1) as f32 / grid_f));
+                    let pw = (x1 - x0).max(1.0 / scale);
+                    let ph = (y1 - y0).max(1.0 / scale);
+                    let rect = Bounds::new(point(px(x0), px(y0)), size(px(pw), px(ph)));
+                    window.paint_quad(gpui::fill(rect, avatar_rgb_hsla(color)));
+                }
 
-                    window.paint_quad(gpui::quad(
-                        bounds,
-                        Corners::all(radius),
-                        transparent_black(),
-                        gpui::Edges::all(px(1.)),
-                        border,
-                        BorderStyle::Solid,
-                    ));
-                },
-            )
-            .size_full(),
+                window.paint_quad(gpui::quad(
+                    bounds,
+                    Corners::all(radius),
+                    transparent_black(),
+                    gpui::Edges::all(px(1.)),
+                    border,
+                    BorderStyle::Solid,
+                ));
+            },
         )
+        .size_full(),
+    )
 }
 
 pub(super) struct BotEditor {
@@ -130,23 +122,27 @@ impl BotEditor {
                 .placeholder("#FFD84D")
                 .default_value(initial_avatar.bg().to_hex_string())
         });
-        cx.subscribe_in(&avatar_hex, window, |s, input, event: &InputEvent, _, cx| {
-            if !matches!(event, InputEvent::Change) || s.bot_editor.syncing_avatar_hex {
-                return;
-            }
-            let raw = input.read(cx).value();
-            let trimmed = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
-            if trimmed.len() == 6
-                && let Some(parsed) = RgbColor::parse_hex(trimmed)
-            {
-                let slot = s.bot_editor.color_slot;
-                let link = s.bot_editor.link_eye_colors;
-                if s.bot_editor.avatar.color(slot) != parsed {
-                    s.bot_editor.avatar.set_color(slot, parsed, link);
-                    cx.notify();
+        cx.subscribe_in(
+            &avatar_hex,
+            window,
+            |s, input, event: &InputEvent, _, cx| {
+                if !matches!(event, InputEvent::Change) || s.bot_editor.syncing_avatar_hex {
+                    return;
                 }
-            }
-        })
+                let raw = input.read(cx).value();
+                let trimmed = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+                if trimmed.len() == 6
+                    && let Some(parsed) = RgbColor::parse_hex(trimmed)
+                {
+                    let slot = s.bot_editor.color_slot;
+                    let link = s.bot_editor.link_eye_colors;
+                    if s.bot_editor.avatar.color(slot) != parsed {
+                        s.bot_editor.avatar.set_color(slot, parsed, link);
+                        cx.notify();
+                    }
+                }
+            },
+        )
         .detach();
         Self {
             name,
@@ -198,8 +194,8 @@ impl Workspace {
         let avatar = bot.map_or_else(BotAvatar::random, Bot::resolved_avatar);
         self.bot_editor.avatar = avatar;
         self.bot_editor.color_slot = BotAvatarColorSlot::Background;
-        self.bot_editor.link_eye_colors = avatar.color(BotAvatarColorSlot::LeftEye)
-            == avatar.color(BotAvatarColorSlot::RightEye);
+        self.bot_editor.link_eye_colors =
+            avatar.color(BotAvatarColorSlot::LeftEye) == avatar.color(BotAvatarColorSlot::RightEye);
         self.bot_editor.eye_pair_mode = avatar.inferred_eye_pair_mode();
         self.sync_bot_avatar_hex_input(window, cx);
         self.bot_editor.model.update(cx, |input, cx| {
@@ -554,11 +550,125 @@ impl Workspace {
         let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
         let theme = cx.theme();
         let avatar = self.bot_editor.avatar;
-        let active_slot = self.bot_editor.color_slot;
         let link_eyes = self.bot_editor.link_eye_colors;
+        let active_slot = if link_eyes && self.bot_editor.color_slot == BotAvatarColorSlot::RightEye
+        {
+            BotAvatarColorSlot::LeftEye
+        } else {
+            self.bot_editor.color_slot
+        };
         let eye_mode = self.bot_editor.eye_pair_mode;
 
-        // 1. Interactive 11×11 pixel canvas (88×88 = 8px per cell): clicking inside any of the 4 zones toggles symmetric strokes
+        let zone_is_focused = |zone: BotAvatarZone| match active_slot {
+            BotAvatarColorSlot::Background => false,
+            BotAvatarColorSlot::LeftEye => {
+                zone == BotAvatarZone::LeftEye || (link_eyes && zone == BotAvatarZone::RightEye)
+            }
+            BotAvatarColorSlot::RightEye => zone == BotAvatarZone::RightEye,
+            BotAvatarColorSlot::Nose => zone == BotAvatarZone::Nose,
+            BotAvatarColorSlot::Mouth => zone == BotAvatarZone::Mouth,
+        };
+
+        // 1. Top Bar: Whole-Avatar Randomizers (clear scope: All vs Face-only vs Palette-only)
+        let global_bar = row()
+            .id("bot-av-global-bar")
+            .debug_selector(|| "bot-av-global-bar".into())
+            .w_full()
+            .pb_2p5()
+            .border_b_1()
+            .border_color(surfaces.line)
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(surfaces.sub)
+                    .child(t("Avatar Generator", "整体随机生成")),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Button::new("bot-avatar-reroll-all")
+                            .xsmall()
+                            .ghost()
+                            .h(px(26.))
+                            .px_2p5()
+                            .rounded(px(7.))
+                            .bg(surfaces.tint)
+                            .border_1()
+                            .border_color(surfaces.accent_edge)
+                            .icon(
+                                Icon::new(Asset::RefreshCw)
+                                    .with_size(px(11.5))
+                                    .text_color(theme.ring),
+                            )
+                            .label(t("Random All", "随机整套"))
+                            .tooltip(t(
+                                "Randomize both facial strokes and Pop-Block colors",
+                                "同时随机生成新的五官笔画与潮玩积木配色",
+                            ))
+                            .disabled(busy)
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                let link = s.bot_editor.link_eye_colors;
+                                s.bot_editor.avatar.reroll_all(link);
+                                s.bot_editor.eye_pair_mode =
+                                    s.bot_editor.avatar.inferred_eye_pair_mode();
+                                s.sync_bot_avatar_hex_input(w, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("bot-avatar-reroll-pixels")
+                            .xsmall()
+                            .ghost()
+                            .h(px(26.))
+                            .px_2()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(surfaces.line)
+                            .icon(Icon::new(Asset::Sparkles).with_size(px(11.5)))
+                            .label(t("New Face", "仅换五官"))
+                            .tooltip(t(
+                                "Keep current colors and randomize eyes, nose, and mouth",
+                                "保留当前颜色不变，仅重新随机五官表情",
+                            ))
+                            .disabled(busy)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.bot_editor.avatar.reroll_pixels();
+                                s.bot_editor.eye_pair_mode =
+                                    s.bot_editor.avatar.inferred_eye_pair_mode();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("bot-avatar-reroll-palette")
+                            .xsmall()
+                            .ghost()
+                            .h(px(26.))
+                            .px_2()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(surfaces.line)
+                            .label(t("New Palette", "仅换配色"))
+                            .tooltip(t(
+                                "Keep current facial expression and pick a new Pop-Block palette",
+                                "保留当前五官形状不变，仅换一组积木配色",
+                            ))
+                            .disabled(busy)
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                let link = s.bot_editor.link_eye_colors;
+                                s.bot_editor.avatar.reroll_palette(link);
+                                s.sync_bot_avatar_hex_input(w, cx);
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        // 2. Left Column: Interactive 11×11 Pixel Canvas (88×88) + 24px/16px Real-Scale Previews
         let cell_px = 8.0f32;
         let mut grid_rows = col().size(px(cell_px * AVATAR_GRID_SIZE as f32));
         for gy in 0..AVATAR_GRID_SIZE {
@@ -574,16 +684,37 @@ impl Workspace {
                     .id(SharedString::from(format!("bot-av-cell-{gx}-{gy}")))
                     .size(px(cell_px))
                     .when_some(cell_color, |d, c| d.bg(c));
-                if hit.is_some() {
+                if let Some((zone, _, _)) = hit {
+                    let focused = zone_is_focused(zone);
                     cell = cell
                         .border(px(0.5))
-                        .border_color(Hsla::from(rgba(0x18213b1c)))
+                        .border_color(Hsla::from(rgba(if focused {
+                            0x18213b40
+                        } else {
+                            0x18213b1a
+                        })))
                         .when(!busy, |d| {
                             d.cursor_pointer()
                                 .hover(|s| s.border_color(theme.ring))
-                                .on_click(cx.listener(move |s, _, _, cx| {
+                                .on_click(cx.listener(move |s, _, w, cx| {
                                     let mode = s.bot_editor.eye_pair_mode;
                                     if s.bot_editor.avatar.toggle_grid_cell(gx, gy, mode) {
+                                        let target_slot = match zone {
+                                            BotAvatarZone::LeftEye => BotAvatarColorSlot::LeftEye,
+                                            BotAvatarZone::RightEye => {
+                                                if s.bot_editor.link_eye_colors {
+                                                    BotAvatarColorSlot::LeftEye
+                                                } else {
+                                                    BotAvatarColorSlot::RightEye
+                                                }
+                                            }
+                                            BotAvatarZone::Nose => BotAvatarColorSlot::Nose,
+                                            BotAvatarZone::Mouth => BotAvatarColorSlot::Mouth,
+                                        };
+                                        if s.bot_editor.color_slot != target_slot {
+                                            s.bot_editor.color_slot = target_slot;
+                                            s.sync_bot_avatar_hex_input(w, cx);
+                                        }
                                         cx.notify();
                                     }
                                 }))
@@ -612,277 +743,313 @@ impl Workspace {
                 row()
                     .items_center()
                     .gap_1p5()
-                    .child(bot_pixel_avatar(avatar, px(26.), px(8.)))
+                    .child(bot_pixel_avatar(avatar, px(24.), px(7.5)))
                     .child(bot_pixel_avatar(avatar, px(16.), px(5.))),
             );
 
-        // 2. Randomize & Per-Zone Action Toolbar
-        let eye_mode_label = match eye_mode {
-            EyePairMode::Mirror => t("Mirror Eyes", "双眼镜像"),
-            EyePairMode::SameDirection => t("Parallel Eyes", "双眼同向"),
+        // 3. Right Column Layer A: Recessed Part Selector Tabs (`底色 | 眼睛 | 鼻子 | 嘴巴`, splitting `眼睛` into `左眼 | 右眼` only in heterochromia mode)
+        let part_slots: &[(BotAvatarColorSlot, &'static str)] = if link_eyes {
+            &[
+                (BotAvatarColorSlot::Background, t("Base", "底色")),
+                (BotAvatarColorSlot::LeftEye, t("Eyes", "眼睛")),
+                (BotAvatarColorSlot::Nose, t("Nose", "鼻子")),
+                (BotAvatarColorSlot::Mouth, t("Mouth", "嘴巴")),
+            ]
+        } else {
+            &[
+                (BotAvatarColorSlot::Background, t("Base", "底色")),
+                (BotAvatarColorSlot::LeftEye, t("L-Eye", "左眼")),
+                (BotAvatarColorSlot::RightEye, t("R-Eye", "右眼")),
+                (BotAvatarColorSlot::Nose, t("Nose", "鼻子")),
+                (BotAvatarColorSlot::Mouth, t("Mouth", "嘴巴")),
+            ]
         };
-        let action_bar = row()
-            .flex_wrap()
+
+        let part_tabs = segmented_tabs("bot-avatar-part-tabs", &surfaces)
+            .gap_0p5()
+            .children(part_slots.iter().map(|&(slot, label)| {
+                let selected = active_slot == slot;
+                let dot_col = avatar_rgb_hsla(avatar.color(slot));
+                tab_item(("bot-av-part-tab", slot as usize), selected, &surfaces, cx)
+                    .px_1p5()
+                    .disabled(busy)
+                    .accessibility_label(label)
+                    .child(
+                        div()
+                            .size(px(10.))
+                            .flex_shrink_0()
+                            .rounded(px(3.))
+                            .bg(dot_col)
+                            .border_1()
+                            .border_color(Hsla::from(rgba(0x18213b36))),
+                    )
+                    .child(div().min_w_0().truncate().child(label))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.bot_editor.color_slot = slot;
+                        s.sync_bot_avatar_hex_input(w, cx);
+                        cx.notify();
+                    }))
+            }));
+
+        // 4. Right Column Layer B: Contextual Controls for the Currently Selected Part (constant 26px height, zero jump)
+        let active_rgb = avatar.color(active_slot);
+        let hex_field = row()
+            .debug_selector(|| "bot-av-hex-field".into())
             .items_center()
-            .gap_1p5()
+            .gap_1()
+            .flex_shrink_0()
             .child(
-                Button::new("bot-avatar-reroll-all")
+                div()
+                    .size(px(12.))
+                    .rounded(px(3.5))
+                    .bg(avatar_rgb_hsla(active_rgb))
+                    .border_1()
+                    .border_color(Hsla::from(rgba(0x18213b38))),
+            )
+            .child(
+                div().w(px(108.)).flex_shrink_0().child(
+                    Input::new(&self.bot_editor.avatar_hex)
+                        .h(px(26.))
+                        .aria_label(t("Part hex color", "当前部位十六进制色号"))
+                        .disabled(busy),
+                ),
+            );
+
+        let part_actions: Div = match active_slot {
+            BotAvatarColorSlot::Background => row().items_center().gap_1().child(
+                Button::new("bot-avatar-reroll-bg")
                     .xsmall()
+                    .ghost()
                     .h(px(26.))
                     .px_2()
                     .rounded(px(7.))
-                    .icon(Icon::new(Asset::RefreshCw).with_size(px(12.)))
-                    .label(t("Randomize", "随机生成"))
+                    .border_1()
+                    .border_color(surfaces.line)
+                    .icon(Icon::new(Asset::RefreshCw).with_size(px(11.)))
+                    .label(t("Re-roll", "换底色"))
                     .disabled(busy)
                     .on_click(cx.listener(|s, _, w, cx| {
-                        let link = s.bot_editor.link_eye_colors;
-                        s.bot_editor.avatar.reroll_all(link);
-                        s.bot_editor.eye_pair_mode = s.bot_editor.avatar.inferred_eye_pair_mode();
+                        s.bot_editor.avatar.reroll_bg();
                         s.sync_bot_avatar_hex_input(w, cx);
                         cx.notify();
                     })),
-            )
-            .child(
-                Button::new("bot-avatar-reroll-pixels")
-                    .xsmall()
-                    .ghost()
-                    .h(px(26.))
-                    .px_2()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(surfaces.line)
-                    .icon(Icon::new(Asset::Sparkles).with_size(px(12.)))
-                    .label(t("Face", "换五官"))
-                    .tooltip(t(
-                        "Randomize eyes, nose, and mouth while keeping current colors",
-                        "保留当前配色，重新随机五官连通笔画",
-                    ))
-                    .disabled(busy)
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.bot_editor.avatar.reroll_pixels();
-                        s.bot_editor.eye_pair_mode = s.bot_editor.avatar.inferred_eye_pair_mode();
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("bot-avatar-reroll-palette")
-                    .xsmall()
-                    .ghost()
-                    .h(px(26.))
-                    .px_2()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(surfaces.line)
-                    .label(t("Palette", "换配色"))
-                    .tooltip(t(
-                        "Pick another Pop-Block color palette",
-                        "保留当前五官形状，换一组潮玩积木配色",
-                    ))
-                    .disabled(busy)
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        let link = s.bot_editor.link_eye_colors;
-                        s.bot_editor.avatar.reroll_palette(link);
-                        s.sync_bot_avatar_hex_input(w, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("bot-avatar-reroll-eyes")
-                    .xsmall()
-                    .ghost()
-                    .h(px(26.))
-                    .px_1p5()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(surfaces.line)
-                    .label(t("Eyes", "眼"))
-                    .tooltip(t("Re-roll eyes", "单独重随双眼"))
-                    .disabled(busy)
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.bot_editor.avatar.reroll_eyes();
-                        s.bot_editor.eye_pair_mode = s.bot_editor.avatar.inferred_eye_pair_mode();
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("bot-avatar-reroll-nose")
-                    .xsmall()
-                    .ghost()
-                    .h(px(26.))
-                    .px_1p5()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(surfaces.line)
-                    .label(t("Nose", "鼻"))
-                    .tooltip(t("Cycle/re-roll nose (including no-nose)", "单独切换/重随鼻子（含无鼻）"))
-                    .disabled(busy)
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.bot_editor.avatar.reroll_nose();
-                        cx.notify();
-                    })),
-            )
-            .child(
+            ),
+            BotAvatarColorSlot::LeftEye | BotAvatarColorSlot::RightEye => {
+                let eye_mode_label = match eye_mode {
+                    EyePairMode::Mirror => t("Mirror", "镜像"),
+                    EyePairMode::SameDirection => t("Parallel", "同向"),
+                };
+                let heterochromia_on = !link_eyes;
+                row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("bot-avatar-heterochromia")
+                            .xsmall()
+                            .ghost()
+                            .h(px(26.))
+                            .px_1p5()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(if heterochromia_on {
+                                surfaces.accent_edge
+                            } else {
+                                surfaces.line
+                            })
+                            .when(heterochromia_on, |b| b.bg(surfaces.tint))
+                            .label(t("2-Color", "异色瞳"))
+                            .tooltip(t(
+                                "Toggle independent left and right eye colors",
+                                "开启后可分别为左眼、右眼设置不同颜色",
+                            ))
+                            .disabled(busy)
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                s.bot_editor.link_eye_colors = !s.bot_editor.link_eye_colors;
+                                if s.bot_editor.link_eye_colors {
+                                    let c = s.bot_editor.avatar.color(BotAvatarColorSlot::LeftEye);
+                                    s.bot_editor.avatar.set_color(
+                                        BotAvatarColorSlot::RightEye,
+                                        c,
+                                        true,
+                                    );
+                                    s.bot_editor.color_slot = BotAvatarColorSlot::LeftEye;
+                                }
+                                s.sync_bot_avatar_hex_input(w, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("bot-avatar-eye-mode")
+                            .xsmall()
+                            .ghost()
+                            .h(px(26.))
+                            .px_1p5()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(surfaces.line)
+                            .icon(Icon::new(Asset::ArrowRightLeft).with_size(px(11.)))
+                            .label(eye_mode_label)
+                            .tooltip(t(
+                                "Switch between mirror-symmetric eyes and same-direction gaze",
+                                "在左右镜像对称与左右同向注视之间切换",
+                            ))
+                            .disabled(busy)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                let next = match s.bot_editor.eye_pair_mode {
+                                    EyePairMode::Mirror => EyePairMode::SameDirection,
+                                    EyePairMode::SameDirection => EyePairMode::Mirror,
+                                };
+                                s.bot_editor.eye_pair_mode = next;
+                                s.bot_editor.avatar.set_eye_pair_mode(next);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("bot-avatar-reroll-eyes")
+                            .xsmall()
+                            .ghost()
+                            .h(px(26.))
+                            .px_1p5()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(surfaces.line)
+                            .icon(Icon::new(Asset::RefreshCw).with_size(px(11.)))
+                            .label(t("Re-roll", "换眼型"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.bot_editor.avatar.reroll_eyes();
+                                s.bot_editor.eye_pair_mode =
+                                    s.bot_editor.avatar.inferred_eye_pair_mode();
+                                cx.notify();
+                            })),
+                    )
+            }
+            BotAvatarColorSlot::Nose => {
+                let is_no_nose = avatar.zone_mask(BotAvatarZone::Nose) == 0;
+                row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("bot-avatar-no-nose")
+                            .xsmall()
+                            .ghost()
+                            .h(px(26.))
+                            .px_2()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(if is_no_nose {
+                                surfaces.accent_edge
+                            } else {
+                                surfaces.line
+                            })
+                            .when(is_no_nose, |b| b.bg(surfaces.tint))
+                            .label(t("No Nose", "无鼻"))
+                            .tooltip(t("Toggle nose visibility", "切换隐藏或显示鼻子"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.bot_editor.avatar.toggle_no_nose();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("bot-avatar-reroll-nose")
+                            .xsmall()
+                            .ghost()
+                            .h(px(26.))
+                            .px_2()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(surfaces.line)
+                            .icon(Icon::new(Asset::RefreshCw).with_size(px(11.)))
+                            .label(t("Re-roll", "换鼻型"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.bot_editor.avatar.cycle_visible_nose();
+                                cx.notify();
+                            })),
+                    )
+            }
+            BotAvatarColorSlot::Mouth => row().items_center().gap_1().child(
                 Button::new("bot-avatar-reroll-mouth")
                     .xsmall()
                     .ghost()
                     .h(px(26.))
-                    .px_1p5()
+                    .px_2()
                     .rounded(px(7.))
                     .border_1()
                     .border_color(surfaces.line)
-                    .label(t("Mouth", "嘴"))
-                    .tooltip(t("Re-roll mouth", "单独重随嘴巴"))
+                    .icon(Icon::new(Asset::RefreshCw).with_size(px(11.)))
+                    .label(t("Re-roll", "换嘴型"))
                     .disabled(busy)
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.bot_editor.avatar.reroll_mouth();
                         cx.notify();
                     })),
-            )
-            .child(
-                Button::new("bot-avatar-eye-mode")
-                    .xsmall()
-                    .ghost()
-                    .h(px(26.))
-                    .px_2()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(surfaces.line)
-                    .icon(Icon::new(Asset::ArrowRightLeft).with_size(px(11.)))
-                    .label(eye_mode_label)
-                    .disabled(busy)
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        let next = match s.bot_editor.eye_pair_mode {
-                            EyePairMode::Mirror => EyePairMode::SameDirection,
-                            EyePairMode::SameDirection => EyePairMode::Mirror,
-                        };
-                        s.bot_editor.eye_pair_mode = next;
-                        s.bot_editor.avatar.set_eye_pair_mode(next);
-                        cx.notify();
-                    })),
-            );
+            ),
+        };
 
-        // 3. 5 Color Slot Tabs + Link Eye Colors Toggle
-        let slots = [
-            (BotAvatarColorSlot::Background, t("Base", "底色")),
-            (BotAvatarColorSlot::LeftEye, t("L-Eye", "左眼")),
-            (BotAvatarColorSlot::RightEye, t("R-Eye", "右眼")),
-            (BotAvatarColorSlot::Nose, t("Nose", "鼻子")),
-            (BotAvatarColorSlot::Mouth, t("Mouth", "嘴巴")),
-        ];
-        let mut slot_bar = row().flex_wrap().items_center().gap_1();
-        for (slot, label) in slots {
-            let selected = active_slot == slot;
-            let dot_col = avatar_rgb_hsla(avatar.color(slot));
-            slot_bar = slot_bar.child(
-                row()
-                    .id(SharedString::from(format!("bot-av-slot-{}", slot as usize)))
-                    .h(px(25.))
-                    .px_2()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(if selected {
-                        surfaces.accent_edge
-                    } else {
-                        surfaces.line
-                    })
-                    .bg(if selected {
-                        surfaces.tint
-                    } else {
-                        surfaces.over.opacity(0.45)
-                    })
-                    .when(!busy, |d| {
-                        d.cursor_pointer().on_click(cx.listener(move |s, _, w, cx| {
-                            s.bot_editor.color_slot = slot;
-                            s.sync_bot_avatar_hex_input(w, cx);
-                            cx.notify();
-                        }))
-                    })
-                    .child(
-                        div()
-                            .size(px(11.))
-                            .rounded(px(3.))
-                            .bg(dot_col)
-                            .border_1()
-                            .border_color(Hsla::from(rgba(0x18213b33))),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(if selected {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if selected {
-                                theme.foreground
-                            } else {
-                                surfaces.soft
-                            })
-                            .child(label),
-                    ),
-            );
-        }
-        slot_bar = slot_bar.child(
-            Button::new("bot-avatar-link-eyes")
-                .xsmall()
-                .ghost()
-                .h(px(25.))
-                .px_2()
-                .rounded(px(7.))
-                .border_1()
-                .border_color(if link_eyes {
-                    surfaces.accent_edge
-                } else {
-                    surfaces.line
-                })
-                .when(link_eyes, |b| b.bg(surfaces.tint))
-                .icon(Icon::new(Asset::Link).with_size(px(11.)))
-                .label(if link_eyes {
-                    t("Linked Eyes", "双眼同色")
-                } else {
-                    t("Heterochromia", "异色瞳")
-                })
-                .disabled(busy)
-                .on_click(cx.listener(|s, _, w, cx| {
-                    s.bot_editor.link_eye_colors = !s.bot_editor.link_eye_colors;
-                    if s.bot_editor.link_eye_colors {
-                        let c = s.bot_editor.avatar.color(BotAvatarColorSlot::LeftEye);
-                        s.bot_editor
-                            .avatar
-                            .set_color(BotAvatarColorSlot::RightEye, c, true);
-                        s.sync_bot_avatar_hex_input(w, cx);
-                    }
-                    cx.notify();
-                })),
-        );
+        let context_bar = row()
+            .id("bot-av-context-bar")
+            .debug_selector(|| "bot-av-context-bar".into())
+            .w_full()
+            .h(px(26.))
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(hex_field)
+            .child(part_actions.debug_selector(|| "bot-av-part-actions".into()));
 
-        // 4. Swatch Strip + Custom #RRGGBB Hex Input for Selected Slot
+        // 5. Right Column Layer C: Full-Width 12-Color Pop-Block Swatch Strip (equal-width, zero wrap, contrast checkmark)
         let palette = if active_slot == BotAvatarColorSlot::Background {
             &FACE_BG_SWATCHES
         } else {
             &FEATURE_COLOR_SWATCHES
         };
-        let active_rgb = avatar.color(active_slot);
-        let mut swatch_row = row().flex_wrap().items_center().gap_1p5();
+        let mut swatch_row = row()
+            .id("bot-av-swatch-strip")
+            .debug_selector(|| "bot-av-swatch-strip".into())
+            .w_full()
+            .items_center()
+            .gap_1();
         for (idx, &sw_color) in palette.iter().enumerate() {
             let is_cur = sw_color == active_rgb;
+            let check_fg = Hsla::from(rgb(if sw_color.is_light() {
+                0x18213B
+            } else {
+                0xFFFFFF
+            }));
             swatch_row = swatch_row.child(
                 div()
                     .id(SharedString::from(format!("bot-av-swatch-{idx}")))
-                    .size(px(20.))
+                    .flex_1()
+                    .h(px(22.))
                     .rounded(px(6.))
                     .bg(avatar_rgb_hsla(sw_color))
                     .border(if is_cur { px(2.) } else { px(1.) })
                     .border_color(if is_cur {
                         theme.ring
                     } else {
-                        Hsla::from(rgba(0x18213b33))
+                        Hsla::from(rgba(0x18213b30))
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(is_cur, |d| {
+                        d.child(
+                            Icon::new(Asset::Check)
+                                .with_size(px(11.))
+                                .text_color(check_fg),
+                        )
                     })
                     .when(!busy, |d| {
                         d.cursor_pointer().on_click(cx.listener(move |s, _, w, cx| {
-                            let slot = s.bot_editor.color_slot;
+                            let slot = if s.bot_editor.link_eye_colors
+                                && s.bot_editor.color_slot == BotAvatarColorSlot::RightEye
+                            {
+                                BotAvatarColorSlot::LeftEye
+                            } else {
+                                s.bot_editor.color_slot
+                            };
                             let link = s.bot_editor.link_eye_colors;
                             s.bot_editor.avatar.set_color(slot, sw_color, link);
                             s.sync_bot_avatar_hex_input(w, cx);
@@ -891,42 +1058,46 @@ impl Workspace {
                     }),
             );
         }
-        swatch_row = swatch_row.child(
-            div().w(px(86.)).flex_shrink_0().child(
-                Input::new(&self.bot_editor.avatar_hex)
-                    .h(px(24.))
-                    .aria_label(t("Avatar hex color", "头像十六进制颜色"))
-                    .disabled(busy),
-            ),
-        );
 
         col()
             .gap_1p5()
             .child(hint(
                 t(
-                    "Pixel Avatar (click pixels to tweak; each zone supports custom color)",
-                    "像素头像（点击像素可手绘微调，支持重新生成与分区独立配色）",
+                    "Pixel Avatar · Click pixels to paint, or select a part to tune its shape & color",
+                    "像素头像 · 点击左侧像素可手绘，切换右侧部位可调色与换造型",
                 ),
                 cx,
             ))
             .child(
-                row()
+                col()
+                    .debug_selector(|| "bot-av-card".into())
                     .p_3()
-                    .gap_3p5()
-                    .items_center()
+                    .gap_2p5()
                     .rounded(px(12.))
                     .bg(surfaces.over.opacity(0.45))
                     .border_1()
                     .border_color(surfaces.line)
-                    .child(interactive_preview)
+                    .child(global_bar)
                     .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .child(action_bar)
-                            .child(slot_bar)
-                            .child(swatch_row),
+                        row()
+                            .w_full()
+                            .gap_3p5()
+                            .items_center()
+                            .child(interactive_preview)
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .debug_selector(|| "bot-av-part-tabs-wrap".into())
+                                            .child(part_tabs),
+                                    )
+                                    .child(context_bar)
+                                    .child(swatch_row),
+                            ),
                     ),
             )
     }
@@ -1008,5 +1179,119 @@ impl Workspace {
                     .child(self.button("cancel-bot", t("Cancel", "取消"), Click::Cancel, busy, cx))
                     .child(self.action("save-bot", t("Save Bot", "保存 Bot"), Click::Save, cx)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BotAvatarColorSlot, Form, Language, Store, Workspace, i18n};
+
+    #[gpui::test]
+    fn bot_avatar_designer_rows_never_wrap_or_shift_across_tabs(cx: &mut gpui::TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let store = Store::open(data).unwrap();
+        let library = store.library.clone();
+        let unavailable_dir = temp.path().join("no-backend");
+        std::fs::write(&unavailable_dir, []).unwrap();
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::ui::init(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            let mut ws = Workspace::new(unavailable_dir, w, cx);
+            ws.error = None;
+            ws.view.library = library;
+            ws.form = Some(Form::BotEditor(None));
+            ws.begin_bot_editor(None, w, cx);
+            ws
+        });
+
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..3 {
+                cx.run_until_parked();
+                cx.update(|w, cx| w.draw(cx).clear(cx));
+            }
+        };
+
+        draw(cx);
+        let base_card = cx.debug_bounds("bot-av-card").expect("avatar card bounds");
+        let tabs_bounds = cx
+            .debug_bounds("bot-av-part-tabs-wrap")
+            .expect("part tabs bounds");
+        let swatch_bounds = cx
+            .debug_bounds("bot-av-swatch-strip")
+            .expect("swatch strip bounds");
+
+        // Swatch strip must align flush with the part tabs bar above it
+        assert!(
+            (f32::from(tabs_bounds.size.width) - f32::from(swatch_bounds.size.width)).abs() <= 1.0,
+            "swatch strip width ({:?}) should match part tabs width ({:?})",
+            swatch_bounds.size.width,
+            tabs_bounds.size.width,
+        );
+        assert!(
+            f32::from(swatch_bounds.size.height) <= 24.0,
+            "swatches should stay on a single 22px row, got {:?}",
+            swatch_bounds.size.height
+        );
+
+        // Verify both English and Chinese locales across all 5 slots (including heterochromia 5-tab mode and widest Eye toolbar)
+        for lang in [Language::En, Language::ZhCn] {
+            i18n::set_language(lang);
+            for (slot, link) in [
+                (BotAvatarColorSlot::Background, true),
+                (BotAvatarColorSlot::LeftEye, true),
+                (BotAvatarColorSlot::LeftEye, false),
+                (BotAvatarColorSlot::RightEye, false),
+                (BotAvatarColorSlot::Nose, false),
+                (BotAvatarColorSlot::Mouth, true),
+            ] {
+                cx.update(|w, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        ws.bot_editor.color_slot = slot;
+                        ws.bot_editor.link_eye_colors = link;
+                        ws.sync_bot_avatar_hex_input(w, cx);
+                        cx.notify();
+                    });
+                });
+                draw(cx);
+
+                let card = cx.debug_bounds("bot-av-card").expect("card");
+                let global_bar = cx.debug_bounds("bot-av-global-bar").expect("global bar");
+                let ctx_bar = cx.debug_bounds("bot-av-context-bar").expect("context bar");
+                let hex = cx.debug_bounds("bot-av-hex-field").expect("hex field");
+                let actions = cx
+                    .debug_bounds("bot-av-part-actions")
+                    .expect("part actions");
+
+                assert!(
+                    f32::from(global_bar.size.height) <= 40.0,
+                    "global bar wrapped on {lang:?}: height={:?}",
+                    global_bar.size.height
+                );
+                assert!(
+                    (f32::from(card.size.height) - f32::from(base_card.size.height)).abs() <= 1.0,
+                    "card height jumped on {lang:?} slot {slot:?} (link={link}): {:?} vs {:?}",
+                    card.size.height,
+                    base_card.size.height
+                );
+                let hex_right = f32::from(hex.origin.x) + f32::from(hex.size.width);
+                let actions_left = f32::from(actions.origin.x);
+                let actions_right = actions_left + f32::from(actions.size.width);
+                let ctx_right = f32::from(ctx_bar.origin.x) + f32::from(ctx_bar.size.width);
+
+                assert!(
+                    hex_right + 4.0 <= actions_left,
+                    "hex input overlapped part actions on {lang:?} {slot:?}: hex_right={hex_right}, actions_left={actions_left}"
+                );
+                assert!(
+                    actions_right <= ctx_right + 0.5,
+                    "part actions overflowed context bar on {lang:?} {slot:?}: actions_right={actions_right}, ctx_right={ctx_right}"
+                );
+            }
+        }
+        i18n::set_language(Language::En);
     }
 }

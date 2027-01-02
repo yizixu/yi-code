@@ -1763,7 +1763,7 @@ impl Workspace {
                                                                             row()
                                                                                 .w_full()
                                                                                 .justify_between()
-                                                                                .items_baseline()
+                                                                                .items_center()
                                                                                 .gap_1()
                                                                                 .child(
                                                                                     div()
@@ -1776,7 +1776,7 @@ impl Workspace {
                                                                                 .child(
                                                                                     row()
                                                                                         .flex_shrink_0()
-                                                                                        .items_baseline()
+                                                                                        .items_center()
                                                                                         .gap_1()
                                                                                         .when_some(
                                                                                             quota.resets_at,

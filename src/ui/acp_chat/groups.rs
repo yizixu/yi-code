@@ -1,8 +1,10 @@
 use super::*;
+use crate::attachment::{Attachments, ImageAttachment};
 use crate::group_history as history;
 use crate::store::{Group, TaskState as State};
 use anyhow::{Context as _, Result, anyhow, ensure};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 
 mod mentions;
 mod panel;
@@ -11,8 +13,19 @@ pub(in crate::ui) use history::Target;
 use history::{Execution, GroupHost, History, Reply};
 pub(super) use mentions::mention_items;
 
+#[derive(Default)]
+pub(super) struct GroupAttachmentDraft {
+    pub(super) items: Vec<attachments::DraftAttachment>,
+    pub(super) importing: Option<Uuid>,
+    pub(super) error: Option<String>,
+}
+
+type GroupImageCache = HashMap<(Uuid, usize), Option<Arc<RenderImage>>>;
+
 pub(in crate::ui) struct Groups {
     pub(in crate::ui) input: Entity<TextareaState>,
+    pub(super) attachment_drafts: HashMap<Uuid, GroupAttachmentDraft>,
+    pub(super) image_previews: RefCell<GroupImageCache>,
     dir: PathBuf,
     logs: HashMap<Uuid, Result<History, String>>,
     scroll: ScrollHandle,
@@ -101,12 +114,27 @@ impl Groups {
         }
         Self {
             input,
+            attachment_drafts: HashMap::new(),
+            image_previews: RefCell::new(HashMap::new()),
             dir,
             logs,
             scroll: ScrollHandle::new(),
             scroll_follow: panel::GroupScrollFollow::default(),
             visible: 40,
         }
+    }
+
+    pub(super) fn cached_round_image(
+        &self,
+        round_id: Uuid,
+        index: usize,
+        image: &ImageAttachment,
+    ) -> Option<Arc<RenderImage>> {
+        self.image_previews
+            .borrow_mut()
+            .entry((round_id, index))
+            .or_insert_with(|| attachments::render_image(image))
+            .clone()
     }
 
     fn log(&self, id: Uuid) -> Result<&History> {
@@ -271,6 +299,7 @@ impl Workspace {
             for group in previous.workspaces().flat_map(|(_, ws)| &ws.groups) {
                 if self.view.library.group(group.id).is_none() {
                     self.groups.logs.remove(&group.id);
+                    self.groups.attachment_drafts.remove(&group.id);
                     self.ui_state.group_drafts.remove(&group.id);
                     self.ui_state.unread_group_mentions.remove(&group.id);
                     self.schedule_ui_state_save(cx);
@@ -508,6 +537,20 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value> {
+        self.group_send_with_attachments(id, sender, text, Attachments::default(), target, w, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::ui) fn group_send_with_attachments(
+        &mut self,
+        id: Uuid,
+        sender: Option<&str>,
+        text: String,
+        attachments: Attachments,
+        target: Target<'_>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value> {
         self.ensure_group_send_ready()?;
         let (_, group) = self
             .view
@@ -515,9 +558,15 @@ impl Workspace {
             .group(id)
             .context(t("Group not found", "找不到群聊"))?;
         let log = self.groups.log(id)?;
-        let round = log.sent_round(&self.view.library, group, sender, &text, target, |slug| {
-            self.chats.tasks.get(slug).and_then(|chat| chat.group_turn)
-        })?;
+        let round = log.sent_round_with_attachments(
+            &self.view.library,
+            group,
+            sender,
+            &text,
+            attachments,
+            target,
+            |slug| self.chats.tasks.get(slug).and_then(|chat| chat.group_turn),
+        )?;
         let (dir, log) = self.groups.log_mut(id)?;
         let round = log.enqueue(dir, id, round)?;
         let receipt = round.receipt(id);
@@ -731,7 +780,14 @@ impl GroupHost for Desktop<'_, '_> {
         round_id: Uuid,
         prompt: String,
         display: String,
+        attachments: Attachments,
     ) -> Result<()> {
+        let previews: Vec<_> = attachments
+            .images
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, img)| self.workspace.groups.cached_round_image(round_id, idx, img))
+            .collect();
         let chat = self
             .workspace
             .chats
@@ -741,8 +797,8 @@ impl GroupHost for Desktop<'_, '_> {
         if !chat.start_prompt_with_display(
             prompt,
             display,
-            Attachments::default(),
-            Vec::new(),
+            attachments,
+            previews,
             None,
             Some(round_id),
         ) {

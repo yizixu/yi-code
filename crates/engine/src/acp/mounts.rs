@@ -239,10 +239,10 @@ pub(super) async fn run(
                 break next;
             }
         };
-        if let Some(mode) = crate::session_config::SelectConfig::from_category(
-            &config,
-            SessionConfigOptionCategory::Mode,
-        ) {
+        let latest = crate::session_config::Config::new(&config);
+        let fallback_model = task.session_config.model.clone();
+        task.session_config = latest.saved_session_config(fallback_model.as_ref());
+        if let Some(mode) = latest.modes {
             task.permission_mode = Some(PermissionMode {
                 id: mode.id.clone(),
                 value: mode.current.clone(),

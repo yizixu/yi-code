@@ -672,24 +672,20 @@ impl Workspace {
                     (bots, agents)
                 };
                 if !bots.is_empty() {
-                    menu = menu.label("Bots");
                     for (id, name) in bots {
                         let weak = weak.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(name)
-                                .icon(IconName::Bot)
-                                .on_click(move |_, window, cx| {
-                                    let _ = weak.update(cx, |s, cx| {
-                                        if let Some(bot) = s.view.library.global_bot(id).cloned() {
-                                            s.group_editor.add_bot(&bot, window, cx);
-                                        }
-                                    });
-                                }),
-                        );
+                        menu = menu.item(PopupMenuItem::new(name).icon(IconName::Bot).on_click(
+                            move |_, window, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    if let Some(bot) = s.view.library.global_bot(id).cloned() {
+                                        s.group_editor.add_bot(&bot, window, cx);
+                                    }
+                                });
+                            },
+                        ));
                     }
                     menu = menu.separator();
                 }
-                menu = menu.label(t("Native Agents", "原生智能体"));
                 for agent in agents {
                     let weak = weak.clone();
                     menu = menu.item(
@@ -1034,7 +1030,10 @@ impl Workspace {
             .flex_shrink_0()
             .dropdown_caret(true)
             .disabled(busy || agent.is_none())
-            .accessibility_label(tf!("Member model and thinking · {summary}", "成员模型与思考 · {summary}"))
+            .accessibility_label(tf!(
+                "Member model and thinking · {summary}",
+                "成员模型与思考 · {summary}"
+            ))
             .tooltip(summary.clone())
             .child(
                 div()
@@ -1204,7 +1203,12 @@ impl Workspace {
                 row()
                     .gap_1p5()
                     .items_center()
-                    .child(div().text_xs().text_color(surfaces.soft).child(status_label))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(surfaces.soft)
+                            .child(status_label),
+                    )
                     .when(has_override, |r| {
                         r.child(
                             Button::new(("group-member-config-reset", member_idx))
@@ -1239,7 +1243,9 @@ impl Workspace {
         let filtered: Vec<_> = choices
             .iter()
             .enumerate()
-            .filter(|(_, choice)| acp_chat::model_matches_query(&choice.name, &choice.value, &query))
+            .filter(|(_, choice)| {
+                acp_chat::model_matches_query(&choice.name, &choice.value, &query)
+            })
             .collect();
         let total_count = choices.len();
         let matched_count = filtered.len();
@@ -1300,7 +1306,8 @@ impl Workspace {
             } else {
                 t("Follow global default", "跟随全局默认")
             };
-            let inherited_display = inherited_model.map(|m| self.member_model_display_name(agent, m));
+            let inherited_display =
+                inherited_model.map(|m| self.member_model_display_name(agent, m));
             rows.push(
                 div()
                     .id(("group-member-model-default", member_idx))
@@ -1369,8 +1376,7 @@ impl Workspace {
         }
 
         for (idx, choice) in filtered {
-            let selected = current_model
-                .is_some_and(|m| m.eq_ignore_ascii_case(&choice.value));
+            let selected = current_model.is_some_and(|m| m.eq_ignore_ascii_case(&choice.value));
             let value = choice.value.clone();
             let supports_fast = choice.supports_fast;
             let weak_click = weak.clone();
@@ -1433,7 +1439,10 @@ impl Workspace {
 
         if has_query && !exact_match {
             let custom_id = trimmed_query.to_owned();
-            let label = tf!("Use model ID: {custom_id}", "使用自定义模型 ID：{custom_id}");
+            let label = tf!(
+                "Use model ID: {custom_id}",
+                "使用自定义模型 ID：{custom_id}"
+            );
             let weak_custom = weak.clone();
             let slug_custom = member_slug.to_owned();
             let pop_custom = popover.clone();
@@ -1502,74 +1511,70 @@ impl Workspace {
             );
         }
 
-        let body = col()
-            .w_full()
-            .p_2()
-            .gap_1p5()
-            .child(search_bar)
-            .child(
-                scroll_edges::VerticalScroll::new(
-                    col()
-                        .id(("group-member-models-list", member_idx))
-                        .w_full()
-                        .gap_0p5()
-                        .children(rows),
-                )
-                .max_h(px(210.))
-                .scrollbar(),
-            );
+        let body = col().w_full().p_2().gap_1p5().child(search_bar).child(
+            scroll_edges::VerticalScroll::new(
+                col()
+                    .id(("group-member-models-list", member_idx))
+                    .w_full()
+                    .gap_0p5()
+                    .children(rows),
+            )
+            .max_h(px(210.))
+            .scrollbar(),
+        );
 
         let current_effort = member.effort;
-        let thought_pills = THOUGHT_PILLS
-            .into_iter()
-            .enumerate()
-            .map(|(pill_idx, (level, en, zh))| {
-                let selected = current_effort == level;
-                let weak_click = weak.clone();
-                let slug_click = member_slug.to_owned();
-                div()
-                    .id(("group-member-thought", member_idx * 10 + pill_idx))
-                    .role(Role::Tab)
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(26.))
-                    .px_1p5()
-                    .rounded(px(6.5))
-                    .border_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .whitespace_nowrap()
-                    .when(selected, |d| {
-                        d.bg(cx.theme().ring.opacity(0.15))
-                            .border_color(cx.theme().ring.opacity(0.28))
-                            .text_color(cx.theme().foreground)
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!selected, |d| {
-                        d.border_color(transparent_black())
-                            .text_color(surfaces.soft)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(surfaces.tint).text_color(cx.theme().foreground))
-                    })
-                    .when(!selected, |d| {
-                        d.on_click(move |_, _, cx| {
-                            let _ = weak_click.update(cx, |s, cx| {
-                                if let Some(m) = s
-                                    .group_editor
-                                    .members
-                                    .iter_mut()
-                                    .find(|m| m.slug == slug_click)
-                                {
-                                    m.effort = level;
-                                    cx.notify();
-                                }
-                            });
+        let thought_pills =
+            THOUGHT_PILLS
+                .into_iter()
+                .enumerate()
+                .map(|(pill_idx, (level, en, zh))| {
+                    let selected = current_effort == level;
+                    let weak_click = weak.clone();
+                    let slug_click = member_slug.to_owned();
+                    div()
+                        .id(("group-member-thought", member_idx * 10 + pill_idx))
+                        .role(Role::Tab)
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(26.))
+                        .px_1p5()
+                        .rounded(px(6.5))
+                        .border_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .when(selected, |d| {
+                            d.bg(cx.theme().ring.opacity(0.15))
+                                .border_color(cx.theme().ring.opacity(0.28))
+                                .text_color(cx.theme().foreground)
+                                .font_weight(FontWeight::SEMIBOLD)
                         })
-                    })
-                    .child(div().min_w_0().truncate().child(t(en, zh)))
-            });
+                        .when(!selected, |d| {
+                            d.border_color(transparent_black())
+                                .text_color(surfaces.soft)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(surfaces.tint).text_color(cx.theme().foreground))
+                        })
+                        .when(!selected, |d| {
+                            d.on_click(move |_, _, cx| {
+                                let _ = weak_click.update(cx, |s, cx| {
+                                    if let Some(m) = s
+                                        .group_editor
+                                        .members
+                                        .iter_mut()
+                                        .find(|m| m.slug == slug_click)
+                                    {
+                                        m.effort = level;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                        })
+                        .child(div().min_w_0().truncate().child(t(en, zh)))
+                });
 
         let speed_support = self.member_speed_support(agent, effective_model) == Some(true)
             || member.fast.is_some();

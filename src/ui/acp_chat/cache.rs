@@ -1068,9 +1068,7 @@ pub(super) fn patch_matching_prefix(
                     meaningful_change = true;
                 }
                 let live_has_timing = det_b.as_ref().is_some_and(|d| {
-                    d.ended_at.is_some()
-                        || d.elapsed.is_some()
-                        || d.avg_tokens_per_sec.is_some()
+                    d.ended_at.is_some() || d.elapsed.is_some() || d.avg_tokens_per_sec.is_some()
                 });
                 if live_has_timing
                     && (details_ended_ms(det_a.as_ref()) != details_ended_ms(det_b.as_ref())

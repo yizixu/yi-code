@@ -432,7 +432,11 @@ where
             json!({"refreshToken": false}),
             Duration::from_secs(8),
         ),
-        request("account/rateLimits/read", json!({}), Duration::from_secs(12)),
+        request(
+            "account/rateLimits/read",
+            json!({}),
+            Duration::from_secs(12)
+        ),
     );
     let result = match acc_res {
         Ok(result) => result,
@@ -482,7 +486,13 @@ where
             if refreshed["type"] != "chatgpt" {
                 return Ok((refreshed, None));
             }
-            match request("account/rateLimits/read", json!({}), Duration::from_secs(12)).await {
+            match request(
+                "account/rateLimits/read",
+                json!({}),
+                Duration::from_secs(12),
+            )
+            .await
+            {
                 Ok(limits) => Ok((refreshed, Some(limits))),
                 Err(retry_err) if is_auth_invalid_error(&retry_err) => Ok((Value::Null, None)),
                 Err(_) => Ok((refreshed, None)),
@@ -707,9 +717,7 @@ where
 
 async fn probe_async<T>(query: impl AsyncFnOnce(&Rpc) -> Result<T>) -> Result<T> {
     let data_dir = crate::cli::default_data_dir();
-    if let Ok(stream) =
-        acp::mux::connect_kind(&data_dir, None, acp::mux::MuxKind::Codex).await
-    {
+    if let Ok(stream) = acp::mux::connect_kind(&data_dir, None, acp::mux::MuxKind::Codex).await {
         let (stdout, stdin) = tokio::io::split(stream);
         let rpc = Arc::new(Rpc::new(stdin));
         return run_probe_over_rpc(stdout, rpc, None, query).await;
@@ -968,6 +976,10 @@ pub(crate) async fn connect(
     }
     let catalog = catalog.map(|val| parse_models(&val)).unwrap_or_default();
 
+    let mut selected_model: Option<String> = None;
+    let mut selected_effort: Option<String> = None;
+    let mut selected_tier: Option<Option<String>> = None;
+
     let thread = &thread_res["thread"];
     let mut current_model = thread_res
         .get("model")
@@ -975,7 +987,21 @@ pub(crate) async fn connect(
         .or_else(|| thread.get("model").and_then(Value::as_str))
         .unwrap_or_default()
         .to_owned();
-    if current_model.is_empty()
+    if let Some(saved_model) = task
+        .session_config
+        .model
+        .as_ref()
+        .map(|m| m.value.0.as_ref())
+        .filter(|target| !target.is_empty())
+        && let Some(matched) = catalog.iter().find(|m| m.id == saved_model).or_else(|| {
+            catalog
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(saved_model))
+        })
+    {
+        current_model.clone_from(&matched.id);
+        selected_model = Some(matched.id.clone());
+    } else if current_model.is_empty()
         && let Some(first) = catalog.first()
     {
         current_model = first.id.clone();
@@ -987,6 +1013,40 @@ pub(crate) async fn connect(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| default_effort_for(&catalog, &current_model));
+    if let Some(saved_effort) = task
+        .session_config
+        .thought_level
+        .as_ref()
+        .map(|t| t.value.0.as_ref())
+        .filter(|target| !target.is_empty())
+    {
+        let supported = efforts_for(&catalog, &current_model);
+        if let Some(matched) = supported
+            .iter()
+            .find(|e| e.as_str() == saved_effort)
+            .or_else(|| {
+                supported
+                    .iter()
+                    .find(|e| e.eq_ignore_ascii_case(saved_effort))
+            })
+        {
+            current_effort = Some(matched.clone());
+            selected_effort = Some(matched.clone());
+        } else if !supported.is_empty()
+            && current_effort
+                .as_ref()
+                .is_some_and(|e| !supported.contains(e))
+        {
+            current_effort = default_effort_for(&catalog, &current_model);
+            selected_effort = current_effort.clone();
+        }
+    } else if let Some(ref eff) = current_effort {
+        let supported = efforts_for(&catalog, &current_model);
+        if !supported.is_empty() && !supported.contains(eff) {
+            current_effort = default_effort_for(&catalog, &current_model);
+            selected_effort = current_effort.clone();
+        }
+    }
     let mut current_tier = thread_res
         .get("serviceTier")
         .and_then(Value::as_str)
@@ -995,6 +1055,47 @@ pub(crate) async fn connect(
         .map(str::to_owned)
         .or_else(|| default_tier_for(&catalog, &current_model))
         .unwrap_or_else(|| "default".to_owned());
+    if let Some(saved_tier) = task
+        .session_config
+        .speed
+        .as_ref()
+        .map(|s| s.value.0.as_ref())
+        .filter(|target| !target.is_empty())
+    {
+        let tiers = tiers_for(&catalog, &current_model);
+        if saved_tier.eq_ignore_ascii_case("default") {
+            current_tier = "default".to_owned();
+            selected_tier = Some(None);
+        } else if let Some((matched, _)) =
+            tiers.iter().find(|(id, _)| id == saved_tier).or_else(|| {
+                tiers
+                    .iter()
+                    .find(|(id, _)| id.eq_ignore_ascii_case(saved_tier))
+            })
+        {
+            current_tier.clone_from(matched);
+            selected_tier = Some(Some(matched.clone()));
+        } else if current_tier != "default" && !tiers.iter().any(|(id, _)| id == &current_tier) {
+            current_tier =
+                default_tier_for(&catalog, &current_model).unwrap_or_else(|| "default".to_owned());
+            selected_tier = Some(if current_tier == "default" {
+                None
+            } else {
+                Some(current_tier.clone())
+            });
+        }
+    } else if current_tier != "default" {
+        let tiers = tiers_for(&catalog, &current_model);
+        if !tiers.iter().any(|(id, _)| id == &current_tier) {
+            current_tier =
+                default_tier_for(&catalog, &current_model).unwrap_or_else(|| "default".to_owned());
+            selected_tier = Some(if current_tier == "default" {
+                None
+            } else {
+                Some(current_tier.clone())
+            });
+        }
+    }
 
     let mut modes = profiles
         .ok()
@@ -1035,9 +1136,6 @@ pub(crate) async fn connect(
         )));
     }
 
-    let mut selected_model: Option<String> = None;
-    let mut selected_effort: Option<String> = None;
-    let mut selected_tier: Option<Option<String>> = None;
     let mut pending_host = host;
     loop {
         let input = tokio::select! {
@@ -3910,6 +4008,7 @@ mod tests {
             agent: crate::agent::Agent::CodexChat,
             acp: None,
             permission_mode: None,
+            session_config: Default::default(),
             bot_id: None,
             helper_for: None,
             allow_delegation: false,

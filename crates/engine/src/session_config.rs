@@ -3,7 +3,10 @@ use crate::i18n::t;
 use crate::{
     agent::Agent,
     session_settings as settings,
-    store::{Bot, Conversation, GroupMember, Library, PermissionMode},
+    store::{
+        Bot, Conversation, GroupMember, Library, PermissionMode, SavedConfigOption,
+        SavedSessionConfig,
+    },
 };
 use agent_client_protocol::v1::schema::{
     SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
@@ -71,6 +74,11 @@ impl SelectConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DefaultConfigStep {
+    Saved {
+        category: SessionConfigOptionCategory,
+        id: SessionConfigId,
+        value: SessionConfigValueId,
+    },
     Model(String),
     ThoughtLevel(settings::DefaultThoughtLevel),
     Fast(bool),
@@ -80,6 +88,7 @@ pub enum DefaultConfigStep {
 impl DefaultConfigStep {
     pub fn category(&self) -> SessionConfigOptionCategory {
         match self {
+            Self::Saved { category, .. } => category.clone(),
             Self::Model(_) => SessionConfigOptionCategory::Model,
             Self::ThoughtLevel(_) => SessionConfigOptionCategory::ThoughtLevel,
             Self::Fast(_) => SessionConfigOptionCategory::Speed,
@@ -93,6 +102,44 @@ impl DefaultConfigStep {
         supports_fallback_model: bool,
     ) -> Option<(SessionConfigId, SessionConfigValueId)> {
         let (slot, value) = match self {
+            Self::Saved {
+                category,
+                id,
+                value,
+            } => {
+                let slot = match category {
+                    SessionConfigOptionCategory::Model => {
+                        let Some(slot) = chat.models.as_ref() else {
+                            if !supports_fallback_model {
+                                return None;
+                            }
+                            let trimmed = value.0.trim();
+                            return (!trimmed.is_empty()).then(|| {
+                                let key = if id.0.trim().is_empty() {
+                                    SessionConfigId::new("model")
+                                } else {
+                                    id.clone()
+                                };
+                                (key, SessionConfigValueId::new(trimmed))
+                            });
+                        };
+                        slot
+                    }
+                    SessionConfigOptionCategory::ThoughtLevel => chat.thoughts.as_ref()?,
+                    SessionConfigOptionCategory::Speed => chat.speeds.as_ref()?,
+                    _ => return None,
+                };
+                let choice = slot
+                    .choices
+                    .iter()
+                    .find(|c| c.value == *value)
+                    .or_else(|| {
+                        slot.choices
+                            .iter()
+                            .find(|c| c.value.0.eq_ignore_ascii_case(value.0.as_ref()))
+                    })?;
+                (slot, choice.value.clone())
+            }
             Self::Model(target) => {
                 let Some(slot) = chat.models.as_ref() else {
                     if !supports_fallback_model {
@@ -198,7 +245,7 @@ pub fn default_steps_for_member(
     }) {
         steps.push_back(DefaultConfigStep::Fast(fast));
     }
-    if !has_saved_mode && (bot.is_some() || defaults.default_full_access) {
+    if !has_saved_mode && (bot.is_some() || member.is_some() || defaults.default_full_access) {
         steps.push_back(DefaultConfigStep::FullAccess);
     }
     steps
@@ -340,6 +387,59 @@ impl Config {
         )
     }
 
+    pub fn saved_session_config(
+        &self,
+        fallback_model: Option<&SavedConfigOption>,
+    ) -> SavedSessionConfig {
+        let from_slot = |slot: &Option<Arc<SelectConfig>>| {
+            slot.as_ref()
+                .filter(|s| !s.current.0.trim().is_empty())
+                .map(|s| SavedConfigOption {
+                    id: s.id.clone(),
+                    value: s.current.clone(),
+                })
+        };
+        SavedSessionConfig {
+            model: from_slot(&self.models).or_else(|| {
+                fallback_model
+                    .filter(|m| !m.value.0.trim().is_empty())
+                    .cloned()
+            }),
+            thought_level: from_slot(&self.thoughts),
+            speed: from_slot(&self.speeds),
+        }
+    }
+}
+
+impl SavedSessionConfig {
+    pub fn restore_steps(&self) -> VecDeque<DefaultConfigStep> {
+        let mut steps = VecDeque::new();
+        if let Some(opt) = &self.model {
+            steps.push_back(DefaultConfigStep::Saved {
+                category: SessionConfigOptionCategory::Model,
+                id: opt.id.clone(),
+                value: opt.value.clone(),
+            });
+        }
+        if let Some(opt) = &self.thought_level {
+            steps.push_back(DefaultConfigStep::Saved {
+                category: SessionConfigOptionCategory::ThoughtLevel,
+                id: opt.id.clone(),
+                value: opt.value.clone(),
+            });
+        }
+        if let Some(opt) = &self.speed {
+            steps.push_back(DefaultConfigStep::Saved {
+                category: SessionConfigOptionCategory::Speed,
+                id: opt.id.clone(),
+                value: opt.value.clone(),
+            });
+        }
+        steps
+    }
+}
+
+impl Config {
     pub fn resolve(&self, key: &str) -> Result<&Arc<SelectConfig>> {
         let trimmed = key.trim();
         let slots = [&self.models, &self.thoughts, &self.speeds, &self.modes];
@@ -491,7 +591,7 @@ pub fn worker_task(
         .is_some_and(|id| library.global_bot(id).is_some());
     if task.agent == Agent::AntigravityChat
         && task.permission_mode.is_none()
-        && ((task.is_group_member() && has_bot)
+        && (task.is_group_member()
             || (task.acp.is_none() && (has_bot || defaults.default_full_access)))
     {
         task.permission_mode = Some(PermissionMode {
@@ -649,5 +749,165 @@ mod tests {
                 DefaultConfigStep::ThoughtLevel(DefaultThoughtLevel::XHigh),
             ]
         );
+
+        let native_full_access: Vec<_> = default_steps_for_member(
+            Agent::AntigravityChat,
+            &defaults,
+            None,
+            Some(&native_member),
+            false,
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            native_full_access,
+            vec![
+                DefaultConfigStep::Model("global-model".into()),
+                DefaultConfigStep::ThoughtLevel(DefaultThoughtLevel::XHigh),
+                DefaultConfigStep::FullAccess,
+            ]
+        );
+    }
+
+    #[test]
+    fn saved_session_config_roundtrips_and_restores_sequentially_across_model_switch() {
+        let model_b_config = Config::new(&[
+            SessionConfigOption::select(
+                "model",
+                "Model",
+                "gpt-6.4-pro",
+                vec![
+                    SessionConfigSelectOption::new("gpt-6.3-std", "GPT 6.3 Std"),
+                    SessionConfigSelectOption::new("gpt-6.4-pro", "GPT 6.4 Pro"),
+                ],
+            )
+            .category(SessionConfigOptionCategory::Model),
+            SessionConfigOption::select(
+                "reasoning_effort",
+                "Effort",
+                "xhigh",
+                vec![
+                    SessionConfigSelectOption::new("medium", "Medium"),
+                    SessionConfigSelectOption::new("high", "High"),
+                    SessionConfigSelectOption::new("xhigh", "XHigh"),
+                ],
+            )
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+            SessionConfigOption::select(
+                "service_tier",
+                "Speed",
+                "fast",
+                vec![
+                    SessionConfigSelectOption::new("default", "Standard"),
+                    SessionConfigSelectOption::new("fast", "Fast"),
+                ],
+            )
+            .category(SessionConfigOptionCategory::Speed),
+        ]);
+
+        let saved = model_b_config.saved_session_config(None);
+        assert_eq!(
+            saved.model.as_ref().map(|m| m.value.0.as_ref()),
+            Some("gpt-6.4-pro")
+        );
+        assert_eq!(
+            saved.thought_level.as_ref().map(|t| t.value.0.as_ref()),
+            Some("xhigh")
+        );
+        assert_eq!(
+            saved.speed.as_ref().map(|s| s.value.0.as_ref()),
+            Some("fast")
+        );
+
+        // Simulate restart where runtime initially boots on default model without xhigh or speed.
+        let initial_after_restart = Config::new(&[
+            SessionConfigOption::select(
+                "model",
+                "Model",
+                "gpt-6.3-std",
+                vec![
+                    SessionConfigSelectOption::new("gpt-6.3-std", "GPT 6.3 Std"),
+                    SessionConfigSelectOption::new("gpt-6.4-pro", "GPT 6.4 Pro"),
+                ],
+            )
+            .category(SessionConfigOptionCategory::Model),
+            SessionConfigOption::select(
+                "reasoning_effort",
+                "Effort",
+                "medium",
+                vec![SessionConfigSelectOption::new("medium", "Medium")],
+            )
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+        ]);
+
+        let mut steps = saved.restore_steps();
+        let first = initial_after_restart
+            .next_default(&mut steps, None, true)
+            .expect("model restore step should fire first");
+        assert_eq!(first.category, SessionConfigOptionCategory::Model);
+        assert_eq!(first.id.0.as_ref(), "model");
+        assert_eq!(first.value.0.as_ref(), "gpt-6.4-pro");
+
+        // After model switch settles, xhigh and fast choices become available.
+        let after_model_switch = Config::new(&[
+            SessionConfigOption::select(
+                "model",
+                "Model",
+                "gpt-6.4-pro",
+                vec![
+                    SessionConfigSelectOption::new("gpt-6.3-std", "GPT 6.3 Std"),
+                    SessionConfigSelectOption::new("gpt-6.4-pro", "GPT 6.4 Pro"),
+                ],
+            )
+            .category(SessionConfigOptionCategory::Model),
+            SessionConfigOption::select(
+                "reasoning_effort",
+                "Effort",
+                "medium",
+                vec![
+                    SessionConfigSelectOption::new("medium", "Medium"),
+                    SessionConfigSelectOption::new("xhigh", "XHigh"),
+                ],
+            )
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+            SessionConfigOption::select(
+                "service_tier",
+                "Speed",
+                "default",
+                vec![
+                    SessionConfigSelectOption::new("default", "Standard"),
+                    SessionConfigSelectOption::new("fast", "Fast"),
+                ],
+            )
+            .category(SessionConfigOptionCategory::Speed),
+        ]);
+
+        let second = after_model_switch
+            .next_default(&mut steps, None, true)
+            .expect("thought level restore step should fire second");
+        assert_eq!(second.category, SessionConfigOptionCategory::ThoughtLevel);
+        assert_eq!(second.value.0.as_ref(), "xhigh");
+
+        let third = after_model_switch
+            .next_default(&mut steps, None, true)
+            .expect("speed restore step should fire third");
+        assert_eq!(third.category, SessionConfigOptionCategory::Speed);
+        assert_eq!(third.value.0.as_ref(), "fast");
+        assert!(steps.is_empty());
+
+        // Fallback model mode (runtime omits models slot) also roundtrips and produces SetConfig.
+        let fallback_opt = SavedConfigOption {
+            id: SessionConfigId::new("model"),
+            value: SessionConfigValueId::new("gemini-4-carbon"),
+        };
+        let empty_cfg = Config::default();
+        let saved_fb = empty_cfg.saved_session_config(Some(&fallback_opt));
+        assert_eq!(saved_fb.model.as_ref(), Some(&fallback_opt));
+        let mut fb_steps = saved_fb.restore_steps();
+        let fb_change = empty_cfg
+            .next_default(&mut fb_steps, None, true)
+            .expect("fallback model should restore when supported");
+        assert_eq!(fb_change.id.0.as_ref(), "model");
+        assert_eq!(fb_change.value.0.as_ref(), "gemini-4-carbon");
     }
 }

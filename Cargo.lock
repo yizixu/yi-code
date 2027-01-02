@@ -6656,12 +6656,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ortho-router"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49b1ed46e70b98c43477251d1bad39863082d10dd375dd264a96cbe97294ca5d"
-
-[[package]]
 name = "p256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11743,7 +11737,7 @@ dependencies = [
 
 [[package]]
 name = "yi-code"
-version = "0.4.0-beta.3"
+version = "0.4.0-beta.4"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -11769,7 +11763,6 @@ dependencies = [
  "libc",
  "mermaid-rs-renderer",
  "mermaid-svg",
- "ortho-router",
  "percent-encoding",
  "portable-pty",
  "qrcode",
@@ -11803,7 +11796,7 @@ dependencies = [
 
 [[package]]
 name = "yi-engine"
-version = "0.4.0-beta.3"
+version = "0.4.0-beta.4"
 dependencies = [
  "agent-client-protocol",
  "anyhow",

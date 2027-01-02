@@ -3,6 +3,7 @@ use crate::i18n::t;
 use anyhow::Result;
 use std::path::Path;
 use uuid::Uuid;
+use yi_session::attachment::Attachments;
 
 impl History {
     // 派发、确认结果和通知都只能使用已经写入磁盘的状态。
@@ -69,7 +70,14 @@ pub trait GroupHost {
     fn acknowledge(&mut self, id: Uuid, slug: &str, to_user: bool) -> Result<()>;
     fn cancel(&mut self, slug: &str) -> Result<()>;
     fn prepare(&mut self, slug: &str) -> Result<bool>;
-    fn submit(&mut self, slug: &str, round: Uuid, prompt: String, display: String) -> Result<()>;
+    fn submit(
+        &mut self,
+        slug: &str,
+        round: Uuid,
+        prompt: String,
+        display: String,
+        attachments: Attachments,
+    ) -> Result<()>;
 }
 
 pub fn stop(host: &mut impl GroupHost, id: Uuid, member: Option<&str>) -> Result<()> {
@@ -131,9 +139,9 @@ pub fn drive(host: &mut impl GroupHost, group: &Group) -> Result<()> {
                 Ok(false) => continue,
                 Ok(true) => {
                     let (dir, log) = host.history(group.id)?;
-                    let (id, prompt, display) =
+                    let (id, prompt, display, attachments) =
                         log.update(dir, group.id, |next| next.start(group, i, j))?;
-                    host.submit(slug, id, prompt, display)
+                    host.submit(slug, id, prompt, display, attachments)
                 }
                 Err(error) => Err(error),
             };

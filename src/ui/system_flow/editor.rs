@@ -262,10 +262,10 @@ impl FlowPanel {
         }
         if self.edit.as_ref().is_some_and(|e| e.index == index) {
             self.edit = None;
-        } else if let Some(edit) = &mut self.edit {
-            if index < edit.index {
-                edit.index -= 1;
-            }
+        } else if let Some(edit) = &mut self.edit
+            && index < edit.index
+        {
+            edit.index -= 1;
         }
         let before = self.doc.page().clone();
         self.doc.page_mut().remove(index);

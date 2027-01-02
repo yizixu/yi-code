@@ -485,12 +485,14 @@ export function QuestionCard(props: {
 
   const canSubmit = () => {
     const list = props.state.fields();
-    return props.question.fields.every((item, index) => {
+    const allRequired = props.question.fields.every((item, index) => {
       if (!item.required) return true;
       const entry = list[index];
       return !!entry && isFieldAnswered(item, entry);
     });
+    return allRequired && (total() === 0 || answeredCount() > 0);
   };
+  const preferNext = () => hasNext() && answeredCount() < total();
 
   function selectOption(index: number, optionIndex: number) {
     const item = props.question.fields[index];
@@ -778,7 +780,7 @@ export function QuestionCard(props: {
                   {hasNext() ? (
                     <Action
                       label="下一题"
-                      primary={!canSubmit()}
+                      primary={preferNext() || !canSubmit()}
                       disabled={disabled()}
                       onPress={() => props.state.active.set(activeIndex() + 1)}
                       style={{ minHeight: 40, paddingHorizontal: 14 }}
@@ -787,7 +789,7 @@ export function QuestionCard(props: {
                   {(canSubmit() || !hasNext()) ? (
                     <Action
                       label={disabled() ? "正在提交…" : "提交答案"}
-                      primary={canSubmit() || !hasNext()}
+                      primary={!preferNext() && (canSubmit() || !hasNext())}
                       disabled={disabled() || !canSubmit()}
                       busy={disabled()}
                       onPress={submitAnswers}

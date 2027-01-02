@@ -1,8 +1,9 @@
 use super::*;
 use crate::question::{AnswerValue, FieldKind, QuestionField};
 use gpui::{
-    base::{Tab as BaseTab, Tabs as BaseTabs},
-    component::{checkbox::Checkbox, radio::Radio},
+    base::{Radio as BaseRadio, Tab as BaseTab, Tabs as BaseTabs},
+    component::checkbox::Checkbox,
+    rems,
 };
 
 #[derive(Clone, Copy)]
@@ -349,14 +350,15 @@ impl QuestionCard {
         let total = card.question.fields.len();
         let active = clamp_active_index(card.active, total).unwrap_or(0);
         let mut answered_count = 0;
-        let mut can_submit = true;
+        let mut all_required_answered = true;
         for (field, state) in card.question.fields.iter().zip(&card.fields) {
             if state.is_answered(field, cx) {
                 answered_count += 1;
             } else if field.required {
-                can_submit = false;
+                all_required_answered = false;
             }
         }
+        let can_submit = all_required_answered && (total == 0 || answered_count > 0);
         let hover_bg = surfaces.over;
         let hover_fg = theme.foreground;
 
@@ -568,22 +570,29 @@ impl QuestionCard {
         let footer = if total > 1 {
             let has_prev = active > 0;
             let has_next = active + 1 < total;
+            let prefer_next = has_next && answered_count < total;
             let next_btn = button(
                 "next-question",
                 t("Next", "下一题"),
                 QuestionAction::Tab(active + 1),
-            );
-            let next_btn = if can_submit {
-                next_btn.ghost()
-            } else {
+            )
+            .debug_selector(|| "question-next-btn".into());
+            let next_btn = if prefer_next || !can_submit {
                 next_btn.primary()
+            } else {
+                next_btn.ghost()
             };
             let submit_btn = button(
                 "submit-answer",
                 t("Submit", "提交答案"),
                 QuestionAction::Submit,
             )
-            .primary();
+            .debug_selector(|| "question-submit-btn".into());
+            let submit_btn = if prefer_next {
+                submit_btn.ghost()
+            } else {
+                submit_btn.primary()
+            };
             panel_footer()
                 .child(
                     hint(
@@ -624,6 +633,7 @@ impl QuestionCard {
                             t("Submit", "提交答案"),
                             QuestionAction::Submit,
                         )
+                        .debug_selector(|| "question-submit-btn".into())
                         .primary(),
                     )
                 })
@@ -707,17 +717,18 @@ impl QuestionCard {
         };
         let choice = |option, title: String, description: Option<&str>, multiple| {
             let selected = state.selected.contains(&option);
-            let on_action = on_action.clone();
-            let on_change = cx.listener(move |s, _: &bool, w, cx| {
-                on_action(s, QuestionAction::Select(index, option), w, cx);
-            });
             let body = col()
-                .gap_0p5()
+                .debug_selector(move || format!("question-option-body-{index}-{option}"))
+                .flex_1()
                 .min_w_0()
-                .child(div().text_sm().child(title.clone()))
+                .gap_0p5()
+                .line_height(relative(1.35))
+                .child(div().w_full().min_w_0().text_sm().child(title.clone()))
                 .when_some(description, |d, description| {
                     d.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(description.to_owned()),
@@ -735,7 +746,12 @@ impl QuestionCard {
             };
             let id = ("question-option", index * 1024 + option);
             if multiple {
+                let on_action = on_action.clone();
+                let on_change = cx.listener(move |s, _: &bool, w, cx| {
+                    on_action(s, QuestionAction::Select(index, option), w, cx);
+                });
                 Checkbox::new(id)
+                    .debug_selector(move || format!("question-option-card-{index}-{option}"))
                     .checked(selected)
                     .accessibility_label(title)
                     .on_change(on_change)
@@ -751,12 +767,38 @@ impl QuestionCard {
                     .child(body)
                     .into_any_element()
             } else {
-                Radio::new(id)
+                let on_action = on_action.clone();
+                let entity = cx.weak_entity();
+                let indicator_border = if selected {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                };
+                let indicator_bg = if selected {
+                    theme.primary
+                } else {
+                    transparent_black()
+                };
+                BaseRadio::new(id)
+                    .debug_selector(move || format!("question-option-card-{index}-{option}"))
                     .checked(selected)
-                    .accessibility_label(title)
-                    .on_change(on_change)
                     .disabled(disabled)
+                    .accessibility_label(title)
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.prevent_default();
+                    })
+                    .on_change(move |_, _, w, cx| {
+                        w.prevent_default();
+                        let _ = entity.update(cx, |s, cx| {
+                            on_action(s, QuestionAction::Select(index, option), w, cx);
+                        });
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
                     .w_full()
+                    .min_w_0()
                     .min_h(px(34.))
                     .px_2()
                     .py_1p5()
@@ -764,6 +806,29 @@ impl QuestionCard {
                     .border_1()
                     .border_color(border)
                     .bg(surface)
+                    .text_color(theme.foreground)
+                    .when(!disabled, |r| r.cursor_pointer())
+                    .when(disabled, |r| r.opacity(0.5))
+                    .child(
+                        div()
+                            .size(rems(1.))
+                            .mt(rems(0.125))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(indicator_border)
+                            .bg(indicator_bg)
+                            .when(selected, |d| {
+                                d.child(
+                                    Icon::new(IconName::Check)
+                                        .with_size(px(12.))
+                                        .text_color(theme.primary_foreground),
+                                )
+                            }),
+                    )
                     .child(body)
                     .into_any_element()
             }

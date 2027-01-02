@@ -505,11 +505,16 @@ pub(super) fn spread_overlapping_nodes(layout: &mut Layout) {
     }
 }
 
+type Point2 = (f32, f32);
+type Segment2 = (Point2, Point2);
+type RankEdgeSeg<'a> = (&'a str, &'a str, Point2, Point2);
+type PortSlot = (usize, bool, f32);
+
 fn count_edge_crossings_between_ranks(
     edges: &[(String, String)],
     node_centers: &HashMap<String, (f32, f32)>,
 ) -> usize {
-    let mut segs: Vec<(&str, &str, (f32, f32), (f32, f32))> = Vec::new();
+    let mut segs: Vec<RankEdgeSeg<'_>> = Vec::new();
     for (from, to) in edges {
         if let (Some(&a), Some(&b)) = (node_centers.get(from), node_centers.get(to))
             && from != to
@@ -809,7 +814,7 @@ fn assign_ports(layout: &Layout, nodes: &[Bounds<f32>]) -> Vec<Wire> {
     }
 
     // Collect port slots per (node, side) and distribute multiple non-diamond ports evenly.
-    let mut groups: HashMap<(&str, Side), Vec<(usize, bool, f32)>> = HashMap::new();
+    let mut groups: HashMap<(&str, Side), Vec<PortSlot>> = HashMap::new();
     for (pos, (edge_idx, s, e, _)) in raw.iter().enumerate() {
         let edge = &layout.edges[*edge_idx];
         let a = bounds(&layout.nodes[&edge.from]).center();
@@ -1349,7 +1354,7 @@ fn label_bounds(
     points: &[(f32, f32)],
     dimensions: Size<f32>,
     occupied: &[Bounds<f32>],
-    other_segments: &[((f32, f32), (f32, f32))],
+    other_segments: &[Segment2],
 ) -> Option<Bounds<f32>> {
     points
         .windows(2)
@@ -1452,7 +1457,7 @@ pub(super) fn route(layout: &mut Layout) -> Bounds<f32> {
     }
 
     let mut occupied = nodes.clone();
-    let all_segments: Vec<(usize, (f32, f32), (f32, f32))> = layout
+    let all_segments: Vec<(usize, Point2, Point2)> = layout
         .edges
         .iter()
         .enumerate()

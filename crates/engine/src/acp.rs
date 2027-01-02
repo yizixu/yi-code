@@ -210,9 +210,9 @@ pub(crate) fn should_inject_host_prompt(text: &str) -> bool {
     parse_slash_command_name(text).is_none()
 }
 
-fn apply_pending_host_prefix<'a>(
+fn apply_pending_host_prefix(
     text: &mut String,
-    pending_host: &mut Option<&'a ChatHost>,
+    pending_host: &mut Option<&ChatHost>,
     events: &async_channel::Sender<Event>,
 ) -> std::ops::ControlFlow<()> {
     if should_inject_host_prompt(text)

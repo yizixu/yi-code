@@ -1363,9 +1363,7 @@ impl Workspace {
                                 MouseButton::Right,
                                 cx.listener({
                                     let slug = slug.clone();
-                                    move |s, event, w, cx| {
-                                        s.show_session_menu(&slug, event, w, cx)
-                                    }
+                                    move |s, event, w, cx| s.show_session_menu(&slug, event, w, cx)
                                 }),
                             )
                             .child(

@@ -4071,8 +4071,7 @@ fn turn_average_tokens_per_sec(
     for entry in &entries[start..end] {
         match entry {
             Entry::Tools { .. } => return None,
-            Entry::Message(RoleInChat::Agent, _, text, _)
-            | Entry::Thought { text, .. } => {
+            Entry::Message(RoleInChat::Agent, _, text, _) | Entry::Thought { text, .. } => {
                 est_tokens += super::token_speed::estimate_chunk_tokens(text);
             }
             _ => {}
@@ -5849,7 +5848,7 @@ mod tests {
             Entry::Message(
                 RoleInChat::Agent,
                 None,
-                "a".repeat(320),
+                "word ".repeat(75),
                 Some(super::MessageDetails {
                     elapsed: Some(Duration::from_secs(4)),
                     avg_tokens_per_sec: Some(55.5),
@@ -5877,15 +5876,15 @@ mod tests {
             super::turn_average_tokens_per_sec(&entries, entries.len(), Some(&legacy_details))
                 .expect("fallback rate");
         assert!(
-            (fallback - 20.875).abs() < 0.2,
-            "expected ~(80 + 3.5) / 4 = 20.875 tok/s, got {fallback}"
+            (fallback - 20.0).abs() < 0.2,
+            "expected (75 words + 5 CJK) / 4s = 20.0 tok/s, got {fallback}"
         );
 
         // Legacy turns that included tool calls skip fallback (elapsed includes tool wait).
         let with_tools = vec![
             Entry::Message(RoleInChat::User, None, "测试".into(), None),
             Entry::Tools { ids: vec![] },
-            Entry::Message(RoleInChat::Agent, None, "a".repeat(320), None),
+            Entry::Message(RoleInChat::Agent, None, "word ".repeat(75), None),
         ];
         assert_eq!(
             super::turn_average_tokens_per_sec(

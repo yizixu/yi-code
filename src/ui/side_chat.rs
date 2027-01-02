@@ -921,13 +921,15 @@ impl Workspace {
                                 "转为常规会话（在主内容区打开）",
                             ))
                             .accessibility_label(t("Promote to regular session", "转为常规会话"))
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                s.click(
-                                    Click::Run(Command::PromoteSideChat(promote_slug.clone())),
-                                    w,
-                                    cx,
-                                );
-                            })),
+                            .on_click(cx.listener(
+                                move |s, _, w, cx| {
+                                    s.click(
+                                        Click::Run(Command::PromoteSideChat(promote_slug.clone())),
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            )),
                         )
                     })
                     .child(more_menu)
@@ -1058,7 +1060,12 @@ impl Workspace {
                 .iter()
                 .filter_map(|m| {
                     let s = ws.sessions.iter().find(|s| s.slug == m.slug)?;
-                    Some((m.slug.clone(), m.name.clone(), s.agent, self.chats.session_status(s)))
+                    Some((
+                        m.slug.clone(),
+                        m.name.clone(),
+                        s.agent,
+                        self.chats.session_status(s),
+                    ))
                 })
                 .collect();
             (!members.is_empty()).then_some((group.name.clone(), members))
@@ -2109,9 +2116,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn group_member_trace_opens_in_side_chat_without_leaving_group(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn group_member_trace_opens_in_side_chat_without_leaving_group(cx: &mut gpui::TestAppContext) {
         use super::{SideTab, Workspace};
         use crate::store::{Conversation, Group, GroupMember};
         use uuid::Uuid;
@@ -2121,7 +2126,8 @@ mod tests {
         let mut store = Store::open(data).unwrap();
         let m1_slug = GroupMember::new_slug();
         let m2_slug = GroupMember::new_slug();
-        let s1 = Conversation::group_member(m1_slug.clone(), "评审 · 甲".into(), Agent::CodexChat, None);
+        let s1 =
+            Conversation::group_member(m1_slug.clone(), "评审 · 甲".into(), Agent::CodexChat, None);
         let s2 = Conversation::group_member(
             m2_slug.clone(),
             "评审 · 乙".into(),

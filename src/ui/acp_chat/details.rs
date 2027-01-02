@@ -1556,9 +1556,27 @@ impl Workspace {
         };
 
         // 2. Runtime & model configuration
-        let model_info = selected_choice_label(chat.and_then(|c| c.models.as_ref()));
-        let thought_info = selected_choice_label(chat.and_then(|c| c.thoughts.as_ref()));
-        let speed_info = selected_choice_label(chat.and_then(|c| c.speeds.as_ref()));
+        let model_info =
+            selected_choice_label(chat.and_then(|c| c.models.as_ref())).or_else(|| {
+                task.session_config
+                    .model
+                    .as_ref()
+                    .map(|m| (m.value.0.to_string(), None))
+            });
+        let thought_info =
+            selected_choice_label(chat.and_then(|c| c.thoughts.as_ref())).or_else(|| {
+                task.session_config
+                    .thought_level
+                    .as_ref()
+                    .map(|t| (t.value.0.to_string(), None))
+            });
+        let speed_info =
+            selected_choice_label(chat.and_then(|c| c.speeds.as_ref())).or_else(|| {
+                task.session_config
+                    .speed
+                    .as_ref()
+                    .map(|s| (s.value.0.to_string(), None))
+            });
         let mode_info = selected_choice_label(chat.and_then(|c| c.modes.as_ref())).or_else(|| {
             task.permission_mode
                 .as_ref()
@@ -2940,6 +2958,7 @@ mod tests {
             draft: false,
             pending_bot_topic: false,
             permission_mode: None,
+            session_config: Default::default(),
             bot_id: None,
             helper_for: None,
             allow_delegation: false,

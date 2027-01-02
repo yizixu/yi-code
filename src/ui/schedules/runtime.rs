@@ -254,6 +254,14 @@ pub(super) fn scheduled_config(steps: VecDeque<DefaultConfigStep>) -> ScheduledS
     };
     for step in steps {
         match step {
+            DefaultConfigStep::Saved {
+                category, value, ..
+            } => {
+                if category == agent_client_protocol::v1::schema::SessionConfigOptionCategory::Model
+                {
+                    config.model = Some(value.0.to_string());
+                }
+            }
             DefaultConfigStep::Model(value) => config.model = Some(value),
             DefaultConfigStep::ThoughtLevel(level) => config.effort = level,
             DefaultConfigStep::Fast(value) => config.fast = Some(value),

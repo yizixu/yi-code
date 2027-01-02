@@ -823,6 +823,7 @@ impl Workspace {
                                 .and_then(|task| task.permission_mode.as_ref());
                             let focus_input = s.chats.saved(slug, *generation, error, mode);
                             s.view.library = view.library;
+                            s.sync_saved_session_config(slug);
                             if s.is_session_actively_viewed(slug, w) {
                                 s.chats.mark_error_read(slug);
                             }
@@ -844,12 +845,19 @@ impl Workspace {
                                 s.view.library = view.library;
                             }
                             s.chats.permission_mode_saved(slug, *generation, error);
+                            s.sync_saved_session_config(slug);
                             if s.is_session_actively_viewed(slug, w) {
                                 s.chats.mark_error_read(slug);
                             }
                             s.drive_member(slug,w,cx);
                             s.drive_notifications(w, cx);
                             cx.notify();
+                            return;
+                        }
+                        if matches!(cmd, Command::SaveSessionConfig(..)) {
+                            if error.is_none() {
+                                s.view.library = view.library;
+                            }
                             return;
                         }
                         if matches!(cmd, Command::CommitDraft(..)) {

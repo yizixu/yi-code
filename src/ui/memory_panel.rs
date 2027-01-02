@@ -570,16 +570,15 @@ impl Workspace {
 
         let global_count = store.count(&MemoryScope::Global);
         let global_active = *current_scope == MemoryScope::Global;
-        let global_icon =
-            Icon::new(Asset::Globe)
-                .with_size(px(14.5))
-                .flex_shrink_0()
-                .text_color(if global_active {
-                    theme.ring
-                } else {
-                    surfaces.sub
-                })
-                .into_any_element();
+        let global_icon = Icon::new(Asset::Globe)
+            .with_size(px(14.5))
+            .flex_shrink_0()
+            .text_color(if global_active {
+                theme.ring
+            } else {
+                surfaces.sub
+            })
+            .into_any_element();
 
         let mut list = col().w_full().p_3().gap_3p5().child(nav_item(
             "memory-nav-global".into(),

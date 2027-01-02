@@ -347,7 +347,8 @@ fn paint_floor(
             // Pace texture generation independently of input, scrolling and display refresh.
             let active_energy = state.smoothed_energy.max(energy);
             let active_pace = state.smoothed_pace.max(pace);
-            let delay = state.frame_delay(cx.background_executor().now(), active_energy, active_pace);
+            let delay =
+                state.frame_delay(cx.background_executor().now(), active_energy, active_pace);
             let previous = state.last_tick;
             let mut time = state.time;
             let mut cur_energy = state.smoothed_energy;
@@ -366,7 +367,9 @@ fn paint_floor(
                 let image = cx
                     .background_executor()
                     .spawn(async move {
-                        render_floor_image(w_px, h_px, accent, cur_energy, cur_pace, dark, sink, time)
+                        render_floor_image(
+                            w_px, h_px, accent, cur_energy, cur_pace, dark, sink, time,
+                        )
                     })
                     .await;
                 let _ = this.update_in(cx, |state, window, cx| {
@@ -688,7 +691,8 @@ fn rasterize_floor_bgra(
     let denom = 2.0 - sink;
     let ellipse_cy_uv = 0.96 * (1.0 - sink) / denom;
     let ellipse_ry_uv = 0.92 / denom;
-    let dome_ry = (0.48 + 0.22 * energy + 0.14 * pace * energy + breath_reach * 0.85).clamp(0.30, 0.88);
+    let dome_ry =
+        (0.48 + 0.22 * energy + 0.14 * pace * energy + breath_reach * 0.85).clamp(0.30, 0.88);
     let stretch = 0.44 + 0.34 * energy + 0.26 * pace * energy;
     let presence_base = if dark {
         0.46 + 0.36 * energy + 0.18 * pace * energy

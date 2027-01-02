@@ -8,10 +8,19 @@ impl Workspace {
     pub(super) fn chat_link_handler(
         cx: &Context<Self>,
     ) -> impl Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync + use<> {
+        Self::chat_link_handler_for(None, cx)
+    }
+
+    pub(super) fn chat_link_handler_for(
+        work_dir: Option<PathBuf>,
+        cx: &Context<Self>,
+    ) -> impl Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync + use<> {
         let workspace = cx.weak_entity();
         move |target, event, window, cx| {
+            let preferred_dir = work_dir.as_deref();
             let _ = workspace.update(cx, |workspace, cx| {
-                if let Some(link) = ChatLink::parse(target, workspace.view.work_dir.as_deref())
+                let base_dir = preferred_dir.or(workspace.view.work_dir.as_deref());
+                if let Some(link) = ChatLink::parse(target, base_dir)
                     && (workspace.connection.is_none() || matches!(link, ChatLink::Web(_)))
                 {
                     workspace.show_chat_link_menu(link, event.position(), window, cx);

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-use yi_session::{ReplyOutcome, Session, SessionStatus};
+use yi_session::{ReplyOutcome, Session, SessionStatus, attachment::Attachments};
 
 mod execution;
 mod management;
@@ -45,6 +45,10 @@ pub struct Reply {
     pub error: Option<String>,
     pub seen: usize,
     pub finished: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
 }
 
 impl Reply {
@@ -57,7 +61,22 @@ impl Reply {
             error: None,
             seen: 0,
             finished: 0,
+            started_at_ms: None,
+            completed_at_ms: None,
         }
+    }
+
+    pub fn elapsed(&self) -> Option<std::time::Duration> {
+        let start = self.started_at_ms?;
+        let end = self.completed_at_ms?;
+        u64::try_from(end.saturating_sub(start))
+            .ok()
+            .map(std::time::Duration::from_millis)
+    }
+
+    pub fn completed_at(&self) -> Option<chrono::DateTime<chrono::Local>> {
+        chrono::DateTime::from_timestamp_millis(self.completed_at_ms?)
+            .map(|dt| dt.with_timezone(&chrono::Local))
     }
 }
 
@@ -70,6 +89,8 @@ pub struct Round {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via_reply: Option<usize>,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Attachments::is_empty")]
+    pub attachments: Attachments,
     pub replies: Vec<Reply>,
     pub sequential: bool,
     pub sequence: usize,
@@ -90,6 +111,7 @@ impl Round {
 
     pub fn message(&self) -> String {
         match &self.mentions {
+            Some(prefix) if self.text.is_empty() => prefix.clone(),
             Some(prefix) => format!("{prefix} {}", self.text),
             None => self.text.clone(),
         }
@@ -206,6 +228,7 @@ impl History {
             mentions: None,
             via_reply: None,
             text: trimmed.to_owned(),
+            attachments: Attachments::default(),
             replies: Vec::new(),
             sequential: false,
             sequence: 0,
@@ -231,25 +254,30 @@ impl History {
         (round.replies[j].state == State::Running).then_some(round.id)
     }
 
-    fn start(&mut self, group: &Group, i: usize, j: usize) -> (Uuid, String, String) {
+    fn start(&mut self, group: &Group, i: usize, j: usize) -> (Uuid, String, String, Attachments) {
         let prompt = self.prompt(group, i, j);
         let round = &mut self.rounds[i];
-        let display = crate::tf!(
+        let base_display = crate::tf!(
             "[Group · {}] {}: {}",
             "[群聊 · {}] {}：{}",
             group.name,
             round.sender,
             round.message()
         );
+        let display = round.attachments.prompt_text(&base_display).into_owned();
+        let attachments = round.attachments.clone();
         round.replies[j].state = State::Running;
         round.replies[j].seen = self.sequence;
-        (round.id, prompt, display)
+        round.replies[j].started_at_ms = Some(chrono::Utc::now().timestamp_millis());
+        round.replies[j].completed_at_ms = None;
+        (round.id, prompt, display, attachments)
     }
 
     fn fail_dispatch(&mut self, group: &Group, i: usize, j: usize, error: String) {
         let reply = &mut self.rounds[i].replies[j];
         reply.state = State::Failed;
         reply.error = Some(error);
+        reply.completed_at_ms = Some(chrono::Utc::now().timestamp_millis());
         self.maybe_summarize(group, i);
     }
 
@@ -266,6 +294,7 @@ impl History {
         reply.text = result.text;
         reply.state = result.state;
         reply.error = result.error;
+        reply.completed_at_ms = Some(chrono::Utc::now().timestamp_millis());
         let to_user = reply.state == State::Completed && user_message(&reply.text).is_some();
         if !to_user {
             self.route_reply(group, i, slug);
@@ -279,6 +308,7 @@ impl History {
             if reply.state.active() && member.is_none_or(|slug| slug == reply.slug) {
                 if reply.state == State::Running {
                     reply.text = stream(&reply.slug);
+                    reply.completed_at_ms = Some(chrono::Utc::now().timestamp_millis());
                 }
                 reply.state = State::Cancelled;
             }
@@ -372,6 +402,28 @@ impl History {
         target: Target<'_>,
         active: impl FnOnce(&str) -> Option<Uuid>,
     ) -> Result<Round> {
+        self.sent_round_with_attachments(
+            library,
+            group,
+            sender,
+            text,
+            Attachments::default(),
+            target,
+            active,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sent_round_with_attachments(
+        &self,
+        library: &Library,
+        group: &Group,
+        sender: Option<&str>,
+        text: &str,
+        attachments: Attachments,
+        target: Target<'_>,
+        active: impl FnOnce(&str) -> Option<Uuid>,
+    ) -> Result<Round> {
         if let Some(sender) = sender.filter(|slug| group.members.iter().any(|m| m.slug == *slug)) {
             let parent = active(sender).context(t(
                 "Mention other members within the current group chat round",
@@ -386,10 +438,11 @@ impl History {
             let author = sender
                 .and_then(|slug| library.session_workspace(slug))
                 .map(|(_, _, session)| crate::tf!("Session \"{}\"", "会话「{}」", session.name));
-            new_round(
+            new_round_with_attachments(
                 group,
                 author.as_deref().unwrap_or_else(|| t("Me", "我")),
                 text,
+                attachments,
                 target,
             )
         }
@@ -534,6 +587,9 @@ impl History {
     }
 
     fn prompt(&self, group: &Group, i: usize, j: usize) -> String {
+        const TOTAL_CONTEXT_BUDGET: usize = 12000;
+        const SINGLE_ENTRY_BUDGET: usize = 4000;
+
         let round = &self.rounds[i];
         let member = &round.replies[j];
         let (last_request, seen) = self.rounds[..i]
@@ -547,7 +603,7 @@ impl History {
                     .map(|reply| (previous.sequence, reply.seen))
             })
             .unwrap_or_default();
-        let mut updates = Vec::new();
+        let mut updates: Vec<(usize, &str, Option<&str>, String)> = Vec::new();
         for other in &self.rounds {
             let related = round.summary
                 && (round.delegated_by == Some(other.id)
@@ -556,12 +612,25 @@ impl History {
                 && (related || other.sequence > last_request)
                 && other.sequence < round.sequence
             {
-                updates.push((
-                    other.sequence,
-                    &other.sender,
-                    other.mentions.as_deref(),
-                    &other.text,
-                ));
+                let mut body = other.attachments.prompt_text(&other.text).into_owned();
+                if !other.attachments.images.is_empty() {
+                    let names = other
+                        .attachments
+                        .images
+                        .iter()
+                        .map(|img| img.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if !body.is_empty() {
+                        body.push(' ');
+                    }
+                    body.push_str(&crate::tf!("[Images: {names}]", "[附图：{names}]"));
+                }
+                let normalized_mentions = match other.mentions.as_deref() {
+                    Some("@我" | "@me") => Some(t("@User", "@用户")),
+                    other_mention => other_mention,
+                };
+                updates.push((other.sequence, &other.sender, normalized_mentions, body));
             }
             for reply in &other.replies {
                 if (related || reply.finished > seen)
@@ -569,18 +638,29 @@ impl History {
                     && Some(reply.finished) != round.via_reply
                     && reply.state == State::Completed
                 {
-                    updates.push((reply.finished, &reply.name, None, &reply.text));
+                    let normalized_body = match user_message(&reply.text) {
+                        Some(body) => crate::tf!("@User {body}", "@用户 {body}"),
+                        None => reply.text.clone(),
+                    };
+                    updates.push((reply.finished, &reply.name, None, normalized_body));
                 }
             }
         }
         updates.sort_unstable_by_key(|item| item.0);
         let mut context = Vec::new();
-        let mut budget = 12000;
+        let mut budget = TOTAL_CONTEXT_BUDGET;
         for (_, name, mentions, text) in updates.into_iter().rev() {
             let mut line = match mentions {
+                Some(prefix) if text.is_empty() => {
+                    crate::tf!("{name}: {prefix}", "{name}：{prefix}")
+                }
                 Some(prefix) => crate::tf!("{name}: {prefix} {text}", "{name}：{prefix} {text}"),
                 None => crate::tf!("{name}: {text}", "{name}：{text}"),
             };
+            if line.len() > SINGLE_ENTRY_BUDGET {
+                line.truncate(line.floor_char_boundary(SINGLE_ENTRY_BUDGET));
+                line.push('…');
+            }
             if line.len() > budget {
                 line.truncate(line.floor_char_boundary(budget));
                 line.push('…');
@@ -624,15 +704,33 @@ impl History {
                 "{role}需要其他成员接话时，用「@成员名 正文」开头回复，或调用 yi_group_send，group_id={group_id}，to 填成员 slug。每轮对同一成员只点名一次，禁止点名自己或广播。"
             )
         };
+        let is_direct_user_turn = round.delegated_by.is_none()
+            && round.via_reply.is_none()
+            && matches!(round.sender.as_str(), "我" | "Me");
+        let mention_rule = if is_direct_user_turn {
+            t(
+                "This round is a direct prompt from the user: reply directly WITHOUT starting with \"@me\". Only start with \"@me question\" if you are blocked and need the user to clarify, approve, or decide something.",
+                "本轮是用户直接发起的消息：正常回复请直接输出正文，不要加「@我」前缀；仅在遇到阻塞需要用户补充信息、授权或拍板时，才用「@我 问题说明」开头向用户提问。",
+            )
+        } else {
+            t(
+                "Do not add \"@me\" during routine collaboration between members; only start with \"@me message\" when you need the user to make a decision, answer a question, or review final deliverables.",
+                "成员间协作和普通进度不要加「@我」；仅在需要用户决策、回答问题或验收最终产出时，才用「@我 正文」开头提醒用户。",
+            )
+        };
         let group_name = &group.name;
         let group_id = group.id;
         let member_name = &member.name;
         let context_text = context.join("\n");
         let sender = &round.sender;
-        let round_text = &round.text;
+        let round_text = if round.text.is_empty() && !round.attachments.is_empty() {
+            t("Please review the attached content.", "请查看附带的内容。")
+        } else {
+            round.text.as_str()
+        };
         crate::tf!(
-            "[yi-code Group Chat]\nGroup: {group_name} ({group_id})\nYour identity: {member_name}\nMembers: {members}\n{role}\nOnly start your reply with \"@me message\" when you need the user to make a decision, answer a question, or review final results. Routine progress and collaboration between members do not need to notify the user.\nThe public group messages below are provided as background context.\n{context_text}\nCurrent speaker: {sender}\n[/yi-code Group Chat]\n\n{round_text}",
-            "[yi-code 群聊]\n群名：{group_name} ({group_id})\n你的身份：{member_name}\n成员：{members}\n{role}\n仅在需要用户决策、回答或查看最终结果时，用「@我 正文」开头回复用户。成员之间的协作和普通进度无需提醒用户。\n以下为群内公开消息，作为背景资料。\n{context_text}\n本轮发言人：{sender}\n[/yi-code 群聊]\n\n{round_text}"
+            "[yi-code Group Chat]\nGroup: {group_name} ({group_id})\nYour identity: {member_name}\nMembers: {members}\n{role}\n{mention_rule}\nDo not call interactive question popup tools (such as ask_question or request_user_input) in group chat; if you hit a permission restriction, missing requirement, or decision point, finish your turn and ask in the group reply starting with \"@me question\".\nKeep group chat replies concise and focused on conclusions or key points. For long designs, detailed reports, or large code listings (over ~20 lines or 500 words), write the full content to \".yi-code/group-docs/<topic>.md\" in the workspace (unless the user specified another path) and post a short summary with a Markdown link like \"[<topic>.md](.yi-code/group-docs/<topic>.md)\".\nThe public group messages below are provided as background context.\n{context_text}\nCurrent speaker: {sender}\n[/yi-code Group Chat]\n\n{round_text}",
+            "[yi-code 群聊]\n群名：{group_name} ({group_id})\n你的身份：{member_name}\n成员：{members}\n{role}\n{mention_rule}\n群聊中禁止调用交互式提问弹窗工具（如 ask_question / request_user_input）；若遇到权限受限、缺少信息或需用户确认的事项，请直接结束本轮并在群聊回复中用「@我 问题说明」向用户提问。\n群聊回复请保持简明扼要，聚焦结论与核心要点，避免长篇大论刷屏。若需输出长篇方案、详细报告或大段代码（如超过约 20 行或 500 字），除非用户指定了目标路径，请先将完整内容写入工作区「.yi-code/group-docs/<主题>.md」，在群里仅发精简摘要并附上 Markdown 文件链接（如「[<主题>.md](.yi-code/group-docs/<主题>.md)」）。\n以下为群内公开消息，作为背景资料。\n{context_text}\n本轮发言人：{sender}\n[/yi-code 群聊]\n\n{round_text}"
         )
     }
 }
@@ -663,6 +761,16 @@ pub fn mention<'a>(group: &'a Group, body: &str) -> Option<&'a str> {
 }
 
 fn new_round(group: &Group, sender: &str, text: &str, target: Target<'_>) -> Result<Round> {
+    new_round_with_attachments(group, sender, text, Attachments::default(), target)
+}
+
+fn new_round_with_attachments(
+    group: &Group,
+    sender: &str,
+    text: &str,
+    attachments: Attachments,
+    target: Target<'_>,
+) -> Result<Round> {
     ensure!(
         !group.members.is_empty(),
         t("Group chat has no members", "群聊没有成员")
@@ -718,7 +826,7 @@ fn new_round(group: &Group, sender: &str, text: &str, target: Target<'_>) -> Res
         }
     }
     ensure!(
-        !body.is_empty(),
+        !body.is_empty() || !attachments.is_empty(),
         t("Group message cannot be empty", "群消息不能为空")
     );
     if selected.is_empty() && !matches!(target, Target::User) {
@@ -739,6 +847,7 @@ fn new_round(group: &Group, sender: &str, text: &str, target: Target<'_>) -> Res
         mentions,
         via_reply: None,
         text: body.to_owned(),
+        attachments,
         replies: selected.into_iter().map(Reply::new).collect(),
         sequential,
         sequence: 0,
@@ -944,7 +1053,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut history = History::default();
         history.push(new_round(&group, "我", "@讨论 复核", Target::Auto)?);
-        let (id, _, _) = history.start(&group, 0, 0);
+        let (id, _, _, _) = history.start(&group, 0, 0);
         history.save(dir.path(), group.id)?;
         let background = [("a".to_owned(), Uuid::new_v4())].into();
         let mut history = History::load(dir.path(), group.id, &background)?;
@@ -956,7 +1065,7 @@ mod tests {
         assert_eq!(history.finish(&group, "a", result()), Some(false));
         assert_eq!(history.finish(&group, "a", result()), None);
         assert!(history.rounds[0].ready(1));
-        let (_, prompt, _) = history.start(&group, 0, 1);
+        let (_, prompt, _, _) = history.start(&group, 0, 1);
         assert!(prompt.contains("小甲: 第一项已核对"));
         let progress = history.round_status(group.id, id, |_| None, |_| "检查中".into())?;
         assert_eq!(progress["state"], "running");
@@ -1010,7 +1119,14 @@ mod tests {
                 Ok(())
             }
 
-            fn submit(&mut self, slug: &str, id: Uuid, _: String, _: String) -> Result<()> {
+            fn submit(
+                &mut self,
+                slug: &str,
+                id: Uuid,
+                _: String,
+                _: String,
+                _: Attachments,
+            ) -> Result<()> {
                 assert_eq!(self.log.running(slug), Some(id));
                 self.posted.push((slug.into(), id));
                 Ok(())
@@ -1110,11 +1226,171 @@ mod tests {
         assert_eq!(reloaded.rounds[0].text, "历史结论：保持 JSON 向后兼容");
 
         reloaded.push(new_round(&group, "我", "@all 继续评估", Target::Auto)?);
-        let (_, prompt, _) = reloaded.start(&group, 1, 0);
+        let (_, prompt, _, _) = reloaded.start(&group, 1, 0);
         assert!(
             prompt.contains("历史结论：保持 JSON 向后兼容"),
             "first member prompt should include seeded context, got: {prompt}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reply_records_start_and_completion_timing_with_backwards_compat() -> Result<()> {
+        let group = group();
+        let mut history = History::default();
+        history.push(new_round(&group, "我", "1+1=?", Target::All)?);
+        assert_eq!(history.rounds[0].replies[0].started_at_ms, None);
+        assert_eq!(history.rounds[0].replies[0].completed_at_ms, None);
+        assert_eq!(history.rounds[0].replies[0].elapsed(), None);
+
+        let (id, _, _, _) = history.start(&group, 0, 0);
+        assert!(history.rounds[0].replies[0].started_at_ms.is_some());
+        assert_eq!(history.rounds[0].replies[0].completed_at_ms, None);
+
+        let result = GroupResult::from_outcome(id, "2".into(), &ReplyOutcome::Completed);
+        assert_eq!(history.finish(&group, "a", result), Some(false));
+        let reply = &history.rounds[0].replies[0];
+        assert!(reply.completed_at_ms.is_some());
+        assert!(reply.elapsed().is_some());
+        assert!(reply.completed_at().is_some());
+
+        // Legacy JSON without timing fields still deserializes cleanly.
+        let legacy_json = serde_json::json!({
+            "slug": "a",
+            "name": "甲",
+            "state": "completed",
+            "text": "2",
+            "error": null,
+            "seen": 1,
+            "finished": 2
+        });
+        let legacy: Reply = serde_json::from_value(legacy_json)?;
+        assert_eq!(legacy.started_at_ms, None);
+        assert_eq!(legacy.completed_at_ms, None);
+        assert_eq!(legacy.elapsed(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_normalizes_user_mentions_caps_verbose_entries_and_guides_doc_links() -> Result<()> {
+        let mut group = group();
+        group.host = None;
+        let mut history = History::default();
+
+        // Round 0: early user requirement addressed to member b.
+        history.push(new_round(
+            &group,
+            "我",
+            "@小甲 助手 关键约束：必须保留旧版接口兼容",
+            Target::Auto,
+        )?);
+        let (r0_id, _, _, _) = history.start(&group, 0, 0);
+        let verbose_reply = format!("@我 结论如下：{}", "x".repeat(9500));
+        history.finish(
+            &group,
+            "b",
+            GroupResult::from_outcome(r0_id, verbose_reply, &ReplyOutcome::Completed),
+        );
+
+        // Round 1: second verbose reply from member b (>4000 bytes each; without per-entry cap,
+        // 2 * 9500 > 12000 would completely evict Round 0's user prompt!).
+        history.push(new_round(
+            &group,
+            "我",
+            "@小甲 助手 补充第二点",
+            Target::Auto,
+        )?);
+        let (r1_id, _, _, _) = history.start(&group, 1, 0);
+        history.finish(
+            &group,
+            "b",
+            GroupResult::from_outcome(
+                r1_id,
+                format!("@me 补充细节：{}", "y".repeat(9500)),
+                &ReplyOutcome::Completed,
+            ),
+        );
+
+        // Round 2: user now asks member a directly.
+        history.push(new_round(&group, "我", "@小甲 你怎么看？", Target::Auto)?);
+        let prompt = history.prompt(&group, 2, 0);
+
+        // 1. Direct user turn instructs not to prefix routine answers with @me / @我,
+        // forbids ask_question popups, and directs long docs to .yi-code/group-docs/.
+        assert!(prompt.contains("ask_question"), "prompt={prompt}");
+        assert!(prompt.contains(".yi-code/group-docs/"), "prompt={prompt}");
+        assert!(
+            prompt.contains("WITHOUT starting with \"@me\"")
+                || prompt.contains("不要加「@我」前缀"),
+            "prompt={prompt}"
+        );
+
+        // 2. Previous @我 / @me replies in background context are normalized to @User / @用户.
+        assert!(
+            !prompt.contains("小甲 助手: @我 ")
+                && !prompt.contains("小甲 助手：@我 ")
+                && !prompt.contains("小甲 助手: @me ")
+                && !prompt.contains("小甲 助手：@me "),
+            "raw @我/@me leaked into background context: {prompt}"
+        );
+        assert!(
+            prompt.contains("@User 结论如下：") || prompt.contains("@用户 结论如下："),
+            "expected normalized @User/@用户 in context: {prompt}"
+        );
+
+        // 3. Per-entry cap kept the early user requirement inside the 12,000-byte window.
+        assert!(
+            prompt.contains("关键约束：必须保留旧版接口兼容"),
+            "early user prompt was evicted by verbose replies: {prompt}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn round_supports_attachment_only_messages_and_forwards_to_members() -> Result<()> {
+        use yi_session::attachment::{FileAttachment, ImageAttachment};
+
+        let group = group();
+        let mut attachments = Attachments::default();
+        attachments.images.push(ImageAttachment {
+            name: "ui-bug.png".into(),
+            mime_type: "image/png".into(),
+            data: "iVBORw0KGgo=".into(),
+            width: 320,
+            height: 240,
+        });
+        attachments.files.push(FileAttachment {
+            name: "spec.md".into(),
+            uri: "file:///tmp/spec.md".into(),
+        });
+
+        let round = new_round_with_attachments(&group, "我", "@小甲", attachments, Target::Auto)?;
+        assert_eq!(round.mentions.as_deref(), Some("@小甲"));
+        assert_eq!(round.text, "");
+        assert_eq!(round.message(), "@小甲");
+        assert_eq!(round.attachments.images.len(), 1);
+        assert_eq!(round.attachments.files.len(), 1);
+
+        let mut history = History::default();
+        history.push(round);
+        let (id, _prompt, display, dispatched) = history.start(&group, 0, 0);
+        assert_eq!(dispatched.images.len(), 1);
+        assert_eq!(dispatched.files.len(), 1);
+        assert!(display.contains("spec.md"), "display={display}");
+        history.finish(
+            &group,
+            "a",
+            GroupResult::from_outcome(id, "已看完截图".into(), &ReplyOutcome::Completed),
+        );
+
+        // Next round for member b sees the attached file & image name in background context.
+        history.push(new_round(&group, "我", "@小甲 助手 接着看", Target::Auto)?);
+        let next_prompt = history.prompt(&group, 1, 0);
+        assert!(
+            next_prompt.contains("ui-bug.png"),
+            "next_prompt={next_prompt}"
+        );
+        assert!(next_prompt.contains("spec.md"), "next_prompt={next_prompt}");
         Ok(())
     }
 }

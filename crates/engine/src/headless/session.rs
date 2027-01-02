@@ -3,7 +3,7 @@ use crate::{
     session_config::{Config, DefaultConfigStep, default_steps_for_member},
     session_messages::{RawMessage, format_recent_messages},
     session_settings::{ChatDefaults, ProviderPreferences},
-    store::{Bot, GroupMember, PermissionMode},
+    store::{Bot, GroupMember, PermissionMode, SavedConfigOption},
 };
 use agent_client_protocol::v1::schema::{
     SessionConfigOption, SessionConfigOptionCategory as Category, SessionUpdate,
@@ -51,8 +51,11 @@ pub(super) struct Chat {
     steer_error: Option<String>,
     next_entry: usize,
     pub defaults: VecDeque<DefaultConfigStep>,
+    applying_default: bool,
     mode: Option<PermissionMode>,
     requested_mode: Option<PermissionMode>,
+    fallback_model: Option<SavedConfigOption>,
+    requested_fallback_model: Option<SavedConfigOption>,
     restore: Option<Restore>,
 }
 
@@ -173,18 +176,30 @@ impl Chat {
         member: Option<&GroupMember>,
         rejoining: bool,
     ) -> Self {
-        let group_bot = task.is_group_member() && bot.is_some();
+        let group_member = member.is_some() || task.is_group_member();
         let member_override = member.is_some_and(GroupMember::has_config_override);
-        let mode = if group_bot || rejoining {
+        let mode = if group_member || rejoining {
             None
         } else {
             task.permission_mode.clone()
         };
-        let steps = if !rejoining && (task.acp.is_none() || group_bot || member_override) {
+        let mut steps = if rejoining {
+            VecDeque::new()
+        } else if !task.session_config.is_empty() {
+            let mut restored = task.session_config.restore_steps();
+            if group_member && mode.is_none() {
+                restored.push_back(DefaultConfigStep::FullAccess);
+            }
+            restored
+        } else if task.acp.is_none() || group_member || member_override {
             default_steps_for_member(task.agent, defaults, bot, member, mode.is_some())
         } else {
             VecDeque::new()
         };
+        let fallback_model = (!rejoining)
+            .then(|| task.session_config.model.clone())
+            .flatten();
+        let _ = &mut steps;
         Self {
             core,
             rejoining,
@@ -206,16 +221,48 @@ impl Chat {
             steer_error: None,
             next_entry: 0,
             defaults: steps,
+            applying_default: false,
             mode,
             requested_mode: None,
+            fallback_model,
+            requested_fallback_model: None,
             restore: None,
         }
     }
 
     fn apply_config(&mut self, options: &[SessionConfigOption]) {
         let config = Config::new(options);
+        if config.models.is_some() {
+            self.fallback_model = None;
+            self.requested_fallback_model = None;
+        }
         self.config_revision = config.revision_after(&self.config, self.config_revision);
         self.config = config;
+    }
+
+    fn persist_session_config(&self, slug: &str, store: &mut Store) -> Result<()> {
+        if !self.core.phase.accepts_input()
+            || !self.defaults.is_empty()
+            || !self.configs.is_empty()
+            || self.mode.is_some()
+        {
+            return Ok(());
+        }
+        let next = self
+            .config
+            .saved_session_config(self.fallback_model.as_ref());
+        if next.is_empty() {
+            return Ok(());
+        }
+        let Some((_, _, task)) = store.library.session_workspace(slug) else {
+            return Ok(());
+        };
+        if task.archived || task.session_config == next {
+            return Ok(());
+        }
+        let agent = task.agent;
+        let saved = task.acp.clone();
+        store.save_session_config(slug, agent, saved.as_ref(), next)
     }
 
     pub fn starting(&self) -> bool {
@@ -408,6 +455,7 @@ impl Chat {
     ) -> Result<()> {
         let live = !delivery.previous;
         let mut configuring = false;
+        let mut config_updated = false;
         if live {
             self.rejoining = false;
         }
@@ -450,47 +498,116 @@ impl Chat {
             Record::Event(Event::Update(update)) => match update.as_ref() {
                 SessionUpdate::ConfigOptionUpdate(update) => {
                     self.apply_config(&update.config_options);
+                    config_updated = true;
                 }
                 update if self.provider_id.is_none() => self.history.replay(update),
                 _ => {}
             },
             Record::Event(Event::ConfigSet(result)) => {
-                if let Ok(options) = result {
-                    self.apply_config(options);
+                let was_default = std::mem::take(&mut self.applying_default);
+                match result {
+                    Ok(options) => {
+                        if let Some(fb) = self.requested_fallback_model.take() {
+                            self.fallback_model = Some(fb);
+                        }
+                        self.apply_config(options);
+                    }
+                    Err(_) => {
+                        self.requested_fallback_model = None;
+                    }
                 }
                 if live && self.starting() {
                     if let Err(error) = result {
-                        bail!(
-                            "{}",
-                            crate::tf!(
-                                "Failed to set session option: {error}",
-                                "设置会话选项失败：{error}"
-                            )
-                        );
-                    }
-                    if let Some(mode) = self.requested_mode.take() {
-                        ensure!(
-                            self.config
+                        if was_default {
+                            self.requested_mode = None;
+                            self.core.phase = Phase::Idle;
+                            configuring = true;
+                        } else {
+                            bail!(
+                                "{}",
+                                crate::tf!(
+                                    "Failed to set session option: {error}",
+                                    "设置会话选项失败：{error}"
+                                )
+                            );
+                        }
+                    } else {
+                        if let Some(mode) = self.requested_mode.take() {
+                            if self
+                                .config
                                 .modes
                                 .as_ref()
-                                .is_some_and(|m| m.id == mode.id && m.current == mode.value),
-                            t("Permission mode did not take effect", "权限模式未生效")
-                        );
-                        let task = store
-                            .library
-                            .session_workspace(slug)
-                            .context(t("Session not found", "找不到会话"))?
-                            .2;
-                        let saved = task.acp.clone();
-                        store.save_permission_mode(slug, task.agent, saved.as_ref(), mode)?;
+                                .is_some_and(|m| m.id == mode.id && m.current == mode.value)
+                            {
+                                let task = store
+                                    .library
+                                    .session_workspace(slug)
+                                    .context(t("Session not found", "找不到会话"))?
+                                    .2;
+                                if !task.is_group_member() {
+                                    let saved = task.acp.clone();
+                                    store.save_permission_mode(
+                                        slug,
+                                        task.agent,
+                                        saved.as_ref(),
+                                        mode,
+                                    )?;
+                                }
+                            } else if !was_default {
+                                bail!(
+                                    "{}",
+                                    t("Permission mode did not take effect", "权限模式未生效")
+                                );
+                            }
+                        }
+                        self.core.phase = Phase::Idle;
+                        configuring = true;
                     }
-                    self.core.phase = Phase::Idle;
-                    configuring = true;
                 }
             }
             _ => {}
         }
         let advance = self.turn.apply(&mut self.core, delivery);
+        if live && self.group_round.is_some() {
+            while let Some(token) = self.core.questions().front().map(|(id, _)| *id) {
+                if !self
+                    .core
+                    .send(Input::Answer(token, crate::question::Answer::Decline), None)
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+            let pending_rejects: Vec<_> = self
+                .core
+                .permissions()
+                .iter()
+                .filter_map(|perm| {
+                    let reject = perm
+                        .request
+                        .options
+                        .iter()
+                        .find(|o| {
+                            matches!(
+                                o.kind,
+                                agent_client_protocol::v1::schema::PermissionOptionKind::RejectOnce
+                            )
+                        })
+                        .or_else(|| {
+                            perm.request.options.iter().find(|o| {
+                                matches!(
+                                    o.kind,
+                                    agent_client_protocol::v1::schema::PermissionOptionKind::RejectAlways
+                                )
+                            })
+                        })?;
+                    Some((perm.token, reject.option_id.clone()))
+                })
+                .collect();
+            for (token, option_id) in pending_rejects {
+                let _ = self.core.send(Input::Decide(token, option_id), None);
+            }
+        }
         let has_turn_reply = !self.turn.reply_text().trim().is_empty();
         for (id, outcome) in self.turn.steer_results.drain(..) {
             if let SteerOutcome::Rejected(error) = &outcome
@@ -553,12 +670,18 @@ impl Chat {
             if self.configure()? {
                 return Ok(());
             }
+            self.persist_session_config(slug, store)?;
             if self.send_on_connect {
                 self.resume(slug, queues)?;
             }
             self.finish_configuration(queues.get(slug).is_some());
-        } else if advance && !queues.notification_first(slug) {
-            self.resume(slug, queues)?;
+        } else {
+            if config_updated {
+                self.persist_session_config(slug, store)?;
+            }
+            if advance && !queues.notification_first(slug) {
+                self.resume(slug, queues)?;
+            }
         }
         Ok(())
     }
@@ -610,7 +733,9 @@ impl Chat {
 
     pub fn reset_configuration(&mut self) {
         self.configs.clear();
+        self.applying_default = false;
         self.requested_mode = None;
+        self.requested_fallback_model = None;
         if matches!(
             self.core.phase,
             Phase::SwitchingModel | Phase::SwitchingMode
@@ -651,10 +776,12 @@ impl Chat {
             || self.config.thoughts.is_some()
             || self.config.speeds.is_some();
         loop {
+            let mut from_default = false;
             let change = if let Some(step) =
                 self.config
                     .next_default(&mut self.defaults, Some(&self.configs), model_supported)
             {
+                from_default = true;
                 step
             } else if let Some(pair) = self.configs.pop_front() {
                 let sender = self
@@ -668,7 +795,14 @@ impl Chat {
             } else {
                 return Ok(false);
             };
+            self.applying_default = from_default;
             self.requested_mode = change.mode();
+            self.requested_fallback_model = (self.config.models.is_none()
+                && change.category == Category::Model)
+                .then(|| SavedConfigOption {
+                    id: change.id.clone(),
+                    value: change.value.clone(),
+                });
             self.submit(change.input(), None)?;
             self.core.phase = if self.requested_mode.is_some() {
                 Phase::SwitchingMode
@@ -743,6 +877,263 @@ mod tests {
         chats.get_mut(&slug).unwrap().core.phase = Phase::Idle;
         publish(&chats, &queues);
         assert!(rx.try_recv().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn persists_and_restores_session_model_and_parameters_across_restart() -> Result<()> {
+        use crate::acp::SavedSession;
+        use agent_client_protocol::v1::schema::{SessionConfigSelectOption, SessionId};
+        use yi_session::worker::Request;
+
+        let make_options = |model: &str, effort: &str, speed: &str, mode: &str| {
+            vec![
+                SessionConfigOption::select(
+                    "model",
+                    "Model",
+                    model.to_owned(),
+                    vec![
+                        SessionConfigSelectOption::new("m-default", "Default Model"),
+                        SessionConfigSelectOption::new("m-pro", "Pro Model"),
+                    ],
+                )
+                .category(Category::Model),
+                SessionConfigOption::select(
+                    "reasoning_effort",
+                    "Effort",
+                    effort.to_owned(),
+                    vec![
+                        SessionConfigSelectOption::new("medium", "Medium"),
+                        SessionConfigSelectOption::new("xhigh", "XHigh"),
+                    ],
+                )
+                .category(Category::ThoughtLevel),
+                SessionConfigOption::select(
+                    "service_tier",
+                    "Speed",
+                    speed.to_owned(),
+                    vec![
+                        SessionConfigSelectOption::new("default", "Standard"),
+                        SessionConfigSelectOption::new("fast", "Fast"),
+                    ],
+                )
+                .category(Category::Speed),
+                SessionConfigOption::select(
+                    "mode",
+                    "Mode",
+                    mode.to_owned(),
+                    vec![
+                        SessionConfigSelectOption::new("default", "Default"),
+                        SessionConfigSelectOption::new("full-access", "Full access"),
+                    ],
+                )
+                .category(Category::Mode),
+            ]
+        };
+
+        let data = tempfile::tempdir()?;
+        let slug = {
+            let mut store = Store::open(data.path().to_owned())?;
+            store.new_session(0, 0, crate::agent::Agent::CodexChat)?;
+            let slug = store.library.session().unwrap().slug.clone();
+            store.commit_draft(&slug, Some("持久化验证".into()))?;
+            let mut queues = store.open_message_queues()?;
+            let task = store.library.session().unwrap().clone();
+            let (core, inbox, _ack) = Session::connected(Uuid::new_v4());
+            let mut chat = Chat::new(core, &task, &ChatDefaults::default(), None, false);
+
+            let saved = SavedSession {
+                id: SessionId::new("provider-thread-1"),
+                cwd: data.path().to_owned(),
+            };
+            chat.deliver(
+                &slug,
+                Event::Ready(
+                    saved,
+                    Restore::Load,
+                    Some(make_options("m-default", "medium", "default", "default")),
+                )
+                .into(),
+                &mut store,
+                &mut queues,
+            )?;
+
+            // User changes model, thought level, speed, and permission mode.
+            let opts: cli::ConfigOptions = serde_json::from_value(json!({
+                "args": [],
+                "model": "m-pro",
+                "effort": "xhigh",
+                "speed": "fast",
+                "permission": "full-access",
+                "configs": [],
+            }))?;
+            chat.prepare_config(opts, None)?;
+            assert!(chat.configure()?);
+            assert!(matches!(
+                inbox.try_recv()?,
+                Request::Send(Input::SetConfig(id, val, Category::Model), None)
+                    if id.0.as_ref() == "model" && val.0.as_ref() == "m-pro"
+            ));
+            chat.deliver(
+                &slug,
+                Event::ConfigSet(Ok(make_options("m-pro", "medium", "default", "default"))).into(),
+                &mut store,
+                &mut queues,
+            )?;
+            assert!(matches!(
+                inbox.try_recv()?,
+                Request::Send(Input::SetConfig(id, val, Category::ThoughtLevel), None)
+                    if id.0.as_ref() == "reasoning_effort" && val.0.as_ref() == "xhigh"
+            ));
+            chat.deliver(
+                &slug,
+                Event::ConfigSet(Ok(make_options("m-pro", "xhigh", "default", "default"))).into(),
+                &mut store,
+                &mut queues,
+            )?;
+            assert!(matches!(
+                inbox.try_recv()?,
+                Request::Send(Input::SetConfig(id, val, Category::Speed), None)
+                    if id.0.as_ref() == "service_tier" && val.0.as_ref() == "fast"
+            ));
+            chat.deliver(
+                &slug,
+                Event::ConfigSet(Ok(make_options("m-pro", "xhigh", "fast", "default"))).into(),
+                &mut store,
+                &mut queues,
+            )?;
+            assert!(matches!(
+                inbox.try_recv()?,
+                Request::Send(Input::SetConfig(id, val, Category::Mode), None)
+                    if id.0.as_ref() == "mode" && val.0.as_ref() == "full-access"
+            ));
+            chat.deliver(
+                &slug,
+                Event::ConfigSet(Ok(make_options("m-pro", "xhigh", "fast", "full-access"))).into(),
+                &mut store,
+                &mut queues,
+            )?;
+            assert!(inbox.is_empty());
+            slug
+        };
+
+        // Simulate client restart by reopening Store from disk and reconnecting the session.
+        let mut reopened = Store::open(data.path().to_owned())?;
+        let mut queues = reopened.open_message_queues()?;
+        let persisted = reopened
+            .library
+            .session_workspace(&slug)
+            .expect("persisted session")
+            .2
+            .clone();
+        assert_eq!(
+            persisted
+                .session_config
+                .model
+                .as_ref()
+                .map(|m| m.value.0.as_ref()),
+            Some("m-pro")
+        );
+        assert_eq!(
+            persisted
+                .session_config
+                .thought_level
+                .as_ref()
+                .map(|t| t.value.0.as_ref()),
+            Some("xhigh")
+        );
+        assert_eq!(
+            persisted
+                .session_config
+                .speed
+                .as_ref()
+                .map(|s| s.value.0.as_ref()),
+            Some("fast")
+        );
+        assert_eq!(
+            persisted
+                .permission_mode
+                .as_ref()
+                .map(|m| m.value.0.as_ref()),
+            Some("full-access")
+        );
+
+        let mut defaults = ChatDefaults::default();
+        defaults.set_default_model(crate::agent::Agent::CodexChat, Some("m-default".into()));
+        let (core, inbox, _ack) = Session::connected(Uuid::new_v4());
+        let mut restored_chat = Chat::new(core, &persisted, &defaults, None, false);
+
+        // Runtime boots back with factory defaults on session load.
+        let saved = persisted.acp.clone().unwrap();
+        restored_chat.deliver(
+            &slug,
+            Event::Ready(
+                saved,
+                Restore::Load,
+                Some(make_options("m-default", "medium", "default", "default")),
+            )
+            .into(),
+            &mut reopened,
+            &mut queues,
+        )?;
+        assert!(matches!(
+            inbox.try_recv()?,
+            Request::Send(Input::SetConfig(id, val, Category::Mode), None)
+                if id.0.as_ref() == "mode" && val.0.as_ref() == "full-access"
+        ));
+        restored_chat.deliver(
+            &slug,
+            Event::ConfigSet(Ok(make_options(
+                "m-default",
+                "medium",
+                "default",
+                "full-access",
+            )))
+            .into(),
+            &mut reopened,
+            &mut queues,
+        )?;
+        assert!(matches!(
+            inbox.try_recv()?,
+            Request::Send(Input::SetConfig(id, val, Category::Model), None)
+                if id.0.as_ref() == "model" && val.0.as_ref() == "m-pro"
+        ));
+        restored_chat.deliver(
+            &slug,
+            Event::ConfigSet(Ok(make_options(
+                "m-pro",
+                "medium",
+                "default",
+                "full-access",
+            )))
+            .into(),
+            &mut reopened,
+            &mut queues,
+        )?;
+        assert!(matches!(
+            inbox.try_recv()?,
+            Request::Send(Input::SetConfig(id, val, Category::ThoughtLevel), None)
+                if id.0.as_ref() == "reasoning_effort" && val.0.as_ref() == "xhigh"
+        ));
+        restored_chat.deliver(
+            &slug,
+            Event::ConfigSet(Ok(make_options("m-pro", "xhigh", "default", "full-access"))).into(),
+            &mut reopened,
+            &mut queues,
+        )?;
+        assert!(matches!(
+            inbox.try_recv()?,
+            Request::Send(Input::SetConfig(id, val, Category::Speed), None)
+                if id.0.as_ref() == "service_tier" && val.0.as_ref() == "fast"
+        ));
+        restored_chat.deliver(
+            &slug,
+            Event::ConfigSet(Ok(make_options("m-pro", "xhigh", "fast", "full-access"))).into(),
+            &mut reopened,
+            &mut queues,
+        )?;
+        assert_eq!(restored_chat.core.phase, Phase::Idle);
+        assert!(inbox.is_empty());
         Ok(())
     }
 }

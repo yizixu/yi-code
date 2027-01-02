@@ -21,6 +21,12 @@ impl RgbColor {
         )
     }
 
+    /// Perceptual brightness check for choosing dark vs light foreground contrast icons.
+    pub const fn is_light(self) -> bool {
+        let (r, g, b) = self.rgb();
+        (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) >= 155_000
+    }
+
     pub fn to_hex_string(self) -> String {
         format!("#{:06x}", self.0 & 0x00FF_FFFF)
     }
@@ -59,8 +65,7 @@ impl Serialize for RgbColor {
 impl<'de> Deserialize<'de> for RgbColor {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        Self::parse_hex(&raw)
-            .ok_or_else(|| de::Error::custom(format!("invalid hex color: {raw}")))
+        Self::parse_hex(&raw).ok_or_else(|| de::Error::custom(format!("invalid hex color: {raw}")))
     }
 }
 
@@ -208,24 +213,114 @@ struct PopBlockPalette {
 }
 
 const POP_BLOCK_PALETTES: [PopBlockPalette; 18] = [
-    PopBlockPalette { bg: 0xFFD84D, eye: 0x18213B, nose: 0xE05324, mouth: 0xC93054 },
-    PopBlockPalette { bg: 0xFFE169, eye: 0x231836, nose: 0x231836, mouth: 0xD43B5E },
-    PopBlockPalette { bg: 0x7EE2C8, eye: 0x122B29, nose: 0x0B6E54, mouth: 0xC93458 },
-    PopBlockPalette { bg: 0x9BE7D8, eye: 0x16243B, nose: 0xE05A2B, mouth: 0x16243B },
-    PopBlockPalette { bg: 0xFF9EB5, eye: 0x261423, nose: 0xB52D53, mouth: 0x261423 },
-    PopBlockPalette { bg: 0xFFB5C5, eye: 0x1E1B38, nose: 0xE04F33, mouth: 0xB82E52 },
-    PopBlockPalette { bg: 0x8CC8FF, eye: 0x152442, nose: 0x2454B5, mouth: 0xD1365A },
-    PopBlockPalette { bg: 0xA6D8FF, eye: 0x18213B, nose: 0xE05324, mouth: 0x18213B },
-    PopBlockPalette { bg: 0xC6B8FF, eye: 0x1D163B, nose: 0x5A43B5, mouth: 0xC93054 },
-    PopBlockPalette { bg: 0xD6CBFF, eye: 0x211940, nose: 0x211940, mouth: 0xD13B63 },
-    PopBlockPalette { bg: 0xFFB36B, eye: 0x261710, nose: 0xB8371A, mouth: 0x261710 },
-    PopBlockPalette { bg: 0xFFC685, eye: 0x1B2138, nose: 0xD94826, mouth: 0xB52B4E },
-    PopBlockPalette { bg: 0xB8EB8A, eye: 0x172B1A, nose: 0x267339, mouth: 0xC93856 },
-    PopBlockPalette { bg: 0xCDF2A7, eye: 0x182436, nose: 0xE05324, mouth: 0x182436 },
-    PopBlockPalette { bg: 0xF5F1E6, eye: 0x18213B, nose: 0xE05324, mouth: 0xD1365A },
-    PopBlockPalette { bg: 0xEEF1FC, eye: 0x1F2647, nose: 0x5A43B5, mouth: 0xD1365A },
-    PopBlockPalette { bg: 0xFF9685, eye: 0x261519, nose: 0x8F2436, mouth: 0x261519 },
-    PopBlockPalette { bg: 0xFFD2B8, eye: 0x211A30, nose: 0xD94E28, mouth: 0xBF3054 },
+    PopBlockPalette {
+        bg: 0xFFD84D,
+        eye: 0x18213B,
+        nose: 0xE05324,
+        mouth: 0xC93054,
+    },
+    PopBlockPalette {
+        bg: 0xFFE169,
+        eye: 0x231836,
+        nose: 0x231836,
+        mouth: 0xD43B5E,
+    },
+    PopBlockPalette {
+        bg: 0x7EE2C8,
+        eye: 0x122B29,
+        nose: 0x0B6E54,
+        mouth: 0xC93458,
+    },
+    PopBlockPalette {
+        bg: 0x9BE7D8,
+        eye: 0x16243B,
+        nose: 0xE05A2B,
+        mouth: 0x16243B,
+    },
+    PopBlockPalette {
+        bg: 0xFF9EB5,
+        eye: 0x261423,
+        nose: 0xB52D53,
+        mouth: 0x261423,
+    },
+    PopBlockPalette {
+        bg: 0xFFB5C5,
+        eye: 0x1E1B38,
+        nose: 0xE04F33,
+        mouth: 0xB82E52,
+    },
+    PopBlockPalette {
+        bg: 0x8CC8FF,
+        eye: 0x152442,
+        nose: 0x2454B5,
+        mouth: 0xD1365A,
+    },
+    PopBlockPalette {
+        bg: 0xA6D8FF,
+        eye: 0x18213B,
+        nose: 0xE05324,
+        mouth: 0x18213B,
+    },
+    PopBlockPalette {
+        bg: 0xC6B8FF,
+        eye: 0x1D163B,
+        nose: 0x5A43B5,
+        mouth: 0xC93054,
+    },
+    PopBlockPalette {
+        bg: 0xD6CBFF,
+        eye: 0x211940,
+        nose: 0x211940,
+        mouth: 0xD13B63,
+    },
+    PopBlockPalette {
+        bg: 0xFFB36B,
+        eye: 0x261710,
+        nose: 0xB8371A,
+        mouth: 0x261710,
+    },
+    PopBlockPalette {
+        bg: 0xFFC685,
+        eye: 0x1B2138,
+        nose: 0xD94826,
+        mouth: 0xB52B4E,
+    },
+    PopBlockPalette {
+        bg: 0xB8EB8A,
+        eye: 0x172B1A,
+        nose: 0x267339,
+        mouth: 0xC93856,
+    },
+    PopBlockPalette {
+        bg: 0xCDF2A7,
+        eye: 0x182436,
+        nose: 0xE05324,
+        mouth: 0x182436,
+    },
+    PopBlockPalette {
+        bg: 0xF5F1E6,
+        eye: 0x18213B,
+        nose: 0xE05324,
+        mouth: 0xD1365A,
+    },
+    PopBlockPalette {
+        bg: 0xEEF1FC,
+        eye: 0x1F2647,
+        nose: 0x5A43B5,
+        mouth: 0xD1365A,
+    },
+    PopBlockPalette {
+        bg: 0xFF9685,
+        eye: 0x261519,
+        nose: 0x8F2436,
+        mouth: 0x261519,
+    },
+    PopBlockPalette {
+        bg: 0xFFD2B8,
+        eye: 0x211A30,
+        nose: 0xD94E28,
+        mouth: 0xBF3054,
+    },
 ];
 
 /// Compact 11×11 full-face Pop-Block pixel avatar (28 bytes in memory, `Copy`).
@@ -346,6 +441,38 @@ impl BotAvatar {
             }
         }
         self.colors = sample_pop_palette(&mut rng, link_eyes_color);
+    }
+
+    pub fn reroll_bg(&mut self) {
+        let mut rng = SplitMix64::from_u128(Uuid::new_v4().as_u128());
+        let current = self.bg();
+        for _ in 0..8 {
+            let pick = FACE_BG_SWATCHES[rng.gen_usize(FACE_BG_SWATCHES.len())];
+            if pick != current {
+                self.colors[BotAvatarColorSlot::Background as usize] = pick;
+                return;
+            }
+        }
+    }
+
+    pub fn clear_nose(&mut self) {
+        self.masks[BotAvatarZone::Nose as usize] = 0;
+    }
+
+    pub fn toggle_no_nose(&mut self) {
+        if self.zone_mask(BotAvatarZone::Nose) == 0 {
+            self.masks[BotAvatarZone::Nose as usize] = 0b010;
+        } else {
+            self.masks[BotAvatarZone::Nose as usize] = 0;
+        }
+    }
+
+    pub fn cycle_visible_nose(&mut self) {
+        let next = match self.zone_mask(BotAvatarZone::Nose) {
+            0b010 => 0b111,
+            _ => 0b010,
+        };
+        self.masks[BotAvatarZone::Nose as usize] = next;
     }
 
     pub fn reroll_eyes(&mut self) {
@@ -470,7 +597,11 @@ impl SplitMix64 {
     fn from_u128(seed: u128) -> Self {
         let folded = (seed as u64) ^ ((seed >> 64) as u64).rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
         let mut s = Self {
-            state: if folded == 0 { 0xBF58_476D_1CE4_E5B9 } else { folded },
+            state: if folded == 0 {
+                0xBF58_476D_1CE4_E5B9
+            } else {
+                folded
+            },
         };
         let _ = s.next_u64();
         s
@@ -763,9 +894,7 @@ mod tests {
         while let Some((cx, cy)) = q.pop_front() {
             seen += 1;
             for (idx, &(nx, ny)) in cells.iter().enumerate() {
-                if !visited[idx]
-                    && (cx.abs_diff(nx) as u16 + cy.abs_diff(ny) as u16) == 1
-                {
+                if !visited[idx] && (cx.abs_diff(nx) as u16 + cy.abs_diff(ny) as u16) == 1 {
                     visited[idx] = true;
                     q.push_back((nx, ny));
                 }
@@ -841,7 +970,10 @@ mod tests {
     fn json_roundtrip_is_compact_and_hex_formatted() {
         let av = BotAvatar::from_seed(42);
         let json = serde_json::to_string(&av).unwrap();
-        assert!(json.len() < 120, "serialized avatar should stay compact: {json}");
+        assert!(
+            json.len() < 120,
+            "serialized avatar should stay compact: {json}"
+        );
         assert!(json.contains('#'));
         let decoded: BotAvatar = serde_json::from_str(&json).unwrap();
         assert_eq!(av, decoded);

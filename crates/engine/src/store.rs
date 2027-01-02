@@ -96,6 +96,8 @@ pub struct Conversation {
     pub acp: Option<SavedSession>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "SavedSessionConfig::is_empty")]
+    pub session_config: SavedSessionConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<Uuid>,
     /// None follows the Bot preset. An explicit empty set disables every extension.
@@ -123,6 +125,7 @@ impl Conversation {
             agent,
             acp: None,
             permission_mode: None,
+            session_config: SavedSessionConfig::default(),
             bot_id: None,
             extensions: None,
             helper_for: None,
@@ -157,6 +160,29 @@ impl Conversation {
 pub struct PermissionMode {
     pub id: SessionConfigId,
     pub value: SessionConfigValueId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SavedConfigOption {
+    pub id: SessionConfigId,
+    pub value: SessionConfigValueId,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SavedSessionConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<SavedConfigOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thought_level: Option<SavedConfigOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<SavedConfigOption>,
+}
+
+impl SavedSessionConfig {
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.thought_level.is_none() && self.speed.is_none()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1370,6 +1396,7 @@ impl Store {
                     member.acp = None;
                 }
                 member.permission_mode = None;
+                member.session_config = SavedSessionConfig::default();
             }
         }
         if let Some(current) = lib.global_bots.iter_mut().find(|item| item.id == bot.id) {
@@ -1774,6 +1801,27 @@ impl Store {
         self.save(lib)
     }
 
+    pub fn save_session_config(
+        &mut self,
+        slug: &str,
+        agent: Agent,
+        session: Option<&SavedSession>,
+        config: SavedSessionConfig,
+    ) -> Result<()> {
+        let mut lib = self.library.clone();
+        let conversation = lib.session_mut(slug)?;
+        ensure!(
+            conversation.agent == agent && conversation.acp.as_ref() == session,
+            "{}",
+            t("Chat has changed", "会话已变化")
+        );
+        if conversation.session_config == config {
+            return Ok(());
+        }
+        conversation.session_config = config;
+        self.save(lib)
+    }
+
     pub fn commit_draft(&mut self, slug: &str, name: Option<String>) -> Result<()> {
         let mut lib = self.library.clone();
         let conversation = lib.session_mut(slug)?;
@@ -1823,6 +1871,7 @@ impl Store {
         );
         conversation.acp = None;
         conversation.permission_mode = None;
+        conversation.session_config = SavedSessionConfig::default();
         conversation.agent = agent;
         self.save(lib)
     }
@@ -1848,6 +1897,7 @@ impl Store {
         );
         conversation.acp = None;
         conversation.permission_mode = None;
+        conversation.session_config = SavedSessionConfig::default();
         conversation.extensions = None;
         match bot {
             Some(bot) => {

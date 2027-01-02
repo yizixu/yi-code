@@ -274,26 +274,25 @@ impl Status {
         let mut in_quota = false;
         let mut current_group: Option<String> = None;
         let mut current_windows: Vec<Quota> = Vec::new();
-        let flush_group = |groups: &mut Vec<QuotaGroup>,
-                           group: &mut Option<String>,
-                           windows: &mut Vec<Quota>| {
-            if let Some(raw_name) = group.take()
-                && !windows.is_empty()
-            {
-                windows.sort_by_key(|quota| quota.label == t("Weekly", "每周"));
-                let name = match raw_name.as_str() {
-                    "Gemini Models" => "Gemini",
-                    "Claude and GPT models" => "Claude / GPT",
-                    other => other,
-                };
-                groups.push(QuotaGroup {
-                    name: name.into(),
-                    windows: std::mem::take(windows),
-                });
-            } else {
-                windows.clear();
-            }
-        };
+        let flush_group =
+            |groups: &mut Vec<QuotaGroup>, group: &mut Option<String>, windows: &mut Vec<Quota>| {
+                if let Some(raw_name) = group.take()
+                    && !windows.is_empty()
+                {
+                    windows.sort_by_key(|quota| quota.label == t("Weekly", "每周"));
+                    let name = match raw_name.as_str() {
+                        "Gemini Models" => "Gemini",
+                        "Claude and GPT models" => "Claude / GPT",
+                        other => other,
+                    };
+                    groups.push(QuotaGroup {
+                        name: name.into(),
+                        windows: std::mem::take(windows),
+                    });
+                } else {
+                    windows.clear();
+                }
+            };
 
         for raw_line in markdown.lines() {
             let trimmed = raw_line.trim();
@@ -521,7 +520,9 @@ pub fn check_latest_version(agent: Agent) -> Result<String> {
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(120);
 const VERSION_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
-static VERSION_CACHE: LazyLock<Mutex<HashMap<Agent, (Option<String>, Instant)>>> =
+type VersionCacheEntry = (Option<String>, Instant);
+
+static VERSION_CACHE: LazyLock<Mutex<HashMap<Agent, VersionCacheEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 struct AgyAuthCache {
@@ -706,11 +707,21 @@ async fn probe_agy_usage_via_mux(data_dir: &Path) -> Option<(Option<String>, Str
         })
         .await;
 
-        let _ = send_req(&mut write_half, 4, "session/close", json!({ "sessionId": sid })).await;
+        let _ = send_req(
+            &mut write_half,
+            4,
+            "session/close",
+            json!({ "sessionId": sid }),
+        )
+        .await;
         let _ = recv_until_id(&mut reader, 4, |_| {}).await;
         let _ = write_half.shutdown().await;
 
-        if prompt_resp.as_ref().is_none_or(|r| r.get("error").is_some()) || markdown.is_empty() {
+        if prompt_resp
+            .as_ref()
+            .is_none_or(|r| r.get("error").is_some())
+            || markdown.is_empty()
+        {
             return None;
         }
         Some((version, markdown))
@@ -803,7 +814,10 @@ pub fn status(agent: Agent) -> Status {
             };
 
             let (login_out, mux_probe) = runtime.block_on(async {
-                tokio::join!(run_cli(&["login", "--status"]), probe_agy_usage_via_mux(&data_dir))
+                tokio::join!(
+                    run_cli(&["login", "--status"]),
+                    probe_agy_usage_via_mux(&data_dir)
+                )
             });
 
             let mut mux_ver = None;
@@ -820,10 +834,10 @@ pub fn status(agent: Agent) -> Status {
                     .and_then(|out| extract_semver(&String::from_utf8_lossy(&out.stdout)))
             });
             if let Some(ref ver) = status.version {
-                VERSION_CACHE.lock().unwrap().insert(
-                    Agent::AntigravityChat,
-                    (Some(ver.clone()), Instant::now()),
-                );
+                VERSION_CACHE
+                    .lock()
+                    .unwrap()
+                    .insert(Agent::AntigravityChat, (Some(ver.clone()), Instant::now()));
             }
 
             if let Some(login) = login_out {
@@ -1488,11 +1502,7 @@ fn load_opencode_stored_credentials(allow_cache: bool) -> (Vec<OpenCodeCredentia
         && cached.cached_at.elapsed() < PROBE_CACHE_TTL
         && cached.auth_file_mtime == mtime
     {
-        return (
-            cached.creds.clone(),
-            cached.stored_provider_count,
-            true,
-        );
+        return (cached.creds.clone(), cached.stored_provider_count, true);
     }
 
     let mut opencode_creds: Vec<OpenCodeCredential> = Vec::new();

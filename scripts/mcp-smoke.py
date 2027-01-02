@@ -20,6 +20,8 @@ MISSING_ID = "00000000-0000-0000-0000-000000000000"
 TOOLS = {
     "yi_catalog": ("", ""),
     "yi_status": ("", ""),
+    "yi_flow_read": ("", "workspace page changes_only"),
+    "yi_flow_write": ("mermaid", "name source workspace replace open"),
     "yi_fleet_hosts": ("", ""),
     "yi_fleet_catalog": ("host", ""),
     "yi_fleet_sessions": ("host", "workspace"),
@@ -643,7 +645,7 @@ def check_bot_selection(yi, run, cli, root, env, workspace, fixture):
     with open_mcp(cli, root, env, workspace, slug, server) as mcp:
         tools = mcp.request("tools/list", {})["result"]["tools"]
         assert {tool["name"] for tool in tools} == {"yi_skill_list", "yi_skill_read", "yi_memory_search", "yi_memory_write",
-                                                    "yi_catalog", "yi_status", "yi_provider_models"}
+                                                    "yi_catalog", "yi_status", "yi_provider_models", "yi_flow_read", "yi_flow_write"}
         mcp.rejected("yi_session_list")
         mcp.rejected("yi_skill_read", name="yi-code")
         assert mcp.call("yi_memory_search", target="self")["entries"] == []

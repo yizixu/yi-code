@@ -165,12 +165,37 @@ impl Workspace {
                 }
                 Record::Event(acp::Event::ConfigSet(Ok(config))) => chat.apply_config(config),
                 Record::Event(acp::Event::Update(update)) => {
+                    let now = Instant::now();
+                    let is_tool = matches!(
+                        update.as_ref(),
+                        SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_)
+                    );
                     if !is_previous {
-                        chat.record_stream_chunk(&update, Instant::now());
+                        chat.record_stream_chunk(&update, now);
                     }
                     chat.update(*update);
+                    if !is_previous && is_tool {
+                        chat.sync_tool_stream_state(now);
+                    }
                 }
-                Record::Event(acp::Event::Usage(usage)) => chat.usage.merge(usage),
+                Record::Event(acp::Event::Usage(usage)) => {
+                    if !is_previous {
+                        chat.settle_stream_usage(&usage, Instant::now());
+                    }
+                    chat.usage.merge(usage);
+                }
+                Record::Event(acp::Event::Permission(..))
+                | Record::Event(acp::Event::Question(..)) => {
+                    if !is_previous {
+                        chat.token_speed.pause_for_human(Instant::now());
+                    }
+                }
+                Record::Event(acp::Event::PermissionClosed(_))
+                | Record::Event(acp::Event::QuestionClosed(_)) => {
+                    if !is_previous {
+                        chat.sync_tool_stream_state(Instant::now());
+                    }
+                }
                 Record::Event(acp::Event::InjectedPrompt(text)) => {
                     chat.injected_prompt = Some(text)
                 }
@@ -186,8 +211,9 @@ impl Workspace {
                 Record::Finished(_, mut timing) => {
                     chat.notification_turn = None;
                     if !is_previous && timing.avg_tokens_per_sec.is_none() {
-                        timing.avg_tokens_per_sec =
-                            chat.token_speed.average_tokens_per_sec(timing.elapsed);
+                        timing.avg_tokens_per_sec = chat
+                            .token_speed
+                            .average_tokens_per_sec(timing.elapsed, Instant::now());
                     }
                     if chat.active_turn.take().is_some() {
                         chat.token_speed.reset();
@@ -297,16 +323,22 @@ impl Workspace {
                 if chat.models.is_none()
                     && chat.supports_fallback_model()
                     && let Some(task) = self.view.library.sessions().find(|task| task.slug == slug)
-                    && let Some(model) = configured_default_model_for(
+                {
+                    if let Some(saved_model) = &task.session_config.model {
+                        chat.fallback_model = Some(saved_model.clone());
+                    } else if let Some(model) = configured_default_model_for(
                         &self.view.library,
                         &self.settings.chat_defaults,
                         task,
-                    )
-                {
-                    let resolved =
-                        resolve_known_model_value(&self.ui_state.known_models, task.agent, model);
-                    chat.enqueue_missing_model_default(&resolved);
-                    chat.drive_defaults();
+                    ) {
+                        let resolved = resolve_known_model_value(
+                            &self.ui_state.known_models,
+                            task.agent,
+                            model,
+                        );
+                        chat.enqueue_missing_model_default(&resolved);
+                        chat.drive_defaults();
+                    }
                 }
             }
             Record::Event(_) | Record::Finished(..) | Record::Detached => return,

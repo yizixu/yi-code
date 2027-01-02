@@ -214,12 +214,14 @@ impl GroupHost for Host {
         round_id: Uuid,
         prompt: String,
         display: String,
+        attachments: yi_session::attachment::Attachments,
     ) -> Result<()> {
-        let post = Posted::new(display, None, Some(round_id), None);
+        let mut post = Posted::new(display, None, Some(round_id), None);
+        post.images = attachments.images.clone();
         let chat = self
             .chats
             .get_mut(slug)
             .context(t("Member session has been removed", "成员会话已移除"))?;
-        chat.submit(Input::Prompt(prompt, Default::default()), Some(post))
+        chat.submit(Input::Prompt(prompt, attachments), Some(post))
     }
 }

@@ -91,7 +91,6 @@ fn populate_review_branch_menu(
         .max_w(px(BRANCH_MENU_MAX_WIDTH))
         .max_h(px(BRANCH_MENU_MAX_HEIGHT));
     if !sections.local.is_empty() {
-        menu = menu.label(t("Local Branches", "本地分支"));
         for branch in &sections.local {
             let is_current = branch == current;
             let mut item = PopupMenuItem::new(branch.clone())
@@ -109,7 +108,6 @@ fn populate_review_branch_menu(
         if !sections.local.is_empty() {
             menu = menu.separator();
         }
-        menu = menu.label(t("Remote Branches", "远程分支"));
         for remote in &sections.remote {
             let target = remote.full_name.clone();
             let on_remote = on_remote.clone();
@@ -2441,7 +2439,7 @@ impl Workspace {
                             "请当前对话/群聊或指定 Bot 复核此文件",
                         ))
                         .accessibility_label(t("Ask AI to review", "请 AI 复核"))
-                        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
                             let w_cur = weak_rev.clone();
                             let path_cur = file_path.clone();
                             menu = menu.item(
@@ -2487,44 +2485,53 @@ impl Workspace {
                                 })
                                 .unwrap_or_default();
                             if !bots.is_empty() {
-                                menu = menu
-                                    .separator()
-                                    .label(t("Consult Bot in Side Panel", "在右侧唤起 Bot 复核"));
-                                for (bid, bname) in bots {
-                                    let w_bot = weak_rev.clone();
-                                    let path_bot = file_path.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(tf!("Ask @{bname}", "请 @{bname} 复核"))
-                                            .icon(Asset::Bot)
-                                            .on_click(move |_, w, cx| {
-                                                let question = tf!(
-                                                    "Please review @{path_bot} for edge cases and regression risks.",
-                                                    "请复核 @{path_bot} 的变更边界与潜在风险。"
-                                                );
-                                                let _ = w_bot.update(cx, |s, cx| {
-                                                    if let Some(slug) = s
-                                                        .view
-                                                        .library
-                                                        .session()
-                                                        .map(|t| t.slug.clone())
-                                                    {
-                                                        s.start_bot_consult(
-                                                            &slug, bid, question, w, cx,
+                                let w_sub = weak_rev.clone();
+                                let path_sub = file_path.clone();
+                                menu = menu.separator().submenu_with_icon(
+                                    Some(Icon::new(Asset::Bot)),
+                                    t("Consult Bot in Side Panel", "唤起 Bot 复核"),
+                                    window,
+                                    cx,
+                                    move |mut sub, _, _| {
+                                        for (bid, bname) in &bots {
+                                            let bid = *bid;
+                                            let w_bot = w_sub.clone();
+                                            let path_bot = path_sub.clone();
+                                            sub = sub.item(
+                                                PopupMenuItem::new(format!("@{bname}"))
+                                                    .icon(Asset::Bot)
+                                                    .on_click(move |_, w, cx| {
+                                                        let question = tf!(
+                                                            "Please review @{path_bot} for edge cases and regression risks.",
+                                                            "请复核 @{path_bot} 的变更边界与潜在风险。"
                                                         );
-                                                    } else if let Some(ws_id) = s
-                                                        .view
-                                                        .library
-                                                        .workspace()
-                                                        .map(|ws| ws.id.clone())
-                                                    {
-                                                        s.start_bot_chat_in_workspace(
-                                                            bid, ws_id, cx,
-                                                        );
-                                                    }
-                                                });
-                                            }),
-                                    );
-                                }
+                                                        let _ = w_bot.update(cx, |s, cx| {
+                                                            if let Some(slug) = s
+                                                                .view
+                                                                .library
+                                                                .session()
+                                                                .map(|t| t.slug.clone())
+                                                            {
+                                                                s.start_bot_consult(
+                                                                    &slug, bid, question, w, cx,
+                                                                );
+                                                            } else if let Some(ws_id) = s
+                                                                .view
+                                                                .library
+                                                                .workspace()
+                                                                .map(|ws| ws.id.clone())
+                                                            {
+                                                                s.start_bot_chat_in_workspace(
+                                                                    bid, ws_id, cx,
+                                                                );
+                                                            }
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        sub
+                                    },
+                                );
                             }
                             menu
                         }),

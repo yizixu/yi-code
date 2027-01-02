@@ -49,6 +49,7 @@ impl Pending {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Outcome {
     Now(Value),
     Backend(Command, Value, Option<Box<CliSessionSetup>>),

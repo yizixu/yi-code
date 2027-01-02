@@ -56,7 +56,10 @@ impl GroupMember {
 
     pub fn config_tuple(&self) -> (Option<&str>, DefaultThoughtLevel, Option<bool>) {
         (
-            self.model.as_deref().map(str::trim).filter(|m| !m.is_empty()),
+            self.model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty()),
             self.effort,
             self.fast,
         )
@@ -460,6 +463,18 @@ impl Store {
             .into_iter()
             .filter(|slug| !members.contains_key(slug))
             .collect();
+        let changed_configs: HashSet<&str> = current
+            .into_iter()
+            .flat_map(|index| &workspace.groups[index].members)
+            .filter(|prev| {
+                group
+                    .members
+                    .iter()
+                    .find(|next| next.slug == prev.slug)
+                    .is_some_and(|next| next.config_tuple() != prev.config_tuple())
+            })
+            .map(|prev| prev.slug.as_str())
+            .collect();
         let mut lib = self.library.clone();
         let workspace = &mut lib.projects[p].workspaces[w];
         workspace.remove_group_member_sessions(&removed);
@@ -467,6 +482,9 @@ impl Store {
         for session in &mut workspace.sessions {
             if let Some(name) = members.get(session.slug.as_str()) {
                 session.name = format!("{} · {name}", group.name);
+            }
+            if changed_configs.contains(session.slug.as_str()) {
+                session.session_config = Default::default();
             }
         }
         let group_id = group.id;

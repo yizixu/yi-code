@@ -1,5 +1,10 @@
 use super::*;
-use gpui::{assets::IconName as Asset, component::text::TextView};
+use gpui::{
+    assets::IconName as Asset,
+    component::{clipboard::Clipboard, text::TextView},
+};
+
+const GROUP_REPLY_FOOTER_HEIGHT: Pixels = px(24.);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct GroupScrollFollow {
@@ -194,9 +199,10 @@ fn reply_status_display(
             }
         }
         State::Running => {
-            // Running replies always show a live loading footer inside the bubble
-            // (with animated loading_bars + live activity + elapsed time), so the
-            // header row never duplicates the status text.
+            // Running replies always show a live loading footer in the fixed-height slot
+            // below the bubble (with animated loading_bars + live activity + elapsed time),
+            // so the bubble never jumps on completion and the header row never duplicates
+            // the status text.
             let placeholder = match activity {
                 MemberLiveActivity::WaitingApproval => t("Waiting for approval", "等待审批"),
                 MemberLiveActivity::WaitingQuestion => t("Waiting for answer", "等待回答"),
@@ -233,26 +239,77 @@ fn reply_status_display(
     }
 }
 
-fn member_bubble(surfaces: &Surfaces, to_user: bool) -> Div {
+fn member_bubble(surfaces: &Surfaces) -> Div {
     col()
-        .min_w_0()
+        .min_w(px(48.))
         .max_w_full()
+        .self_start()
         .gap_1p5()
         .p_3()
         .rounded_b(px(16.))
         .rounded_tr(px(16.))
         .rounded_tl(px(5.))
         .border_1()
-        .border_color(if to_user {
+        .border_color(surfaces.line)
+        .bg(surfaces.card)
+}
+
+fn split_group_mentions(group: Option<&Group>, mentions: &str) -> Vec<String> {
+    let mut badges = Vec::new();
+    let mut rest = mentions.trim();
+    while rest.starts_with('@') {
+        if let Some(group) = group
+            && let Some(name) = history::mention(group, rest)
+        {
+            badges.push(format!("@{name}"));
+            rest = rest[1 + name.len()..].trim_start();
+            continue;
+        }
+        if let Some(idx) = rest[1..].find(" @") {
+            let split_at = 1 + idx;
+            badges.push(rest[..split_at].trim().to_owned());
+            rest = rest[split_at..].trim_start();
+        } else {
+            badges.push(rest.to_owned());
+            break;
+        }
+    }
+    badges
+}
+
+fn group_mention_pill(
+    label_text: impl Into<SharedString>,
+    highlight_user: bool,
+    surfaces: &Surfaces,
+    cx: &App,
+) -> Div {
+    let ring = cx.theme().ring;
+    div()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .h(px(18.))
+        .px_1p5()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if highlight_user {
+            ring.opacity(0.35)
+        } else {
             surfaces.accent_edge
-        } else {
-            surfaces.line
         })
-        .bg(if to_user {
-            surfaces.tint
+        .bg(if highlight_user {
+            ring.opacity(0.12)
         } else {
-            surfaces.card
+            cx.theme().primary.opacity(0.10)
         })
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if highlight_user {
+            ring
+        } else {
+            cx.theme().foreground
+        })
+        .child(label_text.into())
 }
 
 impl Workspace {
@@ -585,15 +642,13 @@ impl Workspace {
                 })
         };
         self.show_menu_at(event.position, window, cx, |menu| {
-            menu.item(
-                PopupMenuItem::new(pin_label)
-                    .icon(pin_icon)
-                    .on_click(move |_, window, cx| {
-                        let _ = weak_pin.update(cx, |s, cx| {
-                            s.click(Click::TogglePinGroup(group_id), window, cx);
-                        });
-                    }),
-            )
+            menu.item(PopupMenuItem::new(pin_label).icon(pin_icon).on_click(
+                move |_, window, cx| {
+                    let _ = weak_pin.update(cx, |s, cx| {
+                        s.click(Click::TogglePinGroup(group_id), window, cx);
+                    });
+                },
+            ))
             .separator()
             .item(item(
                 t("Edit group", "编辑群聊"),
@@ -668,12 +723,28 @@ impl Workspace {
         let Some(id) = self.view.library.active_group() else {
             return;
         };
-        let text = self.groups.input.read(cx).value().to_string();
-        if text.trim().is_empty() {
+        if self
+            .groups
+            .attachment_drafts
+            .get(&id)
+            .is_some_and(|d| d.importing.is_some())
+        {
             return;
         }
-        match self.group_send(id, None, text, Target::Auto, w, cx) {
+        let text = self.groups.input.read(cx).value().to_string();
+        let (attachments, has_attachments) = match self.groups.attachment_drafts.get(&id) {
+            Some(draft) if !draft.items.is_empty() => (attachments::payload(&draft.items).0, true),
+            _ => (Attachments::default(), false),
+        };
+        if text.trim().is_empty() && !has_attachments {
+            return;
+        }
+        match self.group_send_with_attachments(id, None, text, attachments, Target::Auto, w, cx) {
             Ok(_) => {
+                if let Some(draft) = self.groups.attachment_drafts.get_mut(&id) {
+                    attachments::keep(std::mem::take(&mut draft.items));
+                    draft.error = None;
+                }
                 self.chats.popup.close();
                 self.groups
                     .input
@@ -1018,6 +1089,7 @@ impl Workspace {
         round: &history::Round,
         reply_index: usize,
         reply: &Reply,
+        is_latest_round: bool,
         surfaces: &Surfaces,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -1048,8 +1120,22 @@ impl Workspace {
         let live_turn = (reply.state == State::Running)
             .then(|| live_chat.and_then(|chat| chat.active_turn.as_ref()))
             .flatten();
-        let live_elapsed =
-            live_turn.map(|turn| transcript::compact_elapsed_label(turn.started_at.elapsed()));
+        let live_elapsed = live_turn
+            .map(|turn| transcript::compact_elapsed_label(turn.started_at.elapsed()))
+            .or_else(|| {
+                (reply.state == State::Running)
+                    .then(|| {
+                        let start = reply.started_at_ms?;
+                        let elapsed_ms = u64::try_from(
+                            chrono::Utc::now().timestamp_millis().saturating_sub(start),
+                        )
+                        .ok()?;
+                        Some(transcript::compact_elapsed_label(
+                            std::time::Duration::from_millis(elapsed_ms),
+                        ))
+                    })
+                    .flatten()
+            });
         let live_status_text = if reply.state == State::Running {
             live_chat
                 .zip(live_turn)
@@ -1090,8 +1176,14 @@ impl Workspace {
             activity,
             MemberLiveActivity::WaitingApproval | MemberLiveActivity::WaitingQuestion
         );
+        let to_user_body = history::user_message(&text).map(str::to_owned);
+        let mentions_user = to_user_body.is_some();
+        let display_text = to_user_body.as_deref().unwrap_or(text.as_str());
+        let group_key = SharedString::from(format!("group-reply-item-{}-{}", round.id, reply.slug));
         let trace_slug = reply.slug.clone();
         let title = row()
+            .self_start()
+            .h(px(20.))
             .px_1()
             .gap_1p5()
             .items_center()
@@ -1103,6 +1195,9 @@ impl Workspace {
                     .text_color(surfaces.soft)
                     .child(reply.name.clone()),
             )
+            .when(mentions_user, |d| {
+                d.child(group_mention_pill(t("@me", "@我"), true, surfaces, cx))
+            })
             .when(reply.state == State::Running, |d| {
                 if waiting_user {
                     d.child(
@@ -1139,126 +1234,511 @@ impl Workspace {
                     s.open_side_chat_session(&trace_slug, false, w, cx);
                 })),
             );
-        let bubble = member_bubble(surfaces, history::user_message(&text).is_some())
-            .when(reply.error.is_some(), |d| {
-                d.border_color(cx.theme().danger.opacity(0.35))
-            })
-            .when(!text.is_empty(), |d| {
-                d.child(
-                    div()
-                        .id("reply-body")
-                        .role(Role::Label)
-                        .aria_label(text.clone())
-                        .aria_value(text.clone())
-                        .child(crate::ui::appearance::markdown_accent(
-                            crate::ui::markdown_image::attach_text_view(
-                                TextView::markdown(
-                                    SharedString::from(format!(
-                                        "group-reply-{}-{}",
-                                        round.id, reply.slug
-                                    )),
-                                    transcript::format_chat_markdown(&text).into_owned(),
-                                )
-                                .markdown_extensions(crate::ui::math::extensions())
-                                .style(gpui::component::text::TextViewStyle::default().table_head(
-                                    crate::ui::appearance::markdown_table_head_style(cx),
-                                ))
-                                .scrollable(false)
-                                .selectable(true),
-                                self.session_work_dir(&reply.slug),
-                                Some(self.image_preview_callback(cx)),
-                            ),
-                            cx,
-                        )),
-                )
-            })
-            .when_some(live_status_text, |d, status_text| {
-                d.child(
+        let has_bubble = !display_text.is_empty() || reply.error.is_some();
+        let member_work_dir = self.session_work_dir(&reply.slug);
+        let bubble = has_bubble.then(|| {
+            member_bubble(surfaces)
+                .when(reply.error.is_some(), |d| {
+                    d.border_color(cx.theme().danger.opacity(0.35))
+                })
+                .when(!display_text.is_empty(), |d| {
+                    let body_label = display_text.to_owned();
+                    d.child(
+                        div()
+                            .id("reply-body")
+                            .role(Role::Label)
+                            .aria_label(body_label.clone())
+                            .aria_value(body_label)
+                            .child(crate::ui::appearance::markdown_accent(
+                                crate::ui::markdown_image::attach_text_view(
+                                    TextView::markdown(
+                                        SharedString::from(format!(
+                                            "group-reply-{}-{}",
+                                            round.id, reply.slug
+                                        )),
+                                        transcript::format_chat_markdown(display_text).into_owned(),
+                                    )
+                                    .markdown_extensions(crate::ui::math::extensions())
+                                    .style(
+                                        gpui::component::text::TextViewStyle::default().table_head(
+                                            crate::ui::appearance::markdown_table_head_style(cx),
+                                        ),
+                                    )
+                                    .scrollable(false)
+                                    .selectable(true)
+                                    .on_link_click(
+                                        Self::chat_link_handler_for(member_work_dir.clone(), cx),
+                                    ),
+                                    member_work_dir,
+                                    Some(self.image_preview_callback(cx)),
+                                ),
+                                cx,
+                            )),
+                    )
+                })
+                .when_some(reply.error.as_deref(), |d, error| {
+                    d.child(error_message("reply-error", error, cx))
+                })
+        });
+        let footer_id =
+            SharedString::from(format!("group-reply-footer-{}-{}", round.id, reply.slug));
+        let footer = if let Some(status_text) = live_status_text {
+            row()
+                .id(footer_id)
+                .h(GROUP_REPLY_FOOTER_HEIGHT)
+                .flex_shrink_0()
+                .self_start()
+                .px_1()
+                .items_center()
+                .gap_2()
+                .child(if waiting_user {
+                    Icon::new(Asset::CircleAlert)
+                        .with_size(px(13.))
+                        .text_color(surfaces.warning)
+                        .into_any_element()
+                } else {
+                    loading_bars(cx.theme().ring, 0.45).into_any_element()
+                })
+                .child(
                     row()
                         .items_center()
-                        .gap_2()
-                        .when(!text.is_empty(), |r| {
-                            r.mt_1()
-                                .pt_1p5()
-                                .border_t_1()
-                                .border_color(surfaces.line.opacity(0.65))
-                        })
+                        .gap_1p5()
+                        .text_xs()
                         .child(if waiting_user {
-                            Icon::new(Asset::CircleAlert)
-                                .with_size(px(13.))
+                            div()
                                 .text_color(surfaces.warning)
+                                .child(status_text)
                                 .into_any_element()
                         } else {
-                            loading_bars(cx.theme().ring, 0.45).into_any_element()
+                            effects::breathe(
+                                div().text_color(surfaces.sub).child(status_text),
+                                SharedString::from(format!(
+                                    "group-reply-breathe-{}-{}",
+                                    round.id, reply.slug
+                                )),
+                                0.6,
+                            )
+                            .into_any_element()
                         })
-                        .child(
-                            row()
-                                .items_center()
-                                .gap_1p5()
-                                .text_xs()
+                        .when_some(live_elapsed, |r, elapsed| {
+                            r.child(div().text_color(surfaces.mut_fg.opacity(0.65)).child("·"))
                                 .child(
                                     div()
-                                        .text_color(if waiting_user {
-                                            surfaces.warning
-                                        } else {
-                                            surfaces.sub
-                                        })
-                                        .child(status_text),
+                                        .text_color(surfaces.mut_fg.opacity(0.85))
+                                        .child(elapsed),
                                 )
-                                .when_some(live_elapsed, |r, elapsed| {
-                                    r.child(
-                                        div().text_color(surfaces.mut_fg.opacity(0.65)).child("·"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(surfaces.mut_fg.opacity(0.85))
-                                            .child(elapsed),
-                                    )
-                                }),
-                        ),
+                        }),
                 )
-            })
-            .when(reply.state != State::Running, |d| {
-                d.when_some(display.placeholder, |d, placeholder| {
-                    if reply.state == State::Queued {
-                        let queued_icon: AnyElement = if activity == MemberLiveActivity::Connecting
-                        {
-                            effects::running_icon(px(12.), cx.theme().ring)
-                        } else {
-                            Icon::new(Asset::Clock)
-                                .with_size(px(12.))
-                                .text_color(surfaces.sub)
-                                .into_any_element()
-                        };
-                        d.child(
-                            row()
-                                .items_center()
-                                .gap_1p5()
-                                .child(queued_icon)
-                                .child(hint(placeholder, cx)),
-                        )
+        } else if let Some(placeholder) = display.placeholder {
+            row()
+                .id(footer_id)
+                .h(GROUP_REPLY_FOOTER_HEIGHT)
+                .flex_shrink_0()
+                .self_start()
+                .px_1()
+                .items_center()
+                .gap_1p5()
+                .when(reply.state == State::Queued, |r| {
+                    let queued_icon: AnyElement = if activity == MemberLiveActivity::Connecting {
+                        effects::running_icon(px(12.), cx.theme().ring)
                     } else {
-                        d.child(hint(placeholder, cx))
-                    }
+                        Icon::new(Asset::Clock)
+                            .with_size(px(12.))
+                            .text_color(surfaces.sub)
+                            .into_any_element()
+                    };
+                    r.child(queued_icon)
                 })
-            })
-            .when_some(reply.error.as_deref(), |d, error| {
-                d.child(error_message("reply-error", error, cx))
-            });
+                .child(hint(placeholder, cx))
+        } else {
+            let copy_text = display_text.to_owned();
+            let can_copy = !copy_text.trim().is_empty();
+            let elapsed = reply.elapsed();
+            let completed_at = reply.completed_at();
+            let has_time_meta = elapsed.is_some() || completed_at.is_some();
+            row()
+                .id(footer_id)
+                .role(Role::Group)
+                .aria_label(t("Message actions", "消息操作"))
+                .h(GROUP_REPLY_FOOTER_HEIGHT)
+                .flex_shrink_0()
+                .self_start()
+                .when(!can_copy, |r| r.px_1())
+                .items_center()
+                .gap_1p5()
+                .opacity(if is_latest_round { 0.78 } else { 0. })
+                .group_hover(group_key.clone(), |style| style.opacity(1.))
+                .hover(|style| style.opacity(1.))
+                .when(can_copy, |r| {
+                    r.child(
+                        Clipboard::new(SharedString::from(format!(
+                            "copy-group-reply-{}-{}",
+                            round.id, reply.slug
+                        )))
+                        .value(copy_text)
+                        .tooltip(t("Copy message", "复制消息"))
+                        .accessibility_label(t("Copy message", "复制消息")),
+                    )
+                })
+                .when(can_copy && has_time_meta, |r| {
+                    r.child(div().w(px(1.)).h(px(12.)).mx_0p5().bg(surfaces.line))
+                })
+                .when(has_time_meta, |r| {
+                    r.child(
+                        Icon::new(Asset::Clock)
+                            .with_size(px(12.))
+                            .text_color(surfaces.sub),
+                    )
+                })
+                .when_some(elapsed, |r, elapsed| {
+                    r.child(hint(transcript::elapsed_label(elapsed), cx))
+                })
+                .when_some(completed_at, |r, ended_at| {
+                    let prefix = match reply.state {
+                        State::Interrupted => t("Interrupted at", "中断于"),
+                        State::Cancelled => t("Stopped at", "停止于"),
+                        State::Failed => t("Failed at", "失败于"),
+                        _ => t("Completed at", "完成于"),
+                    };
+                    r.child(hint(
+                        format!("{prefix} {}", ended_at.format("%H:%M:%S")),
+                        cx,
+                    ))
+                })
+        };
         col()
             .id(SharedString::from(reply.slug.clone()))
+            .group(group_key)
             .role(Role::Group)
             .aria_label(tf!("{}'s reply", "{} 的回复", reply.name))
             .self_start()
             .max_w(relative(0.88))
-            .gap_1p5()
+            .gap_0p5()
             .min_w_0()
-            .child(title)
-            .child(bubble)
+            .child(
+                col()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(title)
+                    .when_some(bubble, |d, bubble| d.child(bubble)),
+            )
+            .child(footer)
+    }
+
+    fn group_round_attachments(
+        &self,
+        group_id: Uuid,
+        round: &history::Round,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        if round.attachments.is_empty() {
+            return None;
+        }
+        let round_id = round.id;
+        let theme = cx.theme();
+        let has_images = !round.attachments.images.is_empty();
+        let has_files_or_ctx =
+            !round.attachments.files.is_empty() || !round.attachments.contexts.is_empty();
+        let mut container = col().min_w_0().gap_1p5();
+        if has_images {
+            let images_row = row().flex_wrap().gap_1p5().children(
+                round
+                    .attachments
+                    .images
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(img_idx, image)| {
+                        let render = self.groups.cached_round_image(round_id, img_idx, image)?;
+                        let name = image.name.clone();
+                        let tip = tf!(
+                            "{name} ({}×{}) · Click to view full size",
+                            "{name}（{}×{}）· 点击查看大图",
+                            image.width,
+                            image.height
+                        );
+                        Some(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "group-round-img-{round_id}-{img_idx}"
+                                )))
+                                .cursor_pointer()
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(surfaces.accent_edge)
+                                .bg(surfaces.card)
+                                .overflow_hidden()
+                                .hover(|s| s.border_color(theme.ring))
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    let Some(log) = s.groups.log(group_id).ok() else {
+                                        return;
+                                    };
+                                    let Some(target_round) =
+                                        log.rounds.iter().find(|r| r.id == round_id)
+                                    else {
+                                        return;
+                                    };
+                                    let mut items = Vec::new();
+                                    let mut active_index = 0usize;
+                                    for (i, meta) in
+                                        target_round.attachments.images.iter().enumerate()
+                                    {
+                                        if let Some(rendered) =
+                                            s.groups.cached_round_image(round_id, i, meta)
+                                        {
+                                            if i == img_idx {
+                                                active_index = items.len();
+                                            }
+                                            let save_source = composer::decode_base64(&meta.data)
+                                                .map(|bytes| {
+                                                    let ext = if meta.mime_type.contains("jpeg")
+                                                        || meta.mime_type.contains("jpg")
+                                                    {
+                                                        "jpg"
+                                                    } else if meta.mime_type.contains("webp") {
+                                                        "webp"
+                                                    } else if meta.mime_type.contains("gif") {
+                                                        "gif"
+                                                    } else {
+                                                        "png"
+                                                    };
+                                                    ImageSaveSource::Raw {
+                                                        bytes: Arc::from(bytes),
+                                                        extension: ext.to_owned(),
+                                                    }
+                                                })
+                                                .unwrap_or_else(|| {
+                                                    ImageSaveSource::Render(rendered.clone())
+                                                });
+                                            items.push(
+                                                ImagePreviewItem::new(
+                                                    rendered,
+                                                    meta.name.clone(),
+                                                    Some((meta.width, meta.height)),
+                                                )
+                                                .with_save_source(save_source),
+                                            );
+                                        }
+                                    }
+                                    if !items.is_empty() {
+                                        s.click(
+                                            Click::OpenImagePreview(ImagePreview::new(
+                                                items,
+                                                active_index,
+                                            )),
+                                            w,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(
+                                    img(render)
+                                        .max_w(px(180.))
+                                        .max_h(px(136.))
+                                        .rounded(px(9.))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        )
+                    }),
+            );
+            container = container.child(images_row);
+        }
+        if has_files_or_ctx {
+            let mut chips = row().flex_wrap().gap_1p5();
+            for (file_idx, file) in round.attachments.files.iter().enumerate() {
+                let name = file.name.clone();
+                let parsed_path = url::Url::parse(&file.uri)
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .map(Arc::<std::path::Path>::from);
+                chips = chips.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "group-round-file-{round_id}-{file_idx}"
+                        )))
+                        .flex()
+                        .items_center()
+                        .h(px(26.))
+                        .px_2()
+                        .gap_1p5()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(surfaces.accent_edge)
+                        .bg(surfaces.card.opacity(0.85))
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .when_some(parsed_path, |d, file_path| {
+                            d.cursor_pointer()
+                                .hover(|s| s.border_color(theme.ring))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.click(Click::SideTab(SideTab::Files), w, cx);
+                                    if let Some(tree) = &s.panels.files {
+                                        tree.update(cx, |tree, cx| {
+                                            tree.open_preview(file_path.clone(), None, cx);
+                                        });
+                                    }
+                                }))
+                        })
+                        .child(
+                            Icon::new(Asset::FileText)
+                                .with_size(px(12.))
+                                .text_color(theme.primary),
+                        )
+                        .child(name),
+                );
+            }
+            for (ctx_idx, ctx) in round.attachments.contexts.iter().enumerate() {
+                let tip = ctx.content.clone();
+                chips = chips.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "group-round-ctx-{round_id}-{ctx_idx}"
+                        )))
+                        .flex()
+                        .items_center()
+                        .h(px(26.))
+                        .px_2()
+                        .gap_1p5()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(surfaces.accent_edge)
+                        .bg(surfaces.card.opacity(0.85))
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .child(
+                            Icon::new(Asset::FileText)
+                                .with_size(px(12.))
+                                .text_color(theme.primary),
+                        )
+                        .child(ctx.label.clone()),
+                );
+            }
+            container = container.child(chips);
+        }
+        Some(container)
+    }
+
+    fn group_round_message(
+        &self,
+        group_id: Uuid,
+        group: Option<&Group>,
+        round: &history::Round,
+        surfaces: &Surfaces,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let is_delegated = round.delegated_by.is_some() && !round.summary;
+        let badges = round
+            .mentions
+            .as_deref()
+            .map(|m| split_group_mentions(group, m))
+            .unwrap_or_default();
+        let full_message = round.message();
+        let msg_group_key = SharedString::from(format!("group-round-msg-{}", round.id));
+        let markdown_el = (!round.text.is_empty()).then(|| {
+            let a11y = full_message.clone();
+            div()
+                .id("group-message")
+                .role(Role::Label)
+                .aria_label(a11y.clone())
+                .aria_value(a11y)
+                .child(crate::ui::appearance::markdown_accent(
+                    crate::ui::markdown_image::attach_text_view(
+                        TextView::markdown(
+                            SharedString::from(format!("group-round-md-{}", round.id)),
+                            transcript::format_chat_markdown(&round.text).into_owned(),
+                        )
+                        .markdown_extensions(crate::ui::math::extensions())
+                        .style(
+                            gpui::component::text::TextViewStyle::default()
+                                .table_head(crate::ui::appearance::markdown_table_head_style(cx)),
+                        )
+                        .scrollable(false)
+                        .selectable(true)
+                        .on_link_click(Self::chat_link_handler(cx)),
+                        self.view.work_dir.clone(),
+                        Some(self.image_preview_callback(cx)),
+                    ),
+                    cx,
+                ))
+        });
+        let attachments_el = self.group_round_attachments(group_id, round, surfaces, cx);
+        let can_copy = !full_message.trim().is_empty();
+        let action_bar = can_copy.then(|| {
+            row()
+                .id(SharedString::from(format!(
+                    "group-round-actions-{}",
+                    round.id
+                )))
+                .h(px(20.))
+                .items_center()
+                .when(!is_delegated, |r| r.self_end())
+                .when(is_delegated, |r| r.self_start())
+                .opacity(0.)
+                .group_hover(msg_group_key.clone(), |s| s.opacity(1.))
+                .hover(|s| s.opacity(1.))
+                .child(
+                    Clipboard::new(SharedString::from(format!("copy-group-round-{}", round.id)))
+                        .value(full_message)
+                        .tooltip(t("Copy message", "复制消息"))
+                        .accessibility_label(t("Copy message", "复制消息")),
+                )
+        });
+
+        if is_delegated {
+            let title = row()
+                .self_start()
+                .items_center()
+                .gap_1p5()
+                .px_1()
+                .child(hint(round.sender.clone(), cx))
+                .children(badges.into_iter().map(|badge| {
+                    let is_user = matches!(badge.as_str(), "@我" | "@me");
+                    group_mention_pill(badge, is_user, surfaces, cx)
+                }));
+            col()
+                .id(msg_group_key.clone())
+                .group(msg_group_key)
+                .self_start()
+                .max_w(relative(0.88))
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    col().min_w_0().gap_1p5().child(title).child(
+                        member_bubble(surfaces)
+                            .when_some(attachments_el, |d, el| d.child(el))
+                            .when_some(markdown_el, |d, el| d.child(el)),
+                    ),
+                )
+                .when_some(action_bar, |d, bar| d.child(bar))
+        } else {
+            let header = row()
+                .items_center()
+                .flex_wrap()
+                .gap_1p5()
+                .child(hint(round.sender.clone(), cx))
+                .children(
+                    badges
+                        .into_iter()
+                        .map(|badge| group_mention_pill(badge, false, surfaces, cx)),
+                );
+            user_message_column(col().min_w_0().gap_0p5())
+                .id(msg_group_key.clone())
+                .group(msg_group_key)
+                .child(
+                    user_message_bubble(surfaces)
+                        .child(header)
+                        .when_some(attachments_el, |d, el| d.child(el))
+                        .when_some(markdown_el, |d, el| d.child(el)),
+                )
+                .when_some(action_bar, |d, bar| d.child(bar))
+        }
     }
 
     fn group_history(&self, id: Uuid, cx: &Context<Self>) -> Div {
-        let mut body = chat_column().flex_shrink_0().py_4().gap_5();
+        let mut body = chat_column().flex_shrink_0().py_4().gap_4();
+        let group = self.view.library.group(id).map(|(_, g)| g);
         match self.groups.log(id) {
             Err(error) => body = body.child(error_message("group-error", &error.to_string(), cx)),
             Ok(log) => {
@@ -1276,43 +1756,30 @@ impl Workspace {
                     );
                 }
                 let surfaces = Surfaces::for_mode(self.settings.appearance.frosted_glass, cx);
-                body = body.children(log.rounds[start..].iter().map(|round| {
-                    col()
-                        .id(SharedString::from(round.id.to_string()))
-                        .gap_3()
-                        .flex_shrink_0()
-                        .when(round.via_reply.is_none(), |d| {
-                            if round.delegated_by.is_some() && !round.summary {
-                                return d.child(
-                                    col()
-                                        .self_start()
-                                        .max_w(relative(0.88))
-                                        .gap_1p5()
-                                        .child(hint(round.sender.clone(), cx))
-                                        .child(
-                                            member_bubble(
-                                                &surfaces,
-                                                matches!(
-                                                    round.mentions.as_deref(),
-                                                    Some("@我" | "@me")
-                                                ),
-                                            )
-                                            .child(label("group-message", round.message())),
-                                        ),
-                                );
-                            }
-                            d.child(
-                                user_message_column(col().min_w_0()).child(
-                                    user_message_bubble(&surfaces)
-                                        .child(hint(round.sender.clone(), cx))
-                                        .child(label("group-message", round.message())),
-                                ),
-                            )
-                        })
-                        .children(round.replies.iter().enumerate().map(|(index, reply)| {
-                            self.group_reply(round, index, reply, &surfaces, cx)
-                        }))
-                }));
+                let visible_rounds = &log.rounds[start..];
+                let last_round_index = visible_rounds.len().saturating_sub(1);
+                body = body.children(visible_rounds.iter().enumerate().map(
+                    |(round_index, round)| {
+                        let is_latest_round = round_index == last_round_index;
+                        col()
+                            .id(SharedString::from(round.id.to_string()))
+                            .gap_2()
+                            .flex_shrink_0()
+                            .when(round.via_reply.is_none(), |d| {
+                                d.child(self.group_round_message(id, group, round, &surfaces, cx))
+                            })
+                            .children(round.replies.iter().enumerate().map(|(index, reply)| {
+                                self.group_reply(
+                                    round,
+                                    index,
+                                    reply,
+                                    is_latest_round,
+                                    &surfaces,
+                                    cx,
+                                )
+                            }))
+                    },
+                ));
             }
         }
         let scroller = scroll_edges::VerticalScroll::new(
@@ -1388,6 +1855,10 @@ impl Workspace {
             .iter()
             .any(|m| self.groups.pending(id, &m.slug).is_some());
         let has_text = !self.groups.input.read(cx).value().trim().is_empty();
+        let attachment_draft = self.groups.attachment_drafts.get(&id);
+        let has_attachments = attachment_draft.is_some_and(|d| !d.items.is_empty());
+        let importing_attachments = attachment_draft.is_some_and(|d| d.importing.is_some());
+        let has_payload = (has_text || has_attachments) && !importing_attachments;
         let send_key = self.settings.general.send_key.label();
         let host_name = group
             .members
@@ -1409,7 +1880,7 @@ impl Workspace {
                 )
             },
         );
-        let action_buttons = if running && !has_text {
+        let action_buttons = if running && !has_payload {
             row().gap_1().child(
                 Button::new("send-group")
                     .primary()
@@ -1460,7 +1931,7 @@ impl Workspace {
                             "Send group message ({send_key})",
                             "发送群消息（{send_key}）"
                         ))
-                        .disabled(!has_text)
+                        .disabled(!has_payload)
                         .on_click(cx.listener(|s, _, w, cx| s.send_group_input(w, cx))),
                 )
         };
@@ -1496,14 +1967,55 @@ impl Workspace {
                 group_focus,
                 group_dark,
             ))
+            .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
+                let sources = paths
+                    .paths()
+                    .iter()
+                    .cloned()
+                    .map(AttachmentSource::File)
+                    .collect();
+                s.import_group_attachments(id, std::future::ready(Ok(sources)), cx);
+            }))
             .child(effects::glass_rim(
                 group_ring,
                 group_radius,
                 group_focus,
                 group_dark,
             ))
+            .when_some(attachment_draft, |d, draft| {
+                d.when(!draft.items.is_empty(), |d| {
+                    d.child(
+                        row()
+                            .id("group-draft-attachments")
+                            .role(Role::Group)
+                            .aria_label(t("Pending attachments", "待发附件"))
+                            .flex_wrap()
+                            .items_end()
+                            .gap_2()
+                            .children(
+                                draft
+                                    .items
+                                    .iter()
+                                    .map(|item| self.group_draft_attachment(item, id, cx)),
+                            ),
+                    )
+                })
+                .when(draft.importing.is_some(), |d| {
+                    d.child(hint(t("Adding attachments…", "正在添加附件…"), cx))
+                })
+                .when_some(draft.error.as_ref(), |d, error| {
+                    d.child(error_message("group-attachment-error", error, cx))
+                })
+            })
             .child(
                 self.composer_input(cx)
+                    .capture_action(cx.listener(
+                        move |s, _: &gpui::component::input::Paste, _, cx| {
+                            if s.paste_group_attachments(id, cx) {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
                     .capture_action(cx.listener(
                         |s, _: &gpui::component::input::Backspace, w, cx| {
                             s.select_mention_for_delete(true, w, cx);
@@ -1544,6 +2056,22 @@ impl Workspace {
                             .flex_wrap()
                             .items_center()
                             .gap_1()
+                            .child(
+                                Button::new("group-add-attachments")
+                                    .ghost()
+                                    .icon(Asset::Paperclip)
+                                    .size(px(30.))
+                                    .rounded(px(9.))
+                                    .accessibility_label(t("Add attachments", "添加附件"))
+                                    .tooltip(t(
+                                        "Add attachments · Multi-select, drag & drop, or Ctrl+V",
+                                        "添加附件 · 支持多选、拖入、Ctrl+V",
+                                    ))
+                                    .disabled(importing_attachments)
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.choose_group_attachments(id, cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("group-trigger-mention")
                                     .ghost()
@@ -1629,12 +2157,13 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        GroupScrollFollow, MemberLiveActivity, SessionStatus, State, col, reply_status_display,
-        scroll_edges, summarize_group_sidebar_status,
+        GROUP_REPLY_FOOTER_HEIGHT, GroupScrollFollow, MemberLiveActivity, SessionStatus, State,
+        Surfaces, col, member_bubble, reply_status_display, row, scroll_edges,
+        split_group_mentions, summarize_group_sidebar_status,
     };
     use gpui::{
-        Context, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, Styled,
-        Window, div, point, px,
+        Bounds, Context, InteractiveElement, IntoElement, ParentElement, Pixels, Render,
+        ScrollHandle, Styled, Window, div, point, prelude::FluentBuilder as _, px, relative,
     };
 
     #[test]
@@ -1870,5 +2399,166 @@ mod tests {
             let dist = f32::from(this.scroll.max_offset().y + this.scroll.offset().y);
             assert!(dist.abs() < 1.0, "dist={dist}");
         });
+    }
+
+    #[gpui::test]
+    fn group_reply_external_footer_keeps_bubble_and_total_height_stable_on_completion(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::component::{clipboard::Clipboard, text::TextView};
+        use std::{cell::RefCell, rc::Rc};
+
+        struct ReplyLayoutHarness {
+            running: bool,
+            text: &'static str,
+            item_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+            bubble_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+        }
+
+        impl Render for ReplyLayoutHarness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let surfaces = Surfaces::new(cx);
+                let running = self.running;
+                let item_bounds = self.item_bounds.clone();
+                let bubble_bounds = self.bubble_bounds.clone();
+
+                let title = row()
+                    .self_start()
+                    .h(px(20.))
+                    .px_1()
+                    .gap_1p5()
+                    .items_center()
+                    .child(div().text_xs().child("Antigravity"))
+                    .when(running, |d| d.child(div().size(px(12.))))
+                    .child(div().h(px(20.)).px_1p5().text_xs().child("轨迹"));
+
+                let bubble = member_bubble(&surfaces).child(
+                    TextView::markdown("test-group-reply-md", self.text)
+                        .scrollable(false)
+                        .selectable(true),
+                );
+
+                let footer = if running {
+                    row()
+                        .h(GROUP_REPLY_FOOTER_HEIGHT)
+                        .flex_shrink_0()
+                        .self_start()
+                        .px_1()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(14.)).h(px(10.)))
+                        .child(div().text_xs().child("正在回复… · 3秒"))
+                } else {
+                    row()
+                        .h(GROUP_REPLY_FOOTER_HEIGHT)
+                        .flex_shrink_0()
+                        .self_start()
+                        .items_center()
+                        .gap_1p5()
+                        .child(Clipboard::new("test-group-copy").value(self.text))
+                        .child(div().w(px(1.)).h(px(12.)).mx_0p5())
+                        .child(div().text_xs().child("用时 3 秒 完成于 12:48:05"))
+                };
+
+                div().w(px(520.)).p_4().child(
+                    col()
+                        .w_full()
+                        .on_children_prepainted(move |bounds, _, _| {
+                            *item_bounds.borrow_mut() = bounds.first().copied();
+                        })
+                        .child(
+                            col()
+                                .self_start()
+                                .max_w(relative(0.88))
+                                .gap_0p5()
+                                .min_w_0()
+                                .child(
+                                    col()
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .on_children_prepainted(move |bounds, _, _| {
+                                            *bubble_bounds.borrow_mut() = bounds.get(1).copied();
+                                        })
+                                        .child(title)
+                                        .child(bubble),
+                                )
+                                .child(footer),
+                        ),
+                )
+            }
+        }
+
+        cx.update(gpui::component::init);
+        let item_bounds = Rc::new(RefCell::new(None));
+        let bubble_bounds = Rc::new(RefCell::new(None));
+        let (view, cx) = cx.add_window_view(|_, _| ReplyLayoutHarness {
+            running: true,
+            text: "2",
+            item_bounds: item_bounds.clone(),
+            bubble_bounds: bubble_bounds.clone(),
+        });
+
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        };
+
+        draw(cx);
+        let running_item = item_bounds.borrow().expect("running item bounds");
+        let running_bubble = bubble_bounds.borrow().expect("running bubble bounds");
+
+        view.update(cx, |this, cx| {
+            this.running = false;
+            cx.notify();
+        });
+        draw(cx);
+        let done_item = item_bounds.borrow().expect("completed item bounds");
+        let done_bubble = bubble_bounds.borrow().expect("completed bubble bounds");
+
+        assert!(
+            (f32::from(running_item.size.height) - f32::from(done_item.size.height)).abs() < 0.5,
+            "total reply height jumped on completion: running={:?}, completed={:?}",
+            running_item.size.height,
+            done_item.size.height
+        );
+        assert!(
+            (f32::from(running_bubble.size.height) - f32::from(done_bubble.size.height)).abs()
+                < 0.5,
+            "bubble height jumped on completion: running={:?}, completed={:?}",
+            running_bubble.size.height,
+            done_bubble.size.height
+        );
+        assert!(
+            (f32::from(running_bubble.size.width) - f32::from(done_bubble.size.width)).abs() < 0.5,
+            "bubble width jumped on completion: running={:?}, completed={:?}",
+            running_bubble.size.width,
+            done_bubble.size.width
+        );
+    }
+
+    #[test]
+    fn split_group_mentions_extracts_multi_word_members_and_keywords() {
+        use crate::store::{Group, GroupMember};
+        use uuid::Uuid;
+
+        let group = Group {
+            id: Uuid::new_v4(),
+            name: "测试群".into(),
+            members: [
+                GroupMember::new("a".into(), "小甲".into()),
+                GroupMember::new("b".into(), "小甲 助手".into()),
+                GroupMember::new("c".into(), "CodeBuddy".into()),
+            ]
+            .into_iter()
+            .collect(),
+            host: None,
+        };
+        assert_eq!(
+            split_group_mentions(Some(&group), "@小甲 助手 @小甲 @CodeBuddy"),
+            vec!["@小甲 助手", "@小甲", "@CodeBuddy"]
+        );
+        assert_eq!(split_group_mentions(Some(&group), "@讨论"), vec!["@讨论"]);
+        assert_eq!(split_group_mentions(Some(&group), "@我"), vec!["@我"]);
     }
 }
